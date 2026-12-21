@@ -1,0 +1,264 @@
+#include "e2b/c_api.h"
+
+#include <cstdio>
+#include <cstring>
+#include <exception>
+#include <string>
+#include <vector>
+
+#include "e2b/forward.hpp"
+#include "e2b/model_view.hpp"
+#include "e2b/session.hpp"
+#include "e2b/text.hpp"
+
+struct e2b_engine {
+    e2b::ModelView model;
+    e2b::Tokenizer tokenizer;
+    e2b::Engine engine;
+};
+
+struct e2b_session {
+    e2b::Session session;
+};
+
+static void write_err(char *buf, size_t len, const char *msg) {
+    if (!buf || len == 0) return;
+    std::snprintf(buf, len, "%s", msg ? msg : "unknown error");
+}
+
+extern "C" {
+
+e2b_engine_config_t e2b_default_engine_config(void) {
+    e2b_engine_config_t c{};
+    c.threads = 4;
+    c.chunk_size = 16;
+    c.pin_threads = 0;
+    c.unpack_head_8bit = 1;
+    c.pack_q4_panels = 1;
+    c.prune_prefill_l14 = 1;
+    c.head_cache_path = nullptr;
+    c.q4_cache_path = nullptr;
+    c.assistant_path = nullptr;
+    c.assistant_cache_path = nullptr;
+    return c;
+}
+
+e2b_session_config_t e2b_default_session_config(void) {
+    e2b_session_config_t c{};
+    c.max_context = 1024;
+    c.kv_fp32 = 0;
+    c.seed = 42;
+    return c;
+}
+
+e2b_sampling_config_t e2b_default_sampling_config(void) {
+    e2b_sampling_config_t c{};
+    c.greedy = 1;
+    c.temperature = 1.0f;
+    c.top_k = 64;
+    c.top_p = 0.95f;
+    c.spec_lookup = 0;
+    c.draft_k = 0;
+    return c;
+}
+
+e2b_engine_t *e2b_engine_create(const char *gguf_path,
+                                const e2b_engine_config_t *cfg,
+                                char *err_buf, size_t err_buf_len) {
+    try {
+        if (!gguf_path) {
+            write_err(err_buf, err_buf_len, "gguf_path is NULL");
+            return nullptr;
+        }
+        e2b_engine_config_t c = cfg ? *cfg : e2b_default_engine_config();
+        auto *h = new e2b_engine();
+        h->model.open(gguf_path);
+        h->model.advise_memory();
+        h->tokenizer.init(h->model);
+
+        e2b::EngineOptions opts;
+        opts.backend = e2b::Backend::NeonA8;
+        opts.threads = c.threads > 0 ? c.threads : 4;
+        opts.chunk_size = c.chunk_size > 0 ? c.chunk_size : 16;
+        opts.pin_threads = c.pin_threads != 0;
+        opts.unpack_head_8bit = c.unpack_head_8bit != 0;
+        opts.pack_q4_panels = c.pack_q4_panels != 0;
+        opts.prune_prefill_l14 = c.prune_prefill_l14 != 0;
+        opts.keep_full_logits = false;
+        if (c.head_cache_path) opts.head_cache_path = c.head_cache_path;
+        if (c.q4_cache_path) opts.q4_cache_path = c.q4_cache_path;
+        if (c.assistant_path) opts.assistant_path = c.assistant_path;
+        if (c.assistant_cache_path) opts.assistant_cache_path = c.assistant_cache_path;
+
+        h->engine.init(h->model, opts);
+        return h;
+    } catch (const std::exception &e) {
+        write_err(err_buf, err_buf_len, e.what());
+        return nullptr;
+    }
+}
+
+void e2b_engine_destroy(e2b_engine_t *engine) {
+    delete engine;
+}
+
+e2b_session_t *e2b_session_create(e2b_engine_t *engine,
+                                  const e2b_session_config_t *cfg,
+                                  char *err_buf, size_t err_buf_len) {
+    try {
+        if (!engine) {
+            write_err(err_buf, err_buf_len, "engine is NULL");
+            return nullptr;
+        }
+        e2b_session_config_t c = cfg ? *cfg : e2b_default_session_config();
+        auto *s = new e2b_session();
+        e2b::SessionConfig sc;
+        sc.max_context = c.max_context > 0 ? c.max_context : 1024;
+        sc.max_chunk = 32;
+        sc.kv_precision = c.kv_fp32 ? e2b::KvPrecision::FP32 : e2b::KvPrecision::FP16;
+        sc.seed = c.seed;
+        s->session.init(engine->model, sc);
+        return s;
+    } catch (const std::exception &e) {
+        write_err(err_buf, err_buf_len, e.what());
+        return nullptr;
+    }
+}
+
+void e2b_session_reset(e2b_session_t *session) {
+    if (session) session->session.reset();
+}
+
+int e2b_session_pos(const e2b_session_t *session) {
+    return session ? session->session.pos() : -1;
+}
+
+void e2b_session_destroy(e2b_session_t *session) {
+    delete session;
+}
+
+int e2b_generate_chat(e2b_engine_t *engine,
+                      e2b_session_t *session,
+                      const char *system_prompt,
+                      const char *user_prompt,
+                      int max_tokens,
+                      const e2b_sampling_config_t *samp,
+                      e2b_token_cb cb,
+                      void *user_data,
+                      char *err_buf, size_t err_buf_len) {
+    try {
+        if (!engine || !session || !user_prompt) {
+            write_err(err_buf, err_buf_len, "invalid arguments");
+            return -1;
+        }
+        e2b_sampling_config_t sc = samp ? *samp : e2b_default_sampling_config();
+        e2b::SamplingParams sp;
+        sp.greedy = sc.greedy != 0;
+        sp.temperature = sc.temperature;
+        sp.top_k = sc.top_k;
+        sp.top_p = sc.top_p;
+
+        std::vector<e2b::ChatTurn> turns;
+        if (system_prompt && system_prompt[0] != '\0') {
+            turns.push_back({"system", system_prompt});
+        }
+        turns.push_back({"user", user_prompt});
+        std::string prompt_str = e2b::Tokenizer::format_chat(turns, true, false);
+        auto ids = engine->tokenizer.encode(prompt_str, false);
+
+        session->session.reset();
+        int32_t next_id = engine->engine.prefill(session->session, ids, sp, true);
+        if (max_tokens <= 0 || engine->tokenizer.is_stop_token(next_id)) return 0;
+
+        e2b::Utf8StreamDecoder dec(engine->tokenizer, true);
+        std::vector<int32_t> history = ids;
+        int generated = 0;
+
+        auto emit = [&](int32_t tid) -> bool {
+            ++generated;
+            std::string piece = dec.push(tid);
+            if (cb && !piece.empty()) {
+                if (cb(piece.data(), piece.size(), tid, user_data) != 0) return false;
+            }
+            return true;
+        };
+
+        if (!emit(next_id)) return generated;
+        e2b::LookupDraft draft{sc.spec_lookup, 3, 8};
+        int hidden_slot = 0;
+
+        while (generated < max_tokens && session->session.pos() < session->session.max_context()) {
+            int32_t cur = next_id;
+            int32_t dtoks[2]{};
+            int nd = 0;
+            if (engine->engine.has_assistant() && sc.draft_k > 0 && sp.greedy &&
+                session->session.pos() + 1 + sc.draft_k <= session->session.max_context()) {
+                int max_d = sc.draft_k < (max_tokens - generated) ? sc.draft_k : (max_tokens - generated);
+                if (max_d > 0) nd = engine->engine.draft_assistant(session->session, cur, hidden_slot, max_d, dtoks);
+            } else if (sc.spec_lookup > 0 && sp.greedy &&
+                       session->session.pos() + 1 + sc.spec_lookup <= session->session.max_context() &&
+                       generated + 1 + sc.spec_lookup <= max_tokens) {
+                nd = draft.propose(history, cur, dtoks);
+            }
+            if (nd > 0) {
+                int M = 1 + nd;
+                int32_t batch[3] = {cur, dtoks[0], dtoks[1]};
+                int32_t tnext[3]{};
+                int pos0 = session->session.pos();
+                engine->engine.verify_step(session->session, batch, M, sp, tnext);
+                history.push_back(cur);
+                int acc = 0;
+                bool done = false;
+                for (int d = 0; d < nd; ++d) {
+                    if (engine->tokenizer.is_stop_token(tnext[d])) {
+                        session->session.set_pos(pos0 + 1 + d);
+                        hidden_slot = d;
+                        done = true;
+                        break;
+                    }
+                    next_id = tnext[d];
+                    if (!emit(next_id) || generated >= max_tokens) {
+                        session->session.set_pos(pos0 + 1 + d);
+                        hidden_slot = d;
+                        done = true;
+                        break;
+                    }
+                    if (next_id == dtoks[d]) {
+                        ++acc;
+                        history.push_back(next_id);
+                    } else {
+                        session->session.set_pos(pos0 + 1 + d);
+                        hidden_slot = d;
+                        break;
+                    }
+                }
+                if (done) break;
+                if (acc == nd) {
+                    hidden_slot = nd;
+                    if (engine->tokenizer.is_stop_token(tnext[nd])) {
+                        session->session.set_pos(pos0 + M);
+                        break;
+                    }
+                    if (generated < max_tokens) {
+                        next_id = tnext[nd];
+                        if (!emit(next_id)) break;
+                    }
+                }
+            } else {
+                history.push_back(cur);
+                next_id = engine->engine.decode_step(session->session, cur, sp);
+                hidden_slot = 0;
+                if (engine->tokenizer.is_stop_token(next_id)) break;
+                if (!emit(next_id)) break;
+            }
+        }
+        std::string rem = dec.flush();
+        if (cb && !rem.empty()) cb(rem.data(), rem.size(), -1, user_data);
+        return generated;
+    } catch (const std::exception &e) {
+        write_err(err_buf, err_buf_len, e.what());
+        return -1;
+    }
+}
+
+}  // extern "C"

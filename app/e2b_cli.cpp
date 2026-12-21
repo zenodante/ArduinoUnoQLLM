@@ -1,0 +1,583 @@
+// Standalone Gemma 4 E2B inference CLI for Apple Silicon host & Arduino UNO Q (Cortex-A53).
+#include <algorithm>
+#include <chrono>
+#include <cmath>
+#include <cstdint>
+#include <fstream>
+#include <iomanip>
+#include <iostream>
+#include <sstream>
+#include <string>
+#include <vector>
+
+#include "e2b/forward.hpp"
+#include "e2b/model_view.hpp"
+#include "e2b/session.hpp"
+#include "e2b/text.hpp"
+
+using namespace e2b;
+using Clock = std::chrono::steady_clock;
+
+static std::vector<int32_t> parse_ids(const std::string &s) {
+    std::vector<int32_t> out;
+    std::stringstream ss(s);
+    std::string tok;
+    while (std::getline(ss, tok, ',')) {
+        if (!tok.empty()) out.push_back(std::stoi(tok));
+    }
+    return out;
+}
+
+static void print_linux_mem_thermal(std::ostream &os, const char *tag) {
+#if defined(__linux__)
+    auto read_kv = [](const char *path, const char *key) -> std::string {
+        std::ifstream f(path);
+        std::string line;
+        while (std::getline(f, line)) {
+            if (line.rfind(key, 0) == 0) return line;
+        }
+        return "";
+    };
+    auto read_one = [](const char *path) -> std::string {
+        std::ifstream f(path);
+        std::string s;
+        std::getline(f, s);
+        return s;
+    };
+    std::string rss = read_kv("/proc/self/status", "VmRSS:");
+    std::string avail = read_kv("/proc/meminfo", "MemAvailable:");
+    std::string swap_free = read_kv("/proc/meminfo", "SwapFree:");
+    std::string swap_tot = read_kv("/proc/meminfo", "SwapTotal:");
+    std::string freq = read_one("/sys/devices/system/cpu/cpufreq/policy0/scaling_cur_freq");
+    std::string temp = read_one("/sys/class/thermal/thermal_zone3/temp");
+    os << "[" << tag << "] " << rss << " | " << avail << " | " << swap_free << "/" << swap_tot
+       << " | freq=" << freq << " | cpu_temp=" << temp << "\n";
+#else
+    (void)os;
+    (void)tag;
+#endif
+}
+
+int main(int argc, char **argv) try {
+    if (argc < 2) {
+        std::cerr << "usage: e2b_cli <model.gguf> [options]\n"
+                  << "  --prompt <text>           User chat prompt\n"
+                  << "  --system <text>           Optional system prompt\n"
+                  << "  --ids <id,id,...>         Raw input token IDs\n"
+                  << "  --max-tokens <N>          Max tokens to generate (default 64)\n"
+                  << "  --ctx <C>                 Max context (default 1024)\n"
+                  << "  --threads <T>             Threads 1..4 (default 4)\n"
+                  << "  --chunk <B>               Prefill chunk size (default 16)\n"
+                  << "  --kv <fp16|fp32>          KV cache precision (default fp16)\n"
+                  << "  --backend <scalar|neon_fp32|neon_a8> (default neon_a8)\n"
+                  << "  --no-unpack-head          Disable Q6<8> +96 MiB head packing\n"
+                  << "  --head-cache <path>       Optional mmap sidecar file for Q6<8> head\n"
+                  << "  --q4-cache <path>         Optional mmap sidecar file for Q4<4> panels\n"
+                  << "  --assistant <safetensors> Optional Google Gemma 4 E2B Assistant drafter\n"
+                  << "  --assistant-cache <path>  Optional mmap sidecar for clustered assistant head\n"
+                  << "  --draft-k <0|1|2>         Assistant draft tokens per round (default 1 when --assistant set)\n"
+                  << "  --no-pack-q4              Disable Q4_0 4-row packing (direct mmap)\n"
+                  << "  --pin                     Pin threads to CPU cores 0..(T-1)\n"
+                  << "  --no-prune                Disable layer-14 prefill pruning\n"
+                  << "  --spec-lookup <0|1|2>     Prompt-lookup speculative draft count (default 0)\n"
+                  << "  --sample                  Official sampling (temp=1.0, top_k=64, top_p=0.95)\n"
+                  << "  --seed <S>                RNG seed (default 42)\n"
+                  << "  --dump-dir <dir>          Dump M1 checkpoints for reference diff\n"
+                  << "  --verify-prune            Compare pruned vs full prefill logits/KV\n"
+                  << "  --bench-fixed <P>,<D>     Fixed-ID replay: P prefill tokens, D decode steps\n"
+                  << "  --soak-seconds <S>        Continuous soak test resetting session when full\n"
+                  << "  --warm                    Warm hot weights before timing\n";
+        return 1;
+    }
+
+    std::string model_path = argv[1];
+    std::string prompt;
+    std::string system_prompt;
+    std::string ids_str;
+    std::string dump_dir;
+    std::string head_cache;
+    std::string q4_cache;
+    std::string assistant_path;
+    std::string assistant_cache;
+    int max_tokens = 64;
+    int ctx = 1024;
+    int threads = 4;
+    int chunk = 16;
+    int spec_lookup = 0;
+    int draft_k = -1;
+    int bench_p = 0, bench_d = 0;
+    int soak_seconds = 0;
+    KvPrecision kv_prec = KvPrecision::FP16;
+    Backend backend = Backend::NeonA8;
+    bool unpack_head = true;
+    bool pack_q4 = true;
+    bool pin_threads = false;
+    bool prune = true;
+    bool do_sample = false;
+    bool verify_prune = false;
+    bool warm = false;
+    uint64_t seed = 42;
+
+    for (int i = 2; i < argc; ++i) {
+        std::string a = argv[i];
+        auto next = [&]() -> std::string {
+            if (i + 1 >= argc) throw std::runtime_error("missing arg after " + a);
+            return argv[++i];
+        };
+        if (a == "--prompt") prompt = next();
+        else if (a == "--system") system_prompt = next();
+        else if (a == "--ids") ids_str = next();
+        else if (a == "--max-tokens") max_tokens = std::stoi(next());
+        else if (a == "--ctx") ctx = std::stoi(next());
+        else if (a == "--threads") threads = std::stoi(next());
+        else if (a == "--chunk") chunk = std::stoi(next());
+        else if (a == "--kv") kv_prec = (next() == "fp32") ? KvPrecision::FP32 : KvPrecision::FP16;
+        else if (a == "--backend") {
+            std::string b = next();
+            if (b == "scalar") backend = Backend::ScalarFP32;
+            else if (b == "neon_fp32") backend = Backend::NeonFP32;
+            else if (b == "neon_a8") backend = Backend::NeonA8;
+            else throw std::runtime_error("unknown backend: " + b);
+        } else if (a == "--no-unpack-head") unpack_head = false;
+        else if (a == "--head-cache") head_cache = next();
+        else if (a == "--q4-cache") q4_cache = next();
+        else if (a == "--assistant") assistant_path = next();
+        else if (a == "--assistant-cache") assistant_cache = next();
+        else if (a == "--draft-k") draft_k = std::stoi(next());
+        else if (a == "--pack-q4") pack_q4 = true;
+        else if (a == "--no-pack-q4") pack_q4 = false;
+        else if (a == "--pin") pin_threads = true;
+        else if (a == "--no-prune") prune = false;
+        else if (a == "--spec-lookup") spec_lookup = std::stoi(next());
+        else if (a == "--sample") do_sample = true;
+        else if (a == "--seed") seed = std::stoull(next());
+        else if (a == "--dump-dir") dump_dir = next();
+        else if (a == "--verify-prune") verify_prune = true;
+        else if (a == "--bench-fixed") {
+            std::string v = next();
+            size_t c = v.find(',');
+            if (c == std::string::npos) throw std::runtime_error("expected P,D");
+            bench_p = std::stoi(v.substr(0, c));
+            bench_d = std::stoi(v.substr(c + 1));
+        } else if (a == "--soak-seconds") soak_seconds = std::stoi(next());
+        else if (a == "--warm") warm = true;
+        else throw std::runtime_error("unknown option: " + a);
+    }
+
+    auto t_load0 = Clock::now();
+    ModelView mv;
+    mv.open(model_path);
+    mv.advise_memory();
+    Tokenizer tok;
+    tok.init(mv);
+    double load_ms = std::chrono::duration<double, std::milli>(Clock::now() - t_load0).count();
+
+    if (warm) {
+        auto tw0 = Clock::now();
+        volatile uint64_t sink = mv.warm_hot_weights();
+        (void)sink;
+        double warm_ms = std::chrono::duration<double, std::milli>(Clock::now() - tw0).count();
+        std::cerr << "[init] load=" << std::fixed << std::setprecision(1) << load_ms
+                  << " ms, warm_hot=" << warm_ms << " ms\n";
+    }
+
+    std::vector<int32_t> input_ids;
+    if (!ids_str.empty()) {
+        input_ids = parse_ids(ids_str);
+    } else {
+        if (prompt.empty()) prompt = "Hello, Arduino!";
+        std::vector<ChatTurn> turns;
+        if (!system_prompt.empty()) turns.push_back({"system", system_prompt});
+        turns.push_back({"user", prompt});
+        std::string formatted = Tokenizer::format_chat(turns, true, false);
+        input_ids = tok.encode(formatted, false);
+    }
+
+    SessionConfig scfg;
+    scfg.max_context = ctx;
+    scfg.max_chunk = std::max(32, chunk);
+    scfg.kv_precision = kv_prec;
+    scfg.seed = seed;
+
+    SamplingParams samp;
+    samp.greedy = !do_sample;
+    samp.temperature = mv.meta().sampling_temp;
+    samp.top_k = int(mv.meta().sampling_top_k);
+    samp.top_p = mv.meta().sampling_top_p;
+
+    if (verify_prune) {
+        EngineOptions o_full{backend, threads, chunk, false, unpack_head, pack_q4, pin_threads, true, head_cache, q4_cache, "", ""};
+        EngineOptions o_prune{backend, threads, chunk, true, unpack_head, pack_q4, pin_threads, true, head_cache, q4_cache, "", ""};
+        Engine e_full, e_prune;
+        e_full.init(mv, o_full);
+        e_prune.init(mv, o_prune);
+        Session s_full, s_prune;
+        s_full.init(mv, scfg);
+        s_prune.init(mv, scfg);
+
+        StepTiming tf{}, tp{};
+        int32_t id_full = e_full.prefill(s_full, input_ids, samp, true, &tf);
+        int32_t id_prune = e_prune.prefill(s_prune, input_ids, samp, true, &tp);
+
+        double max_logit_diff = 0.0, l2_diff = 0.0, l2_ref = 0.0;
+        for (size_t i = 0; i < s_full.logits.size(); ++i) {
+            double d = double(s_full.logits[i]) - double(s_prune.logits[i]);
+            max_logit_diff = std::max(max_logit_diff, std::abs(d));
+            l2_diff += d * d;
+            l2_ref += double(s_full.logits[i]) * double(s_full.logits[i]);
+        }
+        double rel_l2 = std::sqrt(l2_diff) / (std::sqrt(l2_ref) + 1e-12);
+
+        double max_kv_diff = 0.0;
+        float k1[512], k2[512], v1[512], v2[512];
+        int n = int(input_ids.size());
+        for (int l = 0; l < 15; ++l) {
+            bool is_global = (l % 5 == 4);
+            int D = is_global ? 512 : 256;
+            int p_lo = is_global ? 0 : std::max(0, n - 512);
+            for (int p = p_lo; p < n; ++p) {
+                const float *pk1 = s_full.read_k_f32(l, p, k1);
+                const float *pk2 = s_prune.read_k_f32(l, p, k2);
+                const float *pv1 = s_full.read_v_f32(l, p, v1);
+                const float *pv2 = s_prune.read_v_f32(l, p, v2);
+                for (int d = 0; d < D; ++d) {
+                    max_kv_diff = std::max(max_kv_diff, double(std::abs(pk1[d] - pk2[d])));
+                    max_kv_diff = std::max(max_kv_diff, double(std::abs(pv1[d] - pv2[d])));
+                }
+            }
+        }
+        std::cout << "[verify-prune] len=" << n << " chunk=" << chunk
+                  << " id_full=" << id_full << " id_prune=" << id_prune
+                  << " max_logit_diff=" << std::scientific << max_logit_diff
+                  << " rel_l2=" << rel_l2
+                  << " max_kv_diff=" << max_kv_diff
+                  << std::fixed << std::setprecision(1)
+                  << " full_ms=" << tf.total_ms << " prune_ms=" << tp.total_ms
+                  << " speedup=" << std::setprecision(2) << (tf.total_ms / tp.total_ms) << "x\n";
+        return (id_full == id_prune && max_logit_diff <= 1e-3 && max_kv_diff <= 1e-4) ? 0 : 1;
+    }
+
+    if (draft_k < 0) draft_k = assistant_path.empty() ? 0 : 1;
+    EngineOptions eopts{backend, threads, chunk, prune, unpack_head, pack_q4, pin_threads, !dump_dir.empty(),
+                        head_cache, q4_cache, assistant_path, assistant_cache};
+    Engine engine;
+    engine.init(mv, eopts);
+    Session sess;
+    sess.init(mv, scfg);
+    std::cerr << "[engine] init_pack=" << std::fixed << std::setprecision(1)
+              << engine.init_pack_ms() << " ms, kv=" << std::setprecision(2)
+              << (double(sess.kv_bytes()) / (1024.0 * 1024.0)) << " MiB";
+    if (engine.has_assistant()) {
+        std::cerr << ", assistant_init=" << std::setprecision(1) << engine.assistant_init_ms()
+                  << " ms (draft_k=" << draft_k << ")";
+    }
+    std::cerr << "\n";
+    print_linux_mem_thermal(std::cerr, "after_init");
+
+    // Fixed-ID replay benchmark (PLAN.md Section 7)
+    if (bench_p > 0 || bench_d > 0) {
+        std::vector<int32_t> base_seq = {2, 105, 2364, 107, 9259, 236764, 67007, 236888, 106, 107, 105, 4368, 107};
+        std::vector<int32_t> p_ids(static_cast<size_t>(bench_p));
+        for (int i = 0; i < bench_p; ++i) p_ids[size_t(i)] = base_seq[size_t(i) % base_seq.size()];
+
+        StepTiming tp{};
+        int32_t first = engine.prefill(sess, p_ids, samp, true, &tp);
+        std::cout << "[bench-prefill] tokens=" << bench_p << " ms=" << std::fixed << std::setprecision(2)
+                  << tp.total_ms << " tok/s=" << (double(bench_p) * 1000.0 / tp.total_ms)
+                  << " first_id=" << first << "\n";
+
+        std::vector<double> d_ms;
+        StepTiming da{};
+        int32_t cur = first;
+        for (int s = 0; s < bench_d; ++s) {
+            StepTiming st{};
+            cur = engine.decode_step(sess, base_seq[size_t(s) % base_seq.size()], samp, &st);
+            d_ms.push_back(st.total_ms);
+            da.ple_ms += st.ple_ms;
+            da.attn_proj_ms += st.attn_proj_ms;
+            da.attn_core_ms += st.attn_core_ms;
+            da.ffn_ms += st.ffn_ms;
+            da.ple_inject_ms += st.ple_inject_ms;
+            da.lm_head_ms += st.lm_head_ms;
+            da.total_ms += st.total_ms;
+        }
+        if (!d_ms.empty()) {
+            std::vector<double> sorted = d_ms;
+            std::sort(sorted.begin(), sorted.end());
+            double p50 = sorted[sorted.size() / 2];
+            double p95 = sorted[(95 * sorted.size() + 99) / 100 - 1];
+            double n = double(d_ms.size());
+            std::cout << "[bench-decode] steps=" << d_ms.size()
+                      << " mean_ms=" << (da.total_ms / n)
+                      << " tok/s=" << std::setprecision(3) << (1000.0 * n / da.total_ms)
+                      << " p50=" << std::setprecision(2) << p50 << " ms p95=" << p95 << " ms\n"
+                      << "[breakdown ms/tok] ple=" << da.ple_ms / n
+                      << " attn_proj=" << da.attn_proj_ms / n
+                      << " attn_core=" << da.attn_core_ms / n
+                      << " ffn=" << da.ffn_ms / n
+                      << " ple_inj=" << da.ple_inject_ms / n
+                      << " lm_head=" << da.lm_head_ms / n
+                      << " last_id=" << cur << "\n";
+        }
+        print_linux_mem_thermal(std::cerr, "after_bench");
+        return 0;
+    }
+
+    // Continuous soak test (PLAN.md Section 7 M4 stability)
+    if (soak_seconds > 0) {
+        auto t_start = Clock::now();
+        int minute_idx = 0;
+        auto t_min_start = t_start;
+        int min_tokens = 0;
+        int total_tokens = 0;
+        std::vector<double> min_lat;
+        std::vector<int32_t> prompt_seq = input_ids;
+
+        int32_t cur = engine.prefill(sess, prompt_seq, samp, true);
+        int hidden_slot = 0;
+        for (;;) {
+            if (sess.pos() >= sess.max_context() - 4 || tok.is_stop_token(cur)) {
+                sess.reset();
+                cur = engine.prefill(sess, prompt_seq, samp, true);
+                hidden_slot = 0;
+                continue;
+            }
+            if (engine.has_assistant() && draft_k > 0 && samp.greedy &&
+                sess.pos() + 1 + draft_k <= sess.max_context()) {
+                int32_t dtoks[2]{};
+                int nd = engine.draft_assistant(sess, cur, hidden_slot, draft_k, dtoks);
+                int M = 1 + nd;
+                int32_t batch[3] = {cur, dtoks[0], dtoks[1]};
+                int32_t tnext[3]{};
+                int pos0 = sess.pos();
+                auto tr0 = Clock::now();
+                engine.verify_step(sess, batch, M, samp, tnext);
+                double r_ms = std::chrono::duration<double, std::milli>(Clock::now() - tr0).count();
+                min_lat.push_back(r_ms);
+                int acc = 0;
+                for (int d = 0; d < nd; ++d) {
+                    if (tok.is_stop_token(tnext[d])) {
+                        cur = tnext[d];
+                        sess.set_pos(pos0 + 1 + d);
+                        hidden_slot = d;
+                        acc = -1;
+                        break;
+                    }
+                    ++min_tokens;
+                    ++total_tokens;
+                    if (tnext[d] == dtoks[d]) {
+                        ++acc;
+                    } else {
+                        cur = tnext[d];
+                        sess.set_pos(pos0 + 1 + d);
+                        hidden_slot = d;
+                        break;
+                    }
+                }
+                if (acc == nd) {
+                    cur = tnext[nd];
+                    sess.set_pos(pos0 + M);
+                    hidden_slot = nd;
+                    if (!tok.is_stop_token(cur)) {
+                        ++min_tokens;
+                        ++total_tokens;
+                    }
+                }
+            } else {
+                StepTiming st{};
+                cur = engine.decode_step(sess, cur, samp, &st);
+                hidden_slot = 0;
+                min_lat.push_back(st.total_ms);
+                ++min_tokens;
+                ++total_tokens;
+            }
+
+            double min_s = std::chrono::duration<double>(Clock::now() - t_min_start).count();
+            double tot_s = std::chrono::duration<double>(Clock::now() - t_start).count();
+            if (min_s >= 60.0 || tot_s >= double(soak_seconds)) {
+                ++minute_idx;
+                std::sort(min_lat.begin(), min_lat.end());
+                double p50 = min_lat.empty() ? 0 : min_lat[min_lat.size() / 2];
+                double p95 = min_lat.empty() ? 0 : min_lat[(95 * min_lat.size() + 99) / 100 - 1];
+                std::cout << "[soak min=" << minute_idx << " t=" << std::fixed << std::setprecision(1) << tot_s
+                          << "s] tok=" << min_tokens << " tok/s=" << std::setprecision(3) << (double(min_tokens) / min_s)
+                          << " p50=" << std::setprecision(2) << p50 << "ms p95=" << p95 << "ms\n" << std::flush;
+                print_linux_mem_thermal(std::cout, "soak_sys");
+                min_tokens = 0;
+                min_lat.clear();
+                t_min_start = Clock::now();
+                if (tot_s >= double(soak_seconds)) break;
+            }
+        }
+        double tot_s = std::chrono::duration<double>(Clock::now() - t_start).count();
+        std::cout << "[soak DONE] total_tokens=" << total_tokens << " elapsed=" << tot_s
+                  << "s avg_tok/s=" << (double(total_tokens) / tot_s) << "\n";
+        return 0;
+    }
+
+    CheckpointDumper dumper{dump_dir, !dump_dir.empty()};
+    StepTiming t_prefill{};
+    int32_t next_id = engine.prefill(sess, input_ids, samp, true, &t_prefill, &dumper);
+
+    std::cerr << "[prefill] tokens=" << input_ids.size()
+              << " total=" << std::fixed << std::setprecision(2) << t_prefill.total_ms << " ms"
+              << " (" << (double(input_ids.size()) * 1000.0 / t_prefill.total_ms) << " tok/s)"
+              << " first_id=" << next_id << "\n";
+
+    if (max_tokens <= 0) return 0;
+
+    Utf8StreamDecoder stream(tok, true);
+    std::vector<int32_t> history = input_ids;
+    std::vector<int32_t> generated;
+    std::vector<double> step_ms;
+    StepTiming decode_accum{};
+    LookupDraft draft{spec_lookup, 3, 8};
+    int draft_rounds = 0, draft_proposed = 0, draft_accepted = 0;
+    double draft_ms_total = 0.0;
+    int hidden_slot = 0;
+
+    auto t_first_tok = Clock::now();
+    // Emit first token from prefill
+    if (!tok.is_stop_token(next_id)) {
+        generated.push_back(next_id);
+        std::cout << stream.push(next_id) << std::flush;
+    } else {
+        std::cout << "\n";
+        return 0;
+    }
+
+    while (int(generated.size()) < max_tokens && sess.pos() < sess.max_context()) {
+        int32_t cur_tok = generated.back();
+        int32_t draft_toks[2]{};
+        int nd = 0;
+        const bool use_asst = engine.has_assistant() && draft_k > 0 && samp.greedy;
+        if (use_asst && sess.pos() + 1 + draft_k <= sess.max_context() &&
+            int(generated.size()) + 1 <= max_tokens) {
+            int max_d = std::min(draft_k, max_tokens - int(generated.size()));
+            if (max_d > 0) {
+                auto td0 = Clock::now();
+                nd = engine.draft_assistant(sess, cur_tok, hidden_slot, max_d, draft_toks);
+                draft_ms_total += std::chrono::duration<double, std::milli>(Clock::now() - td0).count();
+            }
+        } else if (spec_lookup > 0 && samp.greedy && sess.pos() + 1 + spec_lookup <= sess.max_context() &&
+                   int(generated.size()) + 1 + spec_lookup <= max_tokens) {
+            nd = draft.propose(history, cur_tok, draft_toks);
+        }
+
+        if (nd > 0) {
+            int M = 1 + nd;
+            int32_t batch[3] = {cur_tok, draft_toks[0], draft_toks[1]};
+            int32_t target_next[3]{};
+            int pos_before = sess.pos();
+            StepTiming st{};
+            engine.verify_step(sess, batch, M, samp, target_next, &st);
+            step_ms.push_back(st.total_ms);
+            decode_accum.ple_ms += st.ple_ms;
+            decode_accum.attn_proj_ms += st.attn_proj_ms;
+            decode_accum.attn_core_ms += st.attn_core_ms;
+            decode_accum.ffn_ms += st.ffn_ms;
+            decode_accum.ple_inject_ms += st.ple_inject_ms;
+            decode_accum.lm_head_ms += st.lm_head_ms;
+            decode_accum.total_ms += st.total_ms;
+
+            ++draft_rounds;
+            draft_proposed += nd;
+            history.push_back(cur_tok);
+
+            int accepted = 0;
+            bool stopped = false;
+            for (int d = 0; d < nd; ++d) {
+                int32_t t_id = target_next[d];
+                if (tok.is_stop_token(t_id)) {
+                    sess.set_pos(pos_before + 1 + d);
+                    hidden_slot = d;
+                    stopped = true;
+                    break;
+                }
+                generated.push_back(t_id);
+                std::cout << stream.push(t_id) << std::flush;
+                if (int(generated.size()) >= max_tokens) {
+                    sess.set_pos(pos_before + 1 + d);
+                    hidden_slot = d;
+                    stopped = true;
+                    break;
+                }
+                if (t_id == draft_toks[d]) {
+                    ++accepted;
+                    ++draft_accepted;
+                    history.push_back(t_id);
+                } else {
+                    sess.set_pos(pos_before + 1 + d);
+                    hidden_slot = d;
+                    break;
+                }
+            }
+            if (stopped) break;
+            if (accepted == nd) {
+                hidden_slot = nd;
+                int32_t bonus = target_next[nd];
+                if (tok.is_stop_token(bonus)) {
+                    sess.set_pos(pos_before + M);
+                    break;
+                }
+                if (int(generated.size()) < max_tokens) {
+                    generated.push_back(bonus);
+                    std::cout << stream.push(bonus) << std::flush;
+                }
+            }
+        } else {
+            history.push_back(cur_tok);
+            StepTiming st{};
+            int32_t out_id = engine.decode_step(sess, cur_tok, samp, &st);
+            hidden_slot = 0;
+            step_ms.push_back(st.total_ms);
+            decode_accum.ple_ms += st.ple_ms;
+            decode_accum.attn_proj_ms += st.attn_proj_ms;
+            decode_accum.attn_core_ms += st.attn_core_ms;
+            decode_accum.ffn_ms += st.ffn_ms;
+            decode_accum.ple_inject_ms += st.ple_inject_ms;
+            decode_accum.lm_head_ms += st.lm_head_ms;
+            decode_accum.total_ms += st.total_ms;
+
+            if (tok.is_stop_token(out_id)) break;
+            generated.push_back(out_id);
+            std::cout << stream.push(out_id) << std::flush;
+        }
+    }
+    std::cout << stream.flush() << "\n";
+
+    if (generated.size() >= 2) {
+        double decode_elapsed_s = std::chrono::duration<double>(Clock::now() - t_first_tok).count();
+        std::vector<double> sorted = step_ms;
+        std::sort(sorted.begin(), sorted.end());
+        double p50 = sorted[sorted.size() / 2];
+        double p95 = sorted[(95 * sorted.size() + 99) / 100 - 1];
+        double n_emitted_after_first = double(generated.size() - 1);
+        double n_rounds = double(step_ms.size());
+        std::cerr << "[decode] emitted=" << generated.size()
+                  << " rounds=" << step_ms.size()
+                  << " tok/s=" << std::fixed << std::setprecision(3) << (n_emitted_after_first / decode_elapsed_s)
+                  << " round_p50=" << std::setprecision(2) << p50 << " ms"
+                  << " round_p95=" << p95 << " ms\n"
+                  << "[breakdown ms/round] ple=" << decode_accum.ple_ms / n_rounds
+                  << " attn_proj=" << decode_accum.attn_proj_ms / n_rounds
+                  << " attn_core=" << decode_accum.attn_core_ms / n_rounds
+                  << " ffn=" << decode_accum.ffn_ms / n_rounds
+                  << " ple_inj=" << decode_accum.ple_inject_ms / n_rounds
+                  << " lm_head=" << decode_accum.lm_head_ms / n_rounds << "\n";
+        if (draft_rounds > 0) {
+            std::cerr << "[" << (engine.has_assistant() ? "assistant" : "spec-lookup") << "] rounds=" << draft_rounds
+                      << " proposed=" << draft_proposed
+                      << " accepted=" << draft_accepted
+                      << " accept_rate=" << std::setprecision(1)
+                      << (100.0 * double(draft_accepted) / double(draft_proposed)) << "%"
+                      << " avg_commit=" << std::setprecision(2) << (n_emitted_after_first / n_rounds)
+                      << " draft_ms/round=" << (draft_ms_total / double(draft_rounds)) << "\n";
+        }
+    }
+    print_linux_mem_thermal(std::cerr, "after_decode");
+    return 0;
+} catch (const std::exception &e) {
+    std::cerr << "FATAL: " << e.what() << "\n";
+    return 1;
+}

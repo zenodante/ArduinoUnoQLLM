@@ -1,0 +1,11 @@
+[soak min=1 t=60.2s] tok=185 tok/s=3.072 p50=302.98ms p95=414.24ms
+[soak_sys] VmRSS:	 1560004 kB | MemAvailable:    3257492 kB | SwapFree:        1876948 kB/SwapTotal:       1877852 kB | freq=2016000 | cpu_temp=73300
+[soak min=2 t=120.3s] tok=184 tok/s=3.064 p50=311.18ms p95=448.16ms
+[soak_sys] VmRSS:	 1562240 kB | MemAvailable:    3256628 kB | SwapFree:        1876948 kB/SwapTotal:       1877852 kB | freq=2016000 | cpu_temp=76100
+[soak min=3 t=180.6s] tok=178 tok/s=2.952 p50=326.42ms p95=423.77ms
+[soak_sys] VmRSS:	 1564428 kB | MemAvailable:    3258684 kB | SwapFree:        1876948 kB/SwapTotal:       1877852 kB | freq=2016000 | cpu_temp=75800
+[soak min=4 t=240.8s] tok=174 tok/s=2.890 p50=332.32ms p95=441.04ms
+[soak_sys] VmRSS:	 1566700 kB | MemAvailable:    3255856 kB | SwapFree:        1876948 kB/SwapTotal:       1877852 kB | freq=2016000 | cpu_temp=71100
+[soak min=5 t=300.3s] tok=169 tok/s=2.839 p50=336.87ms p95=471.19ms
+[soak_sys] VmRSS:	 1568404 kB | MemAvailable:    3258308 kB | SwapFree:        1876948 kB/SwapTotal:       1877852 kB | freq=2016000 | cpu_temp=68200
+[soak DONE] total_tokens=890 elapsed=300.33s avg_tok/s=2.96

@@ -1,0 +1,23 @@
+# Build outputs
+build/
+*.o
+*.a
+
+# Model weights & generated sidecar caches
+*.gguf
+*.gguf.part
+*.safetensors
+*.safetensors.part
+*.bin
+*.tmp
+
+# Reference dumps & temp artifacts
+tests/*.npz
+*.f32
+*.log.tmp
+
+# OS / Editor metadata
+.DS_Store
+._*
+__pycache__/
+*.pyc

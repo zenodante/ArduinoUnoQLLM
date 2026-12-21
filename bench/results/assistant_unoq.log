@@ -1,0 +1,71 @@
+=== 0. Build assistant cluster mmap cache ===
+Hello! I am Gemma 4, a large language model developed by Google Deep
+==========================================
+=== UNO Q BENCH: EN (k=0 vs k=1 vs k=2) ===
+--- EN k=0 (single-step baseline) ---
+[engine] init_pack=0.3 ms, kv=12.38 MiB
+[prefill] tokens=23 total=1699.86 ms (13.53 tok/s) first_id=818
+[decode] emitted=64 rounds=63 tok/s=3.257 round_p50=291.97 ms round_p95=429.91 ms
+[breakdown ms/round] ple=6.23 attn_proj=41.63 attn_core=7.27 ffn=190.65 ple_inj=12.23 lm_head=48.67
+[after_decode] VmRSS:	 1558336 kB | MemAvailable:    3259952 kB | SwapFree:        1876936 kB/SwapTotal:       1877852 kB | freq=2016000 | cpu_temp=61000
+--- EN k=1 (Gemma 4 Assistant MTP, M=2) ---
+[engine] init_pack=0.3 ms, kv=12.38 MiB, assistant_init=0.7 ms (draft_k=1)
+[prefill] tokens=23 total=1568.99 ms (14.66 tok/s) first_id=818
+[decode] emitted=64 rounds=40 tok/s=4.245 round_p50=351.54 ms round_p95=422.58 ms
+[breakdown ms/round] ple=16.30 attn_proj=46.97 attn_core=14.18 ffn=209.25 ple_inj=17.09 lm_head=57.59
+[assistant] rounds=40 proposed=40 accepted=23 accept_rate=57.5% avg_commit=1.57 draft_ms/round=9.15
+[after_decode] VmRSS:	 1601512 kB | MemAvailable:    3257964 kB | SwapFree:        1876936 kB/SwapTotal:       1877852 kB | freq=2016000 | cpu_temp=65100
+--- EN k=2 (Gemma 4 Assistant MTP, M=3) ---
+[engine] init_pack=0.4 ms, kv=12.38 MiB, assistant_init=0.6 ms (draft_k=2)
+[prefill] tokens=23 total=1460.73 ms (15.75 tok/s) first_id=818
+[decode] emitted=64 rounds=35 tok/s=1.799 round_p50=964.23 ms round_p95=1060.68 ms
+[breakdown ms/round] ple=26.18 attn_proj=123.88 attn_core=25.36 ffn=587.20 ple_inj=32.03 lm_head=181.26
+[assistant] rounds=35 proposed=70 accepted=28 accept_rate=40.0% avg_commit=1.80 draft_ms/round=24.25
+[after_decode] VmRSS:	 1607784 kB | MemAvailable:    3261620 kB | SwapFree:        1876936 kB/SwapTotal:       1877852 kB | freq=2016000 | cpu_temp=62300
+[PASS] UNO Q EN: k=0, k=1, k=2 output 100% IDENTICAL!
+==========================================
+=== UNO Q BENCH: ZH (k=0 vs k=1 vs k=2) ===
+--- ZH k=0 (single-step baseline) ---
+[engine] init_pack=0.3 ms, kv=12.38 MiB
+[prefill] tokens=26 total=1687.36 ms (15.41 tok/s) first_id=1018
+[decode] emitted=64 rounds=63 tok/s=3.272 round_p50=293.78 ms round_p95=386.81 ms
+[breakdown ms/round] ple=6.48 attn_proj=41.20 attn_core=7.45 ffn=188.96 ple_inj=12.22 lm_head=48.95
+[after_decode] VmRSS:	 1558140 kB | MemAvailable:    3257172 kB | SwapFree:        1876936 kB/SwapTotal:       1877852 kB | freq=2016000 | cpu_temp=67900
+--- ZH k=1 (Gemma 4 Assistant MTP, M=2) ---
+[engine] init_pack=0.3 ms, kv=12.38 MiB, assistant_init=0.6 ms (draft_k=1)
+[prefill] tokens=26 total=1721.71 ms (15.10 tok/s) first_id=1018
+[decode] emitted=64 rounds=44 tok/s=3.917 round_p50=340.74 ms round_p95=448.74 ms
+[breakdown ms/round] ple=15.49 attn_proj=45.47 attn_core=14.00 ffn=208.69 ple_inj=15.38 lm_head=57.68
+[assistant] rounds=44 proposed=44 accepted=19 accept_rate=43.2% avg_commit=1.43 draft_ms/round=8.35
+[after_decode] VmRSS:	 1594204 kB | MemAvailable:    3249516 kB | SwapFree:        1876936 kB/SwapTotal:       1877852 kB | freq=2016000 | cpu_temp=70100
+--- ZH k=2 (Gemma 4 Assistant MTP, M=3) ---
+[engine] init_pack=0.2 ms, kv=12.38 MiB, assistant_init=0.7 ms (draft_k=2)
+[prefill] tokens=26 total=1690.70 ms (15.38 tok/s) first_id=1018
+[decode] emitted=64 rounds=39 tok/s=1.638 round_p50=958.41 ms round_p95=1074.56 ms
+[breakdown ms/round] ple=25.11 attn_proj=121.39 attn_core=25.79 ffn=578.92 ple_inj=31.97 lm_head=178.02
+[assistant] rounds=39 proposed=77 accepted=24 accept_rate=31.2% avg_commit=1.62 draft_ms/round=23.99
+[after_decode] VmRSS:	 1596648 kB | MemAvailable:    3259484 kB | SwapFree:        1876936 kB/SwapTotal:       1877852 kB | freq=2016000 | cpu_temp=68200
+[PASS] UNO Q ZH: k=0, k=1, k=2 output 100% IDENTICAL!
+==========================================
+=== UNO Q BENCH: CODE (k=0 vs k=1 vs k=2) ===
+--- CODE k=0 (single-step baseline) ---
+[engine] init_pack=0.3 ms, kv=12.38 MiB
+[prefill] tokens=25 total=1825.65 ms (13.69 tok/s) first_id=8291
+[decode] emitted=64 rounds=63 tok/s=3.245 round_p50=294.89 ms round_p95=388.03 ms
+[breakdown ms/round] ple=10.47 attn_proj=41.44 attn_core=7.11 ffn=187.92 ple_inj=12.16 lm_head=48.76
+[after_decode] VmRSS:	 1558008 kB | MemAvailable:    3260668 kB | SwapFree:        1876936 kB/SwapTotal:       1877852 kB | freq=2016000 | cpu_temp=71400
+--- CODE k=1 (Gemma 4 Assistant MTP, M=2) ---
+[engine] init_pack=0.2 ms, kv=12.38 MiB, assistant_init=0.5 ms (draft_k=1)
+[prefill] tokens=25 total=1714.58 ms (14.58 tok/s) first_id=8291
+[decode] emitted=64 rounds=38 tok/s=4.408 round_p50=355.66 ms round_p95=465.71 ms
+[breakdown ms/round] ple=13.78 attn_proj=46.55 attn_core=14.74 ffn=217.65 ple_inj=16.69 lm_head=57.57
+[assistant] rounds=38 proposed=38 accepted=25 accept_rate=65.8% avg_commit=1.66 draft_ms/round=8.69
+[after_decode] VmRSS:	 1601796 kB | MemAvailable:    3252396 kB | SwapFree:        1876936 kB/SwapTotal:       1877852 kB | freq=2016000 | cpu_temp=70100
+--- CODE k=2 (Gemma 4 Assistant MTP, M=3) ---
+[engine] init_pack=0.2 ms, kv=12.38 MiB, assistant_init=0.6 ms (draft_k=2)
+[prefill] tokens=25 total=1763.53 ms (14.18 tok/s) first_id=8291
+[decode] emitted=64 rounds=32 tok/s=2.019 round_p50=958.29 ms round_p95=1044.94 ms
+[breakdown ms/round] ple=26.73 attn_proj=119.57 attn_core=23.39 ffn=575.68 ple_inj=29.55 lm_head=176.13
+[assistant] rounds=32 proposed=63 accepted=31 accept_rate=49.2% avg_commit=1.97 draft_ms/round=23.60
+[after_decode] VmRSS:	 1607008 kB | MemAvailable:    3258960 kB | SwapFree:        1876936 kB/SwapTotal:       1877852 kB | freq=2016000 | cpu_temp=70400
+[PASS] UNO Q CODE: k=0, k=1, k=2 output 100% IDENTICAL!
