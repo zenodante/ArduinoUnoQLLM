@@ -68,7 +68,7 @@ int main(int argc, char **argv) try {
                   << "  --ctx <C>                 Max context (default 1024)\n"
                   << "  --threads <T>             Threads 1..4 (default 4)\n"
                   << "  --chunk <B>               Prefill chunk size (default 16)\n"
-                  << "  --kv <fp16|fp32>          KV cache precision (default fp16)\n"
+                  << "  --kv <fp16|q8|fp32>       KV cache precision (default fp16; q8 recommended for 8K-32K)\n"
                   << "  --backend <scalar|neon_fp32|neon_a8> (default neon_a8)\n"
                   << "  --no-unpack-head          Disable Q6<8> +96 MiB head packing\n"
                   << "  --head-cache <path>       Optional mmap sidecar file for Q6<8> head\n"
@@ -87,6 +87,7 @@ int main(int argc, char **argv) try {
                   << "  --dump-dir <dir>          Dump M1 checkpoints for reference diff\n"
                   << "  --verify-prune            Compare pruned vs full prefill logits/KV\n"
                   << "  --bench-fixed <P>,<D>     Fixed-ID replay: P prefill tokens, D decode steps\n"
+                  << "  --bench-kv <L>,<D>        Fill KV to L positions, then time D real decode steps (for 4K-32K bench)\n"
                   << "  --soak-seconds <S>        Continuous soak test resetting session when full\n"
                   << "  --warm                    Warm hot weights before timing\n";
         return 1;
@@ -110,6 +111,7 @@ int main(int argc, char **argv) try {
     float draft_min_gap = 4.0f;
     bool use_rerank = true;
     int bench_p = 0, bench_d = 0;
+    int bench_kv_len = 0, bench_kv_d = 0;
     int soak_seconds = 0;
     KvPrecision kv_prec = KvPrecision::FP16;
     Backend backend = Backend::NeonA8;
@@ -135,7 +137,13 @@ int main(int argc, char **argv) try {
         else if (a == "--ctx") ctx = std::stoi(next());
         else if (a == "--threads") threads = std::stoi(next());
         else if (a == "--chunk") chunk = std::stoi(next());
-        else if (a == "--kv") kv_prec = (next() == "fp32") ? KvPrecision::FP32 : KvPrecision::FP16;
+        else if (a == "--kv") {
+            std::string kv = next();
+            if (kv == "fp32") kv_prec = KvPrecision::FP32;
+            else if (kv == "q8" || kv == "q8_0" || kv == "int8") kv_prec = KvPrecision::Q8_0;
+            else if (kv == "fp16") kv_prec = KvPrecision::FP16;
+            else throw std::runtime_error("unknown --kv precision: " + kv);
+        }
         else if (a == "--backend") {
             std::string b = next();
             if (b == "scalar") backend = Backend::ScalarFP32;
@@ -165,6 +173,12 @@ int main(int argc, char **argv) try {
             if (c == std::string::npos) throw std::runtime_error("expected P,D");
             bench_p = std::stoi(v.substr(0, c));
             bench_d = std::stoi(v.substr(c + 1));
+        } else if (a == "--bench-kv") {
+            std::string v = next();
+            size_t c = v.find(',');
+            if (c == std::string::npos) throw std::runtime_error("expected L,D");
+            bench_kv_len = std::stoi(v.substr(0, c));
+            bench_kv_d = std::stoi(v.substr(c + 1));
         } else if (a == "--soak-seconds") soak_seconds = std::stoi(next());
         else if (a == "--warm") warm = true;
         else throw std::runtime_error("unknown option: " + a);
@@ -340,6 +354,58 @@ int main(int argc, char **argv) try {
                       << " other=" << da.ffn_other_ms / n << "\n";
         }
         print_linux_mem_thermal(std::cerr, "after_bench");
+        return 0;
+    }
+
+    // Long-context KV decode benchmark: populates L positions with unit-RMS normed K/V then times D real decode steps
+    if (bench_kv_len > 0 && bench_kv_d > 0) {
+        if (bench_kv_len + bench_kv_d > sess.max_context()) {
+            throw std::runtime_error("--bench-kv L+D exceeds --ctx");
+        }
+        std::vector<float> kbuf(512), vbuf(512);
+        for (int p = 0; p < bench_kv_len; ++p) {
+            for (int d = 0; d < 512; ++d) {
+                kbuf[size_t(d)] = std::sin(0.013f * float(p + 1) + 0.071f * float(d)) * 0.7f;
+                vbuf[size_t(d)] = std::cos(0.017f * float(p + 1) + 0.053f * float(d)) * 0.7f;
+            }
+            for (int l = 0; l < 15; ++l) {
+                sess.write_kv(l, p, kbuf.data(), vbuf.data());
+            }
+        }
+        sess.set_pos(bench_kv_len);
+        std::vector<int32_t> base_seq = {2, 105, 2364, 107, 9259, 236764, 67007, 236888};
+        std::vector<double> d_ms;
+        StepTiming da{};
+        int32_t cur = 9259;
+        for (int s = 0; s < bench_kv_d; ++s) {
+            StepTiming st{};
+            cur = engine.decode_step(sess, base_seq[size_t(s) % base_seq.size()], samp, &st);
+            d_ms.push_back(st.total_ms);
+            da.ple_ms += st.ple_ms;
+            da.attn_proj_ms += st.attn_proj_ms;
+            da.attn_core_ms += st.attn_core_ms;
+            da.ffn_ms += st.ffn_ms;
+            da.ple_inject_ms += st.ple_inject_ms;
+            da.lm_head_ms += st.lm_head_ms;
+            da.total_ms += st.total_ms;
+        }
+        std::sort(d_ms.begin(), d_ms.end());
+        double mean_ms = da.total_ms / bench_kv_d;
+        double p50 = d_ms[d_ms.size() / 2];
+        double p95 = d_ms[std::min(d_ms.size() - 1, size_t(d_ms.size() * 95 / 100))];
+        std::cout << "[bench-kv] kv_len=" << bench_kv_len << " steps=" << bench_kv_d
+                  << " kv_mib=" << std::fixed << std::setprecision(2)
+                  << (double(sess.kv_bytes()) / (1024.0 * 1024.0))
+                  << " mean_ms=" << mean_ms << " tok/s=" << std::setprecision(3) << (1000.0 / mean_ms)
+                  << " p50=" << std::setprecision(2) << p50 << " ms p95=" << p95 << " ms\n"
+                  << "[breakdown ms/tok] ple=" << da.ple_ms / bench_kv_d
+                  << " attn_proj=" << da.attn_proj_ms / bench_kv_d
+                  << " attn_core=" << da.attn_core_ms / bench_kv_d
+                  << " ffn=" << da.ffn_ms / bench_kv_d
+                  << " ple_inj=" << da.ple_inject_ms / bench_kv_d
+                  << " lm_head=" << da.lm_head_ms / bench_kv_d
+                  << " last_id=" << cur << "\n";
+        print_linux_mem_thermal(std::cerr, "after_bench_kv");
         return 0;
     }
 

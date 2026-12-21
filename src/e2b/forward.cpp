@@ -1100,9 +1100,8 @@ void Engine::run_layer_triple(Session &sess, int layer_idx, int abs_pos0,
     if (timing) timing->attn_proj_ms += ms_since(t0);
 
     t0 = Clock::now();
-    for (int m = 0; m < 3; ++m) {
-        neon::attention_single_pos(sess, L.kv_source, L.is_global, D, abs_pos0 + m, q[m], ao[m], *pool_);
-    }
+    neon::attention_pair_pos(sess, L.kv_source, L.is_global, D, abs_pos0, q[0], q[1], ao[0], ao[1], *pool_);
+    neon::attention_single_pos(sess, L.kv_source, L.is_global, D, abs_pos0 + 2, q[2], ao[2], *pool_);
     if (timing) timing->attn_core_ms += ms_since(t0);
 
     t0 = Clock::now();

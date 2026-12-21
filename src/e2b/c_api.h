@@ -24,8 +24,8 @@ typedef struct e2b_engine_config {
 } e2b_engine_config_t;
 
 typedef struct e2b_session_config {
-    int max_context;     // default 1024 (supports 512, 1024, 2048, 4096)
-    int kv_fp32;         // 0 = FP16 KV (default, 12 MiB @ 1024), 1 = FP32 KV
+    int max_context;     // default 1024 (supports up to 32768+)
+    int kv_fp32;         // 0 = FP16 KV (default), 1 = FP32 KV, 2 = Q8_0 8-bit KV (recommended for 8K-32K)
     uint64_t seed;       // RNG seed for sampling
 } e2b_session_config_t;
 

@@ -113,7 +113,9 @@ int main(int argc, char **argv) try {
 
     auto ref = run_eval(mv, ids, Backend::NeonFP32, KvPrecision::FP32, threads);
     auto fp16kv = run_eval(mv, ids, Backend::NeonFP32, KvPrecision::FP16, threads);
+    auto q8kv = run_eval(mv, ids, Backend::NeonFP32, KvPrecision::Q8_0, threads);
     auto a8 = run_eval(mv, ids, Backend::NeonA8, KvPrecision::FP16, threads);
+    auto a8q8 = run_eval(mv, ids, Backend::NeonA8, KvPrecision::Q8_0, threads);
 
     auto report = [&](const char *name, const EvalStats &s) {
         double ref_nll = ref.nll_sum / ref.count;
@@ -135,7 +137,9 @@ int main(int argc, char **argv) try {
 
     report("NeonFP32 + FP32 KV", ref);
     report("NeonFP32 + FP16 KV", fp16kv);
+    report("NeonFP32 + Q8_0 KV", q8kv);
     report("NeonA8   + FP16 KV", a8);
+    report("NeonA8   + Q8_0 KV", a8q8);
     return 0;
 } catch (const std::exception &e) {
     std::cerr << "FATAL: " << e.what() << "\n";

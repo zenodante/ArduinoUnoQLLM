@@ -162,92 +162,230 @@ static void ffn_gate_up_gelu_bf16(const uint16_t *__restrict__ Wg,
     });
 }
 
-// 4-head NEON attention reusing target model's Layer 13 (sliding) or Layer 14 (global) KV cache.
+// 4-head GQA-fused NEON attention reusing target Layer 13 (sliding) or Layer 14 (global) KV cache.
+// Supports FP16, Q8_0 (A8xK8 integer dot), and FP32 KV with split-K online softmax for long contexts.
 static void assistant_attention_4heads(const Session &sess, int kv_source, bool is_global,
                                        int head_dim, int kv_len,
                                        const float *q, float *attn_out, ThreadPool &pool) {
     const int start = is_global ? 0 : std::max(0, kv_len - 512);
     const int len = kv_len - start;
-    const bool fp16_kv = (sess.kv_precision() == KvPrecision::FP16);
+    const KvPrecision prec = sess.kv_precision();
 
-    auto run_head = [&](int h) {
-        const float *qh = q + size_t(h) * size_t(head_dim);
-        float scores_stack[4096];
-        std::vector<float> scores_heap;
-        float *scores = (len <= 4096) ? scores_stack : (scores_heap.resize(size_t(len)), scores_heap.data());
-
-        float max_s = -std::numeric_limits<float>::infinity();
-        if (fp16_kv) {
-            for (int i = 0; i < len; ++i) {
-                const uint16_t *kp = sess.k_fp16_ptr(kv_source, start + i);
-                float32x4_t a0 = vdupq_n_f32(0.0f);
-                float32x4_t a1 = vdupq_n_f32(0.0f);
-                for (int d = 0; d < head_dim; d += 8) {
-                    float16x8_t kh = vreinterpretq_f16_u16(vld1q_u16(kp + d));
-                    a0 = vfmaq_f32(a0, vld1q_f32(qh + d), vcvt_f32_f16(vget_low_f16(kh)));
-                    a1 = vfmaq_f32(a1, vld1q_f32(qh + d + 4), vcvt_f32_f16(vget_high_f16(kh)));
-                }
-                float dot = vaddvq_f32(vaddq_f32(a0, a1));
-                scores[i] = dot;
-                if (dot > max_s) max_s = dot;
-            }
-        } else {
+    if (prec == KvPrecision::FP32) {
+        auto run_head = [&](int h) {
+            const float *qh = q + size_t(h) * size_t(head_dim);
+            std::vector<float> scores(static_cast<size_t>(len));
+            float max_s = -std::numeric_limits<float>::infinity();
             float dummy[1];
             for (int i = 0; i < len; ++i) {
                 const float *kp = sess.read_k_f32(kv_source, start + i, dummy);
-                float32x4_t a0 = vdupq_n_f32(0.0f);
-                float32x4_t a1 = vdupq_n_f32(0.0f);
+                float32x4_t a0 = vdupq_n_f32(0.0f), a1 = vdupq_n_f32(0.0f);
                 for (int d = 0; d < head_dim; d += 8) {
                     a0 = vfmaq_f32(a0, vld1q_f32(qh + d), vld1q_f32(kp + d));
                     a1 = vfmaq_f32(a1, vld1q_f32(qh + d + 4), vld1q_f32(kp + d + 4));
                 }
                 float dot = vaddvq_f32(vaddq_f32(a0, a1));
-                scores[i] = dot;
+                scores[size_t(i)] = dot;
                 if (dot > max_s) max_s = dot;
             }
-        }
-
-        float sum_exp = 0.0f;
-        for (int i = 0; i < len; ++i) {
-            float e = std::exp(scores[i] - max_s);
-            scores[i] = e;
-            sum_exp += e;
-        }
-        const float inv_sum = 1.0f / sum_exp;
-        float *oh = attn_out + size_t(h) * size_t(head_dim);
-        std::memset(oh, 0, size_t(head_dim) * sizeof(float));
-
-        if (fp16_kv) {
+            float sum_exp = 0.0f;
+            for (int i = 0; i < len; ++i) { float e = std::exp(scores[size_t(i)] - max_s); scores[size_t(i)] = e; sum_exp += e; }
+            const float inv_sum = 1.0f / sum_exp;
+            float *oh = attn_out + size_t(h) * size_t(head_dim);
+            std::memset(oh, 0, size_t(head_dim) * sizeof(float));
             for (int i = 0; i < len; ++i) {
-                float32x4_t wp = vdupq_n_f32(scores[i] * inv_sum);
-                const uint16_t *vp = sess.v_fp16_ptr(kv_source, start + i);
-                for (int d = 0; d < head_dim; d += 8) {
-                    float16x8_t vh = vreinterpretq_f16_u16(vld1q_u16(vp + d));
-                    vst1q_f32(oh + d, vfmaq_f32(vld1q_f32(oh + d), wp, vcvt_f32_f16(vget_low_f16(vh))));
-                    vst1q_f32(oh + d + 4, vfmaq_f32(vld1q_f32(oh + d + 4), wp, vcvt_f32_f16(vget_high_f16(vh))));
-                }
-            }
-        } else {
-            float dummy[1];
-            for (int i = 0; i < len; ++i) {
-                float32x4_t wp = vdupq_n_f32(scores[i] * inv_sum);
+                float32x4_t wp = vdupq_n_f32(scores[size_t(i)] * inv_sum);
                 const float *vp = sess.read_v_f32(kv_source, start + i, dummy);
                 for (int d = 0; d < head_dim; d += 8) {
                     vst1q_f32(oh + d, vfmaq_f32(vld1q_f32(oh + d), wp, vld1q_f32(vp + d)));
                     vst1q_f32(oh + d + 4, vfmaq_f32(vld1q_f32(oh + d + 4), wp, vld1q_f32(vp + d + 4)));
                 }
             }
+        };
+        for (int h = 0; h < 4; ++h) run_head(h);
+        return;
+    }
+
+    const bool use_q8 = sess.layer_is_q8(kv_source);
+    alignas(64) int8_t qq[4][512];
+    alignas(64) float qs[16][4];
+    const int nb = head_dim / 32;
+    if (use_q8) {
+        for (int h = 0; h < 4; ++h) {
+            const float *qh = q + size_t(h) * size_t(head_dim);
+            for (int b = 0; b < nb; ++b) {
+                const float *p = qh + b * 32;
+                int8_t *dst = qq[h] + b * 32;
+                float amax = 0.0f;
+                for (int i = 0; i < 32; ++i) { float a = std::fabs(p[i]); if (a > amax) amax = a; }
+                if (amax == 0.0f) {
+                    qs[b][h] = 0.0f;
+                    std::memset(dst, 0, 32);
+                } else {
+                    qs[b][h] = amax / 127.0f;
+                    float inv = 127.0f / amax;
+                    for (int i = 0; i < 32; ++i) {
+                        int v = int(std::lrintf(p[i] * inv));
+                        dst[i] = int8_t(v > 127 ? 127 : (v < -127 ? -127 : v));
+                    }
+                }
+            }
+        }
+    }
+
+    struct alignas(64) Part4 {
+        float max_s[4];
+        float sum_e[4];
+        alignas(64) float out[4][512];
+    };
+    constexpr int kTile = 256;
+
+    auto run_slice = [&](int i0, int i1, Part4 &part) {
+        for (int h = 0; h < 4; ++h) {
+            part.max_s[h] = -std::numeric_limits<float>::infinity();
+            part.sum_e[h] = 0.0f;
+            std::memset(part.out[h], 0, size_t(head_dim) * sizeof(float));
+        }
+        if (i0 >= i1) return;
+        alignas(64) float sc[kTile][4];
+        for (int t0 = i0; t0 < i1; t0 += kTile) {
+            const int tlen = std::min(kTile, i1 - t0);
+            float tmax[4] = {-std::numeric_limits<float>::infinity(), -std::numeric_limits<float>::infinity(),
+                             -std::numeric_limits<float>::infinity(), -std::numeric_limits<float>::infinity()};
+            for (int ti = 0; ti < tlen; ++ti) {
+                const int pos = start + t0 + ti;
+                if (use_q8) {
+                    const int8_t *k8 = sess.k_q8_ptr(kv_source, pos);
+                    const float *ks = sess.k_q8_scales(kv_source, pos);
+                    float32x4_t acc = vdupq_n_f32(0.0f);
+                    for (int b = 0; b < nb; ++b) {
+                        const int off = b * 32;
+                        int8x16_t klo = vld1q_s8(k8 + off), khi = vld1q_s8(k8 + off + 16);
+                        int8x8_t klo_l = vget_low_s8(klo), khi_l = vget_low_s8(khi);
+                        auto d1 = [&](const int8_t *qp) -> int32x4_t {
+                            int8x16_t ql = vld1q_s8(qp), qh = vld1q_s8(qp + 16);
+                            int16x8_t pl = vmlal_high_s8(vmull_s8(vget_low_s8(ql), klo_l), ql, klo);
+                            int16x8_t ph = vmlal_high_s8(vmull_s8(vget_low_s8(qh), khi_l), qh, khi);
+                            return vpadalq_s16(vpaddlq_s16(pl), ph);
+                        };
+                        int32x4_t d4 = vpaddq_s32(vpaddq_s32(d1(qq[0] + off), d1(qq[1] + off)),
+                                                  vpaddq_s32(d1(qq[2] + off), d1(qq[3] + off)));
+                        acc = vfmaq_f32(acc, vcvtq_f32_s32(d4), vmulq_n_f32(vld1q_f32(qs[b]), ks[b]));
+                    }
+                    vst1q_f32(sc[ti], acc);
+                } else {
+                    const uint16_t *kp = sess.k_fp16_ptr(kv_source, pos);
+                    const float *qh[4] = {q, q + head_dim, q + 2 * head_dim, q + 3 * head_dim};
+                    float32x4_t a0 = vdupq_n_f32(0.0f), a1 = vdupq_n_f32(0.0f);
+                    float32x4_t a2 = vdupq_n_f32(0.0f), a3 = vdupq_n_f32(0.0f);
+                    for (int d = 0; d < head_dim; d += 8) {
+                        float16x8_t kh = vreinterpretq_f16_u16(vld1q_u16(kp + d));
+                        float32x4_t kl = vcvt_f32_f16(vget_low_f16(kh)), k2 = vcvt_f32_f16(vget_high_f16(kh));
+                        a0 = vfmaq_f32(a0, vld1q_f32(qh[0] + d), kl); a0 = vfmaq_f32(a0, vld1q_f32(qh[0] + d + 4), k2);
+                        a1 = vfmaq_f32(a1, vld1q_f32(qh[1] + d), kl); a1 = vfmaq_f32(a1, vld1q_f32(qh[1] + d + 4), k2);
+                        a2 = vfmaq_f32(a2, vld1q_f32(qh[2] + d), kl); a2 = vfmaq_f32(a2, vld1q_f32(qh[2] + d + 4), k2);
+                        a3 = vfmaq_f32(a3, vld1q_f32(qh[3] + d), kl); a3 = vfmaq_f32(a3, vld1q_f32(qh[3] + d + 4), k2);
+                    }
+                    vst1q_f32(sc[ti], vpaddq_f32(vpaddq_f32(a0, a1), vpaddq_f32(a2, a3)));
+                }
+                for (int h = 0; h < 4; ++h) if (sc[ti][h] > tmax[h]) tmax[h] = sc[ti][h];
+            }
+            for (int h = 0; h < 4; ++h) {
+                if (tmax[h] > part.max_s[h]) {
+                    if (part.sum_e[h] > 0.0f) {
+                        float a = std::exp(part.max_s[h] - tmax[h]);
+                        part.sum_e[h] *= a;
+                        float32x4_t va = vdupq_n_f32(a);
+                        for (int d = 0; d < head_dim; d += 4) vst1q_f32(part.out[h] + d, vmulq_f32(vld1q_f32(part.out[h] + d), va));
+                    }
+                    part.max_s[h] = tmax[h];
+                }
+            }
+            for (int ti = 0; ti < tlen; ++ti) {
+                for (int h = 0; h < 4; ++h) {
+                    float e = std::exp(sc[ti][h] - part.max_s[h]);
+                    sc[ti][h] = e;
+                    part.sum_e[h] += e;
+                }
+            }
+            for (int ti = 0; ti < tlen; ++ti) {
+                float mw = std::max({sc[ti][0], sc[ti][1], sc[ti][2], sc[ti][3]});
+                if (mw == 0.0f) continue;
+                const int pos = start + t0 + ti;
+                if (use_q8) {
+                    const int8_t *v8 = sess.v_q8_ptr(kv_source, pos);
+                    const float *vs = sess.v_q8_scales(kv_source, pos);
+                    for (int b = 0; b < nb; ++b) {
+                        const float vsc = vs[b];
+                        for (int half = 0; half < 2; ++half) {
+                            const int d = b * 32 + half * 16;
+                            int8x16_t vb = vld1q_s8(v8 + d);
+                            int16x8_t vl = vmovl_s8(vget_low_s8(vb)), vh = vmovl_s8(vget_high_s8(vb));
+                            float32x4_t f0 = vcvtq_f32_s32(vmovl_s16(vget_low_s16(vl)));
+                            float32x4_t f1 = vcvtq_f32_s32(vmovl_s16(vget_high_s16(vl)));
+                            float32x4_t f2 = vcvtq_f32_s32(vmovl_s16(vget_low_s16(vh)));
+                            float32x4_t f3 = vcvtq_f32_s32(vmovl_s16(vget_high_s16(vh)));
+                            for (int h = 0; h < 4; ++h) {
+                                if (sc[ti][h] == 0.0f) continue;
+                                float32x4_t wh = vdupq_n_f32(sc[ti][h] * vsc);
+                                float *oh = part.out[h] + d;
+                                vst1q_f32(oh + 0, vfmaq_f32(vld1q_f32(oh + 0), wh, f0));
+                                vst1q_f32(oh + 4, vfmaq_f32(vld1q_f32(oh + 4), wh, f1));
+                                vst1q_f32(oh + 8, vfmaq_f32(vld1q_f32(oh + 8), wh, f2));
+                                vst1q_f32(oh + 12, vfmaq_f32(vld1q_f32(oh + 12), wh, f3));
+                            }
+                        }
+                    }
+                } else {
+                    const uint16_t *vp = sess.v_fp16_ptr(kv_source, pos);
+                    for (int d = 0; d < head_dim; d += 16) {
+                        float16x8_t v0 = vreinterpretq_f16_u16(vld1q_u16(vp + d));
+                        float16x8_t v1 = vreinterpretq_f16_u16(vld1q_u16(vp + d + 8));
+                        float32x4_t f0 = vcvt_f32_f16(vget_low_f16(v0)), f1 = vcvt_f32_f16(vget_high_f16(v0));
+                        float32x4_t f2 = vcvt_f32_f16(vget_low_f16(v1)), f3 = vcvt_f32_f16(vget_high_f16(v1));
+                        for (int h = 0; h < 4; ++h) {
+                            if (sc[ti][h] == 0.0f) continue;
+                            float32x4_t wh = vdupq_n_f32(sc[ti][h]);
+                            float *oh = part.out[h] + d;
+                            vst1q_f32(oh + 0, vfmaq_f32(vld1q_f32(oh + 0), wh, f0));
+                            vst1q_f32(oh + 4, vfmaq_f32(vld1q_f32(oh + 4), wh, f1));
+                            vst1q_f32(oh + 8, vfmaq_f32(vld1q_f32(oh + 8), wh, f2));
+                            vst1q_f32(oh + 12, vfmaq_f32(vld1q_f32(oh + 12), wh, f3));
+                        }
+                    }
+                }
+            }
         }
     };
 
-    if (len < 32 || pool.num_threads() == 1) {
-        for (int h = 0; h < 4; ++h) run_head(h);
+    const int nt = pool.num_threads();
+    if (len < 64 || nt == 1) {
+        Part4 part;
+        run_slice(0, len, part);
+        for (int h = 0; h < 4; ++h) {
+            float32x4_t inv = vdupq_n_f32(part.sum_e[h] > 0.0f ? (1.0f / part.sum_e[h]) : 0.0f);
+            float *oh = attn_out + size_t(h) * size_t(head_dim);
+            for (int d = 0; d < head_dim; d += 4) vst1q_f32(oh + d, vmulq_f32(vld1q_f32(part.out[h] + d), inv));
+        }
     } else {
-        pool.parallel_for([&](int tid, int nt) {
-            int h0 = 4 * tid / nt;
-            int h1 = 4 * (tid + 1) / nt;
-            for (int h = h0; h < h1; ++h) run_head(h);
+        std::vector<Part4> parts(static_cast<size_t>(nt));
+        pool.parallel_for([&](int tid, int n_t) {
+            run_slice(len * tid / n_t, len * (tid + 1) / n_t, parts[size_t(tid)]);
         });
+        for (int h = 0; h < 4; ++h) {
+            float gmax = -std::numeric_limits<float>::infinity();
+            for (int t = 0; t < nt; ++t) if (parts[size_t(t)].sum_e[h] > 0.0f && parts[size_t(t)].max_s[h] > gmax) gmax = parts[size_t(t)].max_s[h];
+            float gsum = 0.0f, scs[16]{};
+            for (int t = 0; t < nt; ++t) if (parts[size_t(t)].sum_e[h] > 0.0f) { scs[t] = std::exp(parts[size_t(t)].max_s[h] - gmax); gsum += parts[size_t(t)].sum_e[h] * scs[t]; }
+            float inv = gsum > 0.0f ? (1.0f / gsum) : 0.0f;
+            float *oh = attn_out + size_t(h) * size_t(head_dim);
+            std::memset(oh, 0, size_t(head_dim) * sizeof(float));
+            for (int t = 0; t < nt; ++t) {
+                if (scs[t] == 0.0f) continue;
+                float32x4_t ws = vdupq_n_f32(scs[t] * inv);
+                for (int d = 0; d < head_dim; d += 4) vst1q_f32(oh + d, vfmaq_f32(vld1q_f32(oh + d), ws, vld1q_f32(parts[size_t(t)].out[h] + d)));
+            }
+        }
     }
 }
 

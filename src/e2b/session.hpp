@@ -11,6 +11,7 @@ namespace e2b {
 
 enum class KvPrecision {
     FP16,
+    Q8_0,
     FP32,
 };
 
@@ -36,6 +37,11 @@ public:
     int max_chunk() const { return cfg_.max_chunk; }
     int local_ring_cap() const { return local_ring_cap_; }
     KvPrecision kv_precision() const { return cfg_.kv_precision; }
+    // Under Q8_0 mode, the 12 tiny local sliding-window layers (6.38 MiB constant) stay FP16
+    // for zero accuracy loss, while the 3 global layers (scaling to 32K) use Q8_0 8-bit storage.
+    bool layer_is_q8(int layer) const {
+        return cfg_.kv_precision == KvPrecision::Q8_0 && kv_[size_t(layer)].is_global;
+    }
 
     // Write K and V (already normed & RoPE'd for K, normed for V) for layer 0..14 at absolute pos.
     void write_kv(int layer, int abs_pos, const float *k, const float *v);
@@ -47,13 +53,19 @@ public:
     const uint16_t *k_fp16_ptr(int layer, int abs_pos) const;
     const uint16_t *v_fp16_ptr(int layer, int abs_pos) const;
 
-    // Precomputed RoPE tables:
-    // Local: 128 pairs per position -> offset = pos * 128
-    const float *rope_local_cos(int abs_pos) const { return &rope_local_cos_[size_t(abs_pos) * 128]; }
-    const float *rope_local_sin(int abs_pos) const { return &rope_local_sin_[size_t(abs_pos) * 128]; }
-    // Global: 64 active rotated pairs per position -> offset = pos * 64
-    const float *rope_global_cos(int abs_pos) const { return &rope_global_cos_[size_t(abs_pos) * 64]; }
-    const float *rope_global_sin(int abs_pos) const { return &rope_global_sin_[size_t(abs_pos) * 64]; }
+    // Direct Q8_0 pointer access when kv_precision == Q8_0:
+    //   data: `head_dim` signed int8 values (32B-aligned per row)
+    //   scales: `head_dim / 32` FP32 block scales (8 for D=256, 16 for D=512)
+    const int8_t *k_q8_ptr(int layer, int abs_pos) const;
+    const float *k_q8_scales(int layer, int abs_pos) const;
+    const int8_t *v_q8_ptr(int layer, int abs_pos) const;
+    const float *v_q8_scales(int layer, int abs_pos) const;
+
+    // Precomputed RoPE tables (up to 4096 positions; >4096 computed on demand in 4-slot ring cache)
+    const float *rope_local_cos(int abs_pos) const;
+    const float *rope_local_sin(int abs_pos) const;
+    const float *rope_global_cos(int abs_pos) const;
+    const float *rope_global_sin(int abs_pos) const;
 
     size_t kv_bytes() const;
 
@@ -83,6 +95,10 @@ private:
         int capacity = 0;  // local_ring_cap_ for local, max_context for global
         std::vector<uint16_t> k16;
         std::vector<uint16_t> v16;
+        std::vector<int8_t> k8;
+        std::vector<float> k8_s;
+        std::vector<int8_t> v8;
+        std::vector<float> v8_s;
         std::vector<float> k32;
         std::vector<float> v32;
     };
@@ -90,12 +106,25 @@ private:
     SessionConfig cfg_{};
     int pos_ = 0;
     int local_ring_cap_ = 0;
+    int rope_table_len_ = 0;
     std::array<KvLayer, 15> kv_{};
     std::vector<float> rope_local_cos_;
     std::vector<float> rope_local_sin_;
     std::vector<float> rope_global_cos_;
     std::vector<float> rope_global_sin_;
+    std::array<double, 128> inv_local_{};
+    std::array<double, 64> inv_global_{};
+    // 4-slot on-demand RoPE cache for abs_pos >= rope_table_len_ (supports M=1..3 simultaneously, 0 RAM bloat at 32K)
+    mutable std::array<int, 4> loc_cache_pos_{-1, -1, -1, -1};
+    mutable std::array<std::array<float, 128>, 4> loc_cos_cache_{};
+    mutable std::array<std::array<float, 128>, 4> loc_sin_cache_{};
+    mutable std::array<int, 4> glo_cache_pos_{-1, -1, -1, -1};
+    mutable std::array<std::array<float, 64>, 4> glo_cos_cache_{};
+    mutable std::array<std::array<float, 64>, 4> glo_sin_cache_{};
     std::mt19937_64 rng_{42};
+
+    void fill_local_rope(int abs_pos) const;
+    void fill_global_rope(int abs_pos) const;
 };
 
 }  // namespace e2b

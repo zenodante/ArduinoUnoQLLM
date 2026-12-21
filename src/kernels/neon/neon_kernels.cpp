@@ -2120,36 +2120,426 @@ int32_t lm_head_q6_k_f32_m1(const TensorView &W, const float *x,
     return top_out && !top_out->empty() ? (*top_out)[0].id : 0;
 }
 
+// ============================================================================
+// GQA 8-Head Fused Flash-Decoding Attention (FP16 & Q8_0 KV, Split-K Online Softmax)
+// - Loads each K/V row ONCE for all 8 Q heads (and 16 Q heads in M=2 pair mode).
+// - Splits long sequences across threads (1x chip-wide DRAM read instead of 4x8=32x!).
+// - Uses 256-token L1D-resident online-softmax tiles (0 heap allocs even at 32K/128K).
+// ============================================================================
+namespace {
+
+struct alignas(64) Q8Query8Heads {
+    alignas(64) int8_t q[8][512];   // [head][dim]
+    alignas(64) float s[16][8];     // [block][head] for 1-load float32x4_t scale vectors
+};
+
+static inline void quantize_q_8heads(const float *q_f32, int head_dim, Q8Query8Heads &out) {
+    const int nb = head_dim / 32;
+    for (int h = 0; h < 8; ++h) {
+        const float *qh = q_f32 + size_t(h) * size_t(head_dim);
+        for (int b = 0; b < nb; ++b) {
+            const float *p = qh + b * 32;
+            int8_t *dst = out.q[h] + b * 32;
+            float32x4_t vmax = vdupq_n_f32(0.0f);
+            for (int i = 0; i < 32; i += 4) {
+                vmax = vmaxq_f32(vmax, vabsq_f32(vld1q_f32(p + i)));
+            }
+            float amax = vmaxvq_f32(vmax);
+            if (amax == 0.0f) {
+                out.s[b][h] = 0.0f;
+                int8x16_t z = vdupq_n_s8(0);
+                vst1q_s8(dst, z);
+                vst1q_s8(dst + 16, z);
+            } else {
+                const float scale = amax / 127.0f;
+                const float inv = 127.0f / amax;
+                out.s[b][h] = scale;
+                float32x4_t vinv = vdupq_n_f32(inv);
+                int8x16_t vmin = vdupq_n_s8(-127);
+                for (int half = 0; half < 2; ++half) {
+                    const float *hp = p + half * 16;
+                    int32x4_t i0 = vcvtnq_s32_f32(vmulq_f32(vld1q_f32(hp + 0), vinv));
+                    int32x4_t i1 = vcvtnq_s32_f32(vmulq_f32(vld1q_f32(hp + 4), vinv));
+                    int32x4_t i2 = vcvtnq_s32_f32(vmulq_f32(vld1q_f32(hp + 8), vinv));
+                    int32x4_t i3 = vcvtnq_s32_f32(vmulq_f32(vld1q_f32(hp + 12), vinv));
+                    int16x8_t s01 = vcombine_s16(vqmovn_s32(i0), vqmovn_s32(i1));
+                    int16x8_t s23 = vcombine_s16(vqmovn_s32(i2), vqmovn_s32(i3));
+                    int8x16_t q16 = vmaxq_s8(vcombine_s8(vqmovn_s16(s01), vqmovn_s16(s23)), vmin);
+                    vst1q_s8(dst + half * 16, q16);
+                }
+            }
+        }
+    }
+}
+
+// Overflow-free int8x32 dot product for 4 Q heads against 1 shared K8 block:
+// Each int16 lane sums 2 signed products (max 2*127*127 = 32258 <= 32767), then widens to int32.
+static inline int32x4_t dot32_q8_4heads(const int8_t *q0, const int8_t *q1,
+                                        const int8_t *q2, const int8_t *q3,
+                                        int8x16_t klo, int8x16_t khi,
+                                        int8x8_t klo_l, int8x8_t khi_l) {
+    auto d1 = [&](const int8_t *qp) -> int32x4_t {
+        int8x16_t ql = vld1q_s8(qp);
+        int8x16_t qh = vld1q_s8(qp + 16);
+        int16x8_t pl = vmlal_high_s8(vmull_s8(vget_low_s8(ql), klo_l), ql, klo);
+        int16x8_t ph = vmlal_high_s8(vmull_s8(vget_low_s8(qh), khi_l), qh, khi);
+        return vpadalq_s16(vpaddlq_s16(pl), ph);
+    };
+    int32x4_t s0 = d1(q0);
+    int32x4_t s1 = d1(q1);
+    int32x4_t s2 = d1(q2);
+    int32x4_t s3 = d1(q3);
+    return vpaddq_s32(vpaddq_s32(s0, s1), vpaddq_s32(s2, s3));
+}
+
+// Compute Q*K for all 8 Q heads against 1 shared Q8_0 K vector.
+static inline void dot_q8_8heads(const Q8Query8Heads &qq, const int8_t *__restrict__ k8,
+                                 const float *__restrict__ ks, int head_dim, float out8[8]) {
+    const int nb = head_dim / 32;
+    float32x4_t acc0 = vdupq_n_f32(0.0f);
+    float32x4_t acc1 = vdupq_n_f32(0.0f);
+    for (int b = 0; b < nb; ++b) {
+        const int off = b * 32;
+        int8x16_t klo = vld1q_s8(k8 + off);
+        int8x16_t khi = vld1q_s8(k8 + off + 16);
+        int8x8_t klo_l = vget_low_s8(klo);
+        int8x8_t khi_l = vget_low_s8(khi);
+        const float ksc = ks[b];
+        int32x4_t d0 = dot32_q8_4heads(qq.q[0] + off, qq.q[1] + off, qq.q[2] + off, qq.q[3] + off,
+                                       klo, khi, klo_l, khi_l);
+        int32x4_t d1 = dot32_q8_4heads(qq.q[4] + off, qq.q[5] + off, qq.q[6] + off, qq.q[7] + off,
+                                       klo, khi, klo_l, khi_l);
+        acc0 = vfmaq_f32(acc0, vcvtq_f32_s32(d0), vmulq_n_f32(vld1q_f32(&qq.s[b][0]), ksc));
+        acc1 = vfmaq_f32(acc1, vcvtq_f32_s32(d1), vmulq_n_f32(vld1q_f32(&qq.s[b][4]), ksc));
+    }
+    vst1q_f32(out8, acc0);
+    vst1q_f32(out8 + 4, acc1);
+}
+
+// Compute Q*K for all 8 Q heads against 1 shared FP16 K vector.
+static inline void dot_fp16_8heads(const float *q, const uint16_t *__restrict__ kp,
+                                   int head_dim, float out8[8]) {
+    const float *qh[8];
+    float32x4_t a[8];
+    for (int h = 0; h < 8; ++h) {
+        qh[h] = q + size_t(h) * size_t(head_dim);
+        a[h] = vdupq_n_f32(0.0f);
+    }
+    for (int d = 0; d < head_dim; d += 8) {
+        float16x8_t kh = vreinterpretq_f16_u16(vld1q_u16(kp + d));
+        float32x4_t kl = vcvt_f32_f16(vget_low_f16(kh));
+        float32x4_t k2 = vcvt_f32_f16(vget_high_f16(kh));
+        for (int h = 0; h < 8; ++h) {
+            a[h] = vfmaq_f32(a[h], vld1q_f32(qh[h] + d), kl);
+            a[h] = vfmaq_f32(a[h], vld1q_f32(qh[h] + d + 4), k2);
+        }
+    }
+    float32x4_t s01 = vpaddq_f32(a[0], a[1]);
+    float32x4_t s23 = vpaddq_f32(a[2], a[3]);
+    float32x4_t s45 = vpaddq_f32(a[4], a[5]);
+    float32x4_t s67 = vpaddq_f32(a[6], a[7]);
+    vst1q_f32(out8, vpaddq_f32(s01, s23));
+    vst1q_f32(out8 + 4, vpaddq_f32(s45, s67));
+}
+
+// Accumulate P*V for 8 Q heads from 1 shared Q8_0 V vector (amortizes int8->f32 across all 8 heads).
+static inline void accum_v_q8_8heads(const int8_t *__restrict__ v8, const float *__restrict__ vs,
+                                     int head_dim, const float w8[8], float out[8][512]) {
+    float max_w = 0.0f;
+    for (int h = 0; h < 8; ++h) if (w8[h] > max_w) max_w = w8[h];
+    if (max_w == 0.0f) return;
+
+    const int nb = head_dim / 32;
+    for (int b = 0; b < nb; ++b) {
+        const float vsc = vs[b];
+        const int off = b * 32;
+        for (int half = 0; half < 2; ++half) {
+            const int d = off + half * 16;
+            int8x16_t vb = vld1q_s8(v8 + d);
+            int16x8_t vl = vmovl_s8(vget_low_s8(vb));
+            int16x8_t vh = vmovl_s8(vget_high_s8(vb));
+            float32x4_t f0 = vcvtq_f32_s32(vmovl_s16(vget_low_s16(vl)));
+            float32x4_t f1 = vcvtq_f32_s32(vmovl_s16(vget_high_s16(vl)));
+            float32x4_t f2 = vcvtq_f32_s32(vmovl_s16(vget_low_s16(vh)));
+            float32x4_t f3 = vcvtq_f32_s32(vmovl_s16(vget_high_s16(vh)));
+            for (int h = 0; h < 8; ++h) {
+                if (w8[h] == 0.0f) continue;
+                float32x4_t wh = vdupq_n_f32(w8[h] * vsc);
+                float *oh = out[h] + d;
+                vst1q_f32(oh + 0, vfmaq_f32(vld1q_f32(oh + 0), wh, f0));
+                vst1q_f32(oh + 4, vfmaq_f32(vld1q_f32(oh + 4), wh, f1));
+                vst1q_f32(oh + 8, vfmaq_f32(vld1q_f32(oh + 8), wh, f2));
+                vst1q_f32(oh + 12, vfmaq_f32(vld1q_f32(oh + 12), wh, f3));
+            }
+        }
+    }
+}
+
+// Accumulate P*V for 8 Q heads from 1 shared FP16 V vector.
+static inline void accum_v_fp16_8heads(const uint16_t *__restrict__ vp, int head_dim,
+                                       const float w8[8], float out[8][512]) {
+    float max_w = 0.0f;
+    for (int h = 0; h < 8; ++h) if (w8[h] > max_w) max_w = w8[h];
+    if (max_w == 0.0f) return;
+
+    for (int d = 0; d < head_dim; d += 16) {
+        float16x8_t v0 = vreinterpretq_f16_u16(vld1q_u16(vp + d));
+        float16x8_t v1 = vreinterpretq_f16_u16(vld1q_u16(vp + d + 8));
+        float32x4_t f0 = vcvt_f32_f16(vget_low_f16(v0));
+        float32x4_t f1 = vcvt_f32_f16(vget_high_f16(v0));
+        float32x4_t f2 = vcvt_f32_f16(vget_low_f16(v1));
+        float32x4_t f3 = vcvt_f32_f16(vget_high_f16(v1));
+        for (int h = 0; h < 8; ++h) {
+            if (w8[h] == 0.0f) continue;
+            float32x4_t wh = vdupq_n_f32(w8[h]);
+            float *oh = out[h] + d;
+            vst1q_f32(oh + 0, vfmaq_f32(vld1q_f32(oh + 0), wh, f0));
+            vst1q_f32(oh + 4, vfmaq_f32(vld1q_f32(oh + 4), wh, f1));
+            vst1q_f32(oh + 8, vfmaq_f32(vld1q_f32(oh + 8), wh, f2));
+            vst1q_f32(oh + 12, vfmaq_f32(vld1q_f32(oh + 12), wh, f3));
+        }
+    }
+}
+
+struct alignas(64) AttnPartial {
+    float max_s[8];
+    float sum_e[8];
+    alignas(64) float out[8][512];
+};
+
+static inline void init_partial(AttnPartial &p, int head_dim) {
+    for (int h = 0; h < 8; ++h) {
+        p.max_s[h] = -std::numeric_limits<float>::infinity();
+        p.sum_e[h] = 0.0f;
+        std::memset(p.out[h], 0, size_t(head_dim) * sizeof(float));
+    }
+}
+
+static inline void rescale_head(float *oh, int head_dim, float alpha) {
+    float32x4_t va = vdupq_n_f32(alpha);
+    for (int d = 0; d < head_dim; d += 4) {
+        vst1q_f32(oh + d, vmulq_f32(vld1q_f32(oh + d), va));
+    }
+}
+
+static inline void merge_partials(const AttnPartial *parts, int nt,
+                                  int head_dim, float *attn_out) {
+    float scales[16]{};
+    for (int h = 0; h < 8; ++h) {
+        float gmax = -std::numeric_limits<float>::infinity();
+        for (int t = 0; t < nt; ++t) {
+            if (parts[t].sum_e[h] > 0.0f && parts[t].max_s[h] > gmax) {
+                gmax = parts[t].max_s[h];
+            }
+        }
+        float gsum = 0.0f;
+        for (int t = 0; t < nt; ++t) {
+            if (parts[t].sum_e[h] > 0.0f) {
+                float a = std::exp(parts[t].max_s[h] - gmax);
+                scales[t] = a;
+                gsum += parts[t].sum_e[h] * a;
+            } else {
+                scales[t] = 0.0f;
+            }
+        }
+        const float inv_gsum = (gsum > 0.0f) ? (1.0f / gsum) : 0.0f;
+        float *oh = attn_out + size_t(h) * size_t(head_dim);
+        std::memset(oh, 0, size_t(head_dim) * sizeof(float));
+        for (int t = 0; t < nt; ++t) {
+            if (scales[t] == 0.0f) continue;
+            float32x4_t ws = vdupq_n_f32(scales[t] * inv_gsum);
+            const float *src = parts[t].out[h];
+            for (int d = 0; d < head_dim; d += 4) {
+                vst1q_f32(oh + d, vfmaq_f32(vld1q_f32(oh + d), ws, vld1q_f32(src + d)));
+            }
+        }
+    }
+}
+
+// Register-clean 2-head local FP16 attention (zero stack spills on Cortex-A53, 1x KV load for 2 heads).
+static inline void run_local_2heads_m1(const Session &sess, int kv_source, int head_dim,
+                                       int start, int len, const float *q, float *attn_out, int h0) {
+    const float *qh0 = q + size_t(h0) * size_t(head_dim);
+    const float *qh1 = q + size_t(h0 + 1) * size_t(head_dim);
+    float sc0[512], sc1[512];
+    float mx0 = -std::numeric_limits<float>::infinity();
+    float mx1 = -std::numeric_limits<float>::infinity();
+    for (int i = 0; i < len; ++i) {
+        const uint16_t *kp = sess.k_fp16_ptr(kv_source, start + i);
+        if (i + 2 < len) __builtin_prefetch(sess.k_fp16_ptr(kv_source, start + i + 2), 0, 0);
+        float32x4_t a0 = vdupq_n_f32(0.0f), a1 = vdupq_n_f32(0.0f);
+        float32x4_t b0 = vdupq_n_f32(0.0f), b1 = vdupq_n_f32(0.0f);
+        for (int d = 0; d < head_dim; d += 8) {
+            float16x8_t kh = vreinterpretq_f16_u16(vld1q_u16(kp + d));
+            float32x4_t kl = vcvt_f32_f16(vget_low_f16(kh));
+            float32x4_t k2 = vcvt_f32_f16(vget_high_f16(kh));
+            a0 = vfmaq_f32(a0, vld1q_f32(qh0 + d), kl);
+            b0 = vfmaq_f32(b0, vld1q_f32(qh1 + d), kl);
+            a1 = vfmaq_f32(a1, vld1q_f32(qh0 + d + 4), k2);
+            b1 = vfmaq_f32(b1, vld1q_f32(qh1 + d + 4), k2);
+        }
+        float d0 = vaddvq_f32(vaddq_f32(a0, a1));
+        float d1 = vaddvq_f32(vaddq_f32(b0, b1));
+        sc0[i] = d0; sc1[i] = d1;
+        if (d0 > mx0) mx0 = d0;
+        if (d1 > mx1) mx1 = d1;
+    }
+    float se0 = 0.0f, se1 = 0.0f;
+    for (int i = 0; i < len; ++i) {
+        float e0 = std::exp(sc0[i] - mx0); sc0[i] = e0; se0 += e0;
+        float e1 = std::exp(sc1[i] - mx1); sc1[i] = e1; se1 += e1;
+    }
+    const float inv0 = 1.0f / se0, inv1 = 1.0f / se1;
+    float *oh0 = attn_out + size_t(h0) * size_t(head_dim);
+    float *oh1 = attn_out + size_t(h0 + 1) * size_t(head_dim);
+    std::memset(oh0, 0, size_t(head_dim) * sizeof(float));
+    std::memset(oh1, 0, size_t(head_dim) * sizeof(float));
+    for (int i = 0; i < len; ++i) {
+        const uint16_t *vp = sess.v_fp16_ptr(kv_source, start + i);
+        if (i + 2 < len) __builtin_prefetch(sess.v_fp16_ptr(kv_source, start + i + 2), 0, 0);
+        float32x4_t w0 = vdupq_n_f32(sc0[i] * inv0);
+        float32x4_t w1 = vdupq_n_f32(sc1[i] * inv1);
+        for (int d = 0; d < head_dim; d += 8) {
+            float16x8_t vh = vreinterpretq_f16_u16(vld1q_u16(vp + d));
+            float32x4_t vl = vcvt_f32_f16(vget_low_f16(vh));
+            float32x4_t v2 = vcvt_f32_f16(vget_high_f16(vh));
+            vst1q_f32(oh0 + d, vfmaq_f32(vld1q_f32(oh0 + d), w0, vl));
+            vst1q_f32(oh1 + d, vfmaq_f32(vld1q_f32(oh1 + d), w1, vl));
+            vst1q_f32(oh0 + d + 4, vfmaq_f32(vld1q_f32(oh0 + d + 4), w0, v2));
+            vst1q_f32(oh1 + d + 4, vfmaq_f32(vld1q_f32(oh1 + d + 4), w1, v2));
+        }
+    }
+}
+
+// Register-clean 2-head x 2-pos local FP16 attention (1x KV load serves 4 queries, bit-exact to M=1).
+static inline void run_local_2heads_m2(const Session &sess, int kv_source, int head_dim,
+                                       int start0, int start1, int pos0, int pos1,
+                                       const float *q0, const float *q1,
+                                       float *out0, float *out1, int h0) {
+    const int len0 = pos0 - start0 + 1;
+    const int len1 = pos1 - start1 + 1;
+    const int off0 = start1 - start0;
+    const int shared = pos0 - start1 + 1;
+    const float *q0a = q0 + size_t(h0) * size_t(head_dim);
+    const float *q0b = q0 + size_t(h0 + 1) * size_t(head_dim);
+    const float *q1a = q1 + size_t(h0) * size_t(head_dim);
+    const float *q1b = q1 + size_t(h0 + 1) * size_t(head_dim);
+    float s0a[512], s0b[512], s1a[512], s1b[512];
+    float m0a = -std::numeric_limits<float>::infinity(), m0b = -std::numeric_limits<float>::infinity();
+    float m1a = -std::numeric_limits<float>::infinity(), m1b = -std::numeric_limits<float>::infinity();
+
+    auto dot2 = [&](const uint16_t *kp, const float *qa, const float *qb, float &da, float &db) {
+        float32x4_t a0 = vdupq_n_f32(0.0f), a1 = vdupq_n_f32(0.0f);
+        float32x4_t b0 = vdupq_n_f32(0.0f), b1 = vdupq_n_f32(0.0f);
+        for (int d = 0; d < head_dim; d += 8) {
+            float16x8_t kh = vreinterpretq_f16_u16(vld1q_u16(kp + d));
+            float32x4_t kl = vcvt_f32_f16(vget_low_f16(kh)), k2 = vcvt_f32_f16(vget_high_f16(kh));
+            a0 = vfmaq_f32(a0, vld1q_f32(qa + d), kl); b0 = vfmaq_f32(b0, vld1q_f32(qb + d), kl);
+            a1 = vfmaq_f32(a1, vld1q_f32(qa + d + 4), k2); b1 = vfmaq_f32(b1, vld1q_f32(qb + d + 4), k2);
+        }
+        da = vaddvq_f32(vaddq_f32(a0, a1));
+        db = vaddvq_f32(vaddq_f32(b0, b1));
+    };
+
+    if (start0 < start1) {
+        dot2(sess.k_fp16_ptr(kv_source, start0), q0a, q0b, s0a[0], s0b[0]);
+        m0a = s0a[0]; m0b = s0b[0];
+    }
+    for (int i = 0; i < shared; ++i) {
+        const uint16_t *kp = sess.k_fp16_ptr(kv_source, start1 + i);
+        if (i + 2 < shared) __builtin_prefetch(sess.k_fp16_ptr(kv_source, start1 + i + 2), 0, 0);
+        float32x4_t a0 = vdupq_n_f32(0.0f), a1 = vdupq_n_f32(0.0f);
+        float32x4_t b0 = vdupq_n_f32(0.0f), b1 = vdupq_n_f32(0.0f);
+        float32x4_t c0 = vdupq_n_f32(0.0f), c1 = vdupq_n_f32(0.0f);
+        float32x4_t d0v = vdupq_n_f32(0.0f), d1v = vdupq_n_f32(0.0f);
+        for (int d = 0; d < head_dim; d += 8) {
+            float16x8_t kh = vreinterpretq_f16_u16(vld1q_u16(kp + d));
+            float32x4_t kl = vcvt_f32_f16(vget_low_f16(kh)), k2 = vcvt_f32_f16(vget_high_f16(kh));
+            a0 = vfmaq_f32(a0, vld1q_f32(q0a + d), kl); b0 = vfmaq_f32(b0, vld1q_f32(q0b + d), kl);
+            c0 = vfmaq_f32(c0, vld1q_f32(q1a + d), kl); d0v = vfmaq_f32(d0v, vld1q_f32(q1b + d), kl);
+            a1 = vfmaq_f32(a1, vld1q_f32(q0a + d + 4), k2); b1 = vfmaq_f32(b1, vld1q_f32(q0b + d + 4), k2);
+            c1 = vfmaq_f32(c1, vld1q_f32(q1a + d + 4), k2); d1v = vfmaq_f32(d1v, vld1q_f32(q1b + d + 4), k2);
+        }
+        float v0a = vaddvq_f32(vaddq_f32(a0, a1)), v0b = vaddvq_f32(vaddq_f32(b0, b1));
+        float v1a = vaddvq_f32(vaddq_f32(c0, c1)), v1b = vaddvq_f32(vaddq_f32(d0v, d1v));
+        s0a[off0 + i] = v0a; s0b[off0 + i] = v0b; s1a[i] = v1a; s1b[i] = v1b;
+        if (v0a > m0a) m0a = v0a;
+        if (v0b > m0b) m0b = v0b;
+        if (v1a > m1a) m1a = v1a;
+        if (v1b > m1b) m1b = v1b;
+    }
+    {
+        dot2(sess.k_fp16_ptr(kv_source, pos1), q1a, q1b, s1a[len1 - 1], s1b[len1 - 1]);
+        if (s1a[len1 - 1] > m1a) m1a = s1a[len1 - 1];
+        if (s1b[len1 - 1] > m1b) m1b = s1b[len1 - 1];
+    }
+
+    float se0a = 0.0f, se0b = 0.0f, se1a = 0.0f, se1b = 0.0f;
+    for (int i = 0; i < len0; ++i) {
+        s0a[i] = std::exp(s0a[i] - m0a); se0a += s0a[i];
+        s0b[i] = std::exp(s0b[i] - m0b); se0b += s0b[i];
+    }
+    for (int i = 0; i < len1; ++i) {
+        s1a[i] = std::exp(s1a[i] - m1a); se1a += s1a[i];
+        s1b[i] = std::exp(s1b[i] - m1b); se1b += s1b[i];
+    }
+    const float i0a = 1.0f / se0a, i0b = 1.0f / se0b, i1a = 1.0f / se1a, i1b = 1.0f / se1b;
+    float *o0a = out0 + size_t(h0) * size_t(head_dim), *o0b = out0 + size_t(h0 + 1) * size_t(head_dim);
+    float *o1a = out1 + size_t(h0) * size_t(head_dim), *o1b = out1 + size_t(h0 + 1) * size_t(head_dim);
+    std::memset(o0a, 0, size_t(head_dim) * sizeof(float)); std::memset(o0b, 0, size_t(head_dim) * sizeof(float));
+    std::memset(o1a, 0, size_t(head_dim) * sizeof(float)); std::memset(o1b, 0, size_t(head_dim) * sizeof(float));
+
+    auto acc2 = [&](const uint16_t *vp, float wa, float wb, float *oa, float *ob) {
+        float32x4_t va = vdupq_n_f32(wa), vb = vdupq_n_f32(wb);
+        for (int d = 0; d < head_dim; d += 8) {
+            float16x8_t vh = vreinterpretq_f16_u16(vld1q_u16(vp + d));
+            float32x4_t vl = vcvt_f32_f16(vget_low_f16(vh)), v2 = vcvt_f32_f16(vget_high_f16(vh));
+            vst1q_f32(oa + d, vfmaq_f32(vld1q_f32(oa + d), va, vl));
+            vst1q_f32(ob + d, vfmaq_f32(vld1q_f32(ob + d), vb, vl));
+            vst1q_f32(oa + d + 4, vfmaq_f32(vld1q_f32(oa + d + 4), va, v2));
+            vst1q_f32(ob + d + 4, vfmaq_f32(vld1q_f32(ob + d + 4), vb, v2));
+        }
+    };
+    if (start0 < start1) acc2(sess.v_fp16_ptr(kv_source, start0), s0a[0] * i0a, s0b[0] * i0b, o0a, o0b);
+    for (int i = 0; i < shared; ++i) {
+        const uint16_t *vp = sess.v_fp16_ptr(kv_source, start1 + i);
+        if (i + 2 < shared) __builtin_prefetch(sess.v_fp16_ptr(kv_source, start1 + i + 2), 0, 0);
+        float32x4_t w0a = vdupq_n_f32(s0a[off0 + i] * i0a), w0b = vdupq_n_f32(s0b[off0 + i] * i0b);
+        float32x4_t w1a = vdupq_n_f32(s1a[i] * i1a), w1b = vdupq_n_f32(s1b[i] * i1b);
+        for (int d = 0; d < head_dim; d += 8) {
+            float16x8_t vh = vreinterpretq_f16_u16(vld1q_u16(vp + d));
+            float32x4_t vl = vcvt_f32_f16(vget_low_f16(vh)), v2 = vcvt_f32_f16(vget_high_f16(vh));
+            vst1q_f32(o0a + d, vfmaq_f32(vld1q_f32(o0a + d), w0a, vl));
+            vst1q_f32(o0b + d, vfmaq_f32(vld1q_f32(o0b + d), w0b, vl));
+            vst1q_f32(o1a + d, vfmaq_f32(vld1q_f32(o1a + d), w1a, vl));
+            vst1q_f32(o1b + d, vfmaq_f32(vld1q_f32(o1b + d), w1b, vl));
+            vst1q_f32(o0a + d + 4, vfmaq_f32(vld1q_f32(o0a + d + 4), w0a, v2));
+            vst1q_f32(o0b + d + 4, vfmaq_f32(vld1q_f32(o0b + d + 4), w0b, v2));
+            vst1q_f32(o1a + d + 4, vfmaq_f32(vld1q_f32(o1a + d + 4), w1a, v2));
+            vst1q_f32(o1b + d + 4, vfmaq_f32(vld1q_f32(o1b + d + 4), w1b, v2));
+        }
+    }
+    acc2(sess.v_fp16_ptr(kv_source, pos1), s1a[len1 - 1] * i1a, s1b[len1 - 1] * i1b, o1a, o1b);
+}
+
+}  // namespace
+
 void attention_single_pos(const Session &sess, int kv_source, bool is_global,
                           int head_dim, int abs_pos,
                           const float *q, float *attn_out, ThreadPool &pool) {
     const int start = is_global ? 0 : std::max(0, abs_pos - 511);
     const int len = abs_pos - start + 1;
-    const bool fp16_kv = (sess.kv_precision() == KvPrecision::FP16);
+    const KvPrecision prec = sess.kv_precision();
 
-    auto run_head = [&](int h, float *scores) {
-        const float *qh = q + size_t(h) * size_t(head_dim);
-        float max_s = -std::numeric_limits<float>::infinity();
-        if (fp16_kv) {
-            for (int i = 0; i < len; ++i) {
-                const uint16_t *kp = sess.k_fp16_ptr(kv_source, start + i);
-                float32x4_t a0 = vdupq_n_f32(0.0f);
-                float32x4_t a1 = vdupq_n_f32(0.0f);
-                for (int d = 0; d < head_dim; d += 8) {
-                    float16x8_t kh = vreinterpretq_f16_u16(vld1q_u16(kp + d));
-                    a0 = vfmaq_f32(a0, vld1q_f32(qh + d), vcvt_f32_f16(vget_low_f16(kh)));
-                    a1 = vfmaq_f32(a1, vld1q_f32(qh + d + 4), vcvt_f32_f16(vget_high_f16(kh)));
-                }
-                float dot = vaddvq_f32(vaddq_f32(a0, a1));
-                scores[i] = dot;
-                if (dot > max_s) max_s = dot;
-            }
-        } else {
+    // FP32 KV reference path (used only by M3 quality eval)
+    if (prec == KvPrecision::FP32) {
+        auto run_head = [&](int h, float *scores) {
+            const float *qh = q + size_t(h) * size_t(head_dim);
+            float max_s = -std::numeric_limits<float>::infinity();
             float dummy[1];
             for (int i = 0; i < len; ++i) {
                 const float *kp = sess.read_k_f32(kv_source, start + i, dummy);
-                float32x4_t a0 = vdupq_n_f32(0.0f);
-                float32x4_t a1 = vdupq_n_f32(0.0f);
+                float32x4_t a0 = vdupq_n_f32(0.0f), a1 = vdupq_n_f32(0.0f);
                 for (int d = 0; d < head_dim; d += 8) {
                     a0 = vfmaq_f32(a0, vld1q_f32(qh + d), vld1q_f32(kp + d));
                     a1 = vfmaq_f32(a1, vld1q_f32(qh + d + 4), vld1q_f32(kp + d + 4));
@@ -2158,32 +2548,11 @@ void attention_single_pos(const Session &sess, int kv_source, bool is_global,
                 scores[i] = dot;
                 if (dot > max_s) max_s = dot;
             }
-        }
-
-        float sum_exp = 0.0f;
-        for (int i = 0; i < len; ++i) {
-            float e = std::exp(scores[i] - max_s);
-            scores[i] = e;
-            sum_exp += e;
-        }
-        const float inv_sum = 1.0f / sum_exp;
-        float *oh = attn_out + size_t(h) * size_t(head_dim);
-        std::memset(oh, 0, size_t(head_dim) * sizeof(float));
-
-        if (fp16_kv) {
-            for (int i = 0; i < len; ++i) {
-                float32x4_t wp = vdupq_n_f32(scores[i] * inv_sum);
-                const uint16_t *vp = sess.v_fp16_ptr(kv_source, start + i);
-                for (int d = 0; d < head_dim; d += 8) {
-                    float16x8_t vh = vreinterpretq_f16_u16(vld1q_u16(vp + d));
-                    float32x4_t o0 = vfmaq_f32(vld1q_f32(oh + d), wp, vcvt_f32_f16(vget_low_f16(vh)));
-                    float32x4_t o1 = vfmaq_f32(vld1q_f32(oh + d + 4), wp, vcvt_f32_f16(vget_high_f16(vh)));
-                    vst1q_f32(oh + d, o0);
-                    vst1q_f32(oh + d + 4, o1);
-                }
-            }
-        } else {
-            float dummy[1];
+            float sum_exp = 0.0f;
+            for (int i = 0; i < len; ++i) { float e = std::exp(scores[i] - max_s); scores[i] = e; sum_exp += e; }
+            const float inv_sum = 1.0f / sum_exp;
+            float *oh = attn_out + size_t(h) * size_t(head_dim);
+            std::memset(oh, 0, size_t(head_dim) * sizeof(float));
             for (int i = 0; i < len; ++i) {
                 float32x4_t wp = vdupq_n_f32(scores[i] * inv_sum);
                 const float *vp = sess.read_v_f32(kv_source, start + i, dummy);
@@ -2192,23 +2561,110 @@ void attention_single_pos(const Session &sess, int kv_source, bool is_global,
                     vst1q_f32(oh + d + 4, vfmaq_f32(vld1q_f32(oh + d + 4), wp, vld1q_f32(vp + d + 4)));
                 }
             }
+        };
+        std::vector<float> sp(static_cast<size_t>(len));
+        for (int h = 0; h < 8; ++h) run_head(h, sp.data());
+        return;
+    }
+
+    const bool use_q8 = sess.layer_is_q8(kv_source);
+    Q8Query8Heads qq{};
+    if (use_q8) quantize_q_8heads(q, head_dim, qq);
+
+    // Deterministic fixed-256-token block Flash-Decoding:
+    // - Local layers (len <= 512, always FP16): exact linear pass per head-group so M=1 == M=2 bit-exact!
+    // - Global layers (start == 0, up to 32K): fixed 256-token blocks [b*256 .. min((b+1)*256, len))
+    //   computed in parallel across threads and merged in deterministic block order 0..B-1 ->
+    //   100% bit-exact M=1 == M=2 == M=3 at EVERY position 0..32768!
+    constexpr int kTile = 256;
+
+    if (!is_global) {
+        if (len < 32 || pool.num_threads() == 1) {
+            for (int h = 0; h < 8; h += 2) {
+                run_local_2heads_m1(sess, kv_source, head_dim, start, len, q, attn_out, h);
+            }
+        } else {
+            pool.parallel_for([&](int tid, int nt) {
+                const int p0 = 4 * tid / nt;
+                const int p1 = 4 * (tid + 1) / nt;
+                for (int p = p0; p < p1; ++p) {
+                    run_local_2heads_m1(sess, kv_source, head_dim, start, len, q, attn_out, p * 2);
+                }
+            });
+        }
+        return;
+    }
+
+    // Global layers (start == 0, up to 32K, FP16 or Q8_0):
+    // Zero-heap-alloc split-K online softmax across <= 4 thread partials (64 KiB total, 1x DRAM read!).
+    auto accum_tile = [&](int b_begin, int b_end, AttnPartial &part) {
+        const int tlen = b_end - b_begin;
+        if (tlen <= 0) return;
+        alignas(64) float sc[kTile][8];
+        float tmax[8];
+        for (int h = 0; h < 8; ++h) tmax[h] = -std::numeric_limits<float>::infinity();
+        for (int ti = 0; ti < tlen; ++ti) {
+            const int pos = b_begin + ti;
+            if (use_q8) {
+                if (ti + 2 < tlen) __builtin_prefetch(sess.k_q8_ptr(kv_source, pos + 2), 0, 0);
+                dot_q8_8heads(qq, sess.k_q8_ptr(kv_source, pos), sess.k_q8_scales(kv_source, pos),
+                              head_dim, sc[ti]);
+            } else {
+                if (ti + 2 < tlen) __builtin_prefetch(sess.k_fp16_ptr(kv_source, pos + 2), 0, 0);
+                dot_fp16_8heads(q, sess.k_fp16_ptr(kv_source, pos), head_dim, sc[ti]);
+            }
+            for (int h = 0; h < 8; ++h) if (sc[ti][h] > tmax[h]) tmax[h] = sc[ti][h];
+        }
+        for (int h = 0; h < 8; ++h) {
+            if (tmax[h] > part.max_s[h]) {
+                if (part.sum_e[h] > 0.0f) {
+                    float a = std::exp(part.max_s[h] - tmax[h]);
+                    part.sum_e[h] *= a;
+                    rescale_head(part.out[h], head_dim, a);
+                }
+                part.max_s[h] = tmax[h];
+            }
+        }
+        for (int ti = 0; ti < tlen; ++ti) {
+            for (int h = 0; h < 8; ++h) {
+                float e = std::exp(sc[ti][h] - part.max_s[h]);
+                sc[ti][h] = e;
+                part.sum_e[h] += e;
+            }
+        }
+        for (int ti = 0; ti < tlen; ++ti) {
+            const int pos = b_begin + ti;
+            if (use_q8) {
+                if (ti + 2 < tlen) __builtin_prefetch(sess.v_q8_ptr(kv_source, pos + 2), 0, 0);
+                accum_v_q8_8heads(sess.v_q8_ptr(kv_source, pos), sess.v_q8_scales(kv_source, pos),
+                                  head_dim, sc[ti], part.out);
+            } else {
+                if (ti + 2 < tlen) __builtin_prefetch(sess.v_fp16_ptr(kv_source, pos + 2), 0, 0);
+                accum_v_fp16_8heads(sess.v_fp16_ptr(kv_source, pos), head_dim, sc[ti], part.out);
+            }
         }
     };
 
-    if (len < 32 || pool.num_threads() == 1) {
-        float scores[4096];
-        std::vector<float> heap_scores;
-        float *sp = (len <= 4096) ? scores : (heap_scores.resize(size_t(len)), heap_scores.data());
-        for (int h = 0; h < 8; ++h) run_head(h, sp);
+    const int n_blks = (len + kTile - 1) / kTile;
+    const int nt = std::min(pool.num_threads(), 16);
+    if (n_blks == 1 || nt == 1) {
+        AttnPartial part;
+        init_partial(part, head_dim);
+        for (int b = 0; b < n_blks; ++b) accum_tile(b * kTile, std::min(len, (b + 1) * kTile), part);
+        merge_partials(&part, 1, head_dim, attn_out);
     } else {
-        pool.parallel_for([&](int tid, int nt) {
-            float scores[4096];
-            std::vector<float> heap_scores;
-            float *sp = (len <= 4096) ? scores : (heap_scores.resize(size_t(len)), heap_scores.data());
-            int h0 = 8 * tid / nt;
-            int h1 = 8 * (tid + 1) / nt;
-            for (int h = h0; h < h1; ++h) run_head(h, sp);
+        const int active = std::min(nt, n_blks);
+        AttnPartial parts[16];
+        pool.parallel_for([&](int tid, int n_t) {
+            const int b0 = n_blks * tid / n_t;
+            const int b1 = n_blks * (tid + 1) / n_t;
+            init_partial(parts[tid], head_dim);
+            for (int b = b0; b < b1; ++b) {
+                accum_tile(b * kTile, std::min(len, (b + 1) * kTile), parts[tid]);
+            }
         });
+        merge_partials(parts, nt, head_dim, attn_out);
+        (void)active;
     }
 }
 
@@ -2220,132 +2676,156 @@ void attention_pair_pos(const Session &sess, int kv_source, bool is_global,
     const int pos1 = abs_pos0 + 1;
     const int start0 = is_global ? 0 : std::max(0, pos0 - 511);
     const int start1 = is_global ? 0 : std::max(0, pos1 - 511);
-    const int len0 = pos0 - start0 + 1;
-    const int len1 = pos1 - start1 + 1;
-    const bool fp16_kv = (sess.kv_precision() == KvPrecision::FP16);
+    const KvPrecision prec = sess.kv_precision();
 
-    if (!fp16_kv) {
+    if (prec == KvPrecision::FP32) {
         attention_single_pos(sess, kv_source, is_global, head_dim, pos0, q0, out0, pool);
         attention_single_pos(sess, kv_source, is_global, head_dim, pos1, q1, out1, pool);
         return;
     }
 
-    auto dot_fp16 = [&](const float *qh, const uint16_t *kp) -> float {
-        float32x4_t a0 = vdupq_n_f32(0.0f);
-        float32x4_t a1 = vdupq_n_f32(0.0f);
-        for (int d = 0; d < head_dim; d += 8) {
-            float16x8_t kh = vreinterpretq_f16_u16(vld1q_u16(kp + d));
-            a0 = vfmaq_f32(a0, vld1q_f32(qh + d), vcvt_f32_f16(vget_low_f16(kh)));
-            a1 = vfmaq_f32(a1, vld1q_f32(qh + d + 4), vcvt_f32_f16(vget_high_f16(kh)));
+    if (!is_global) {
+        const int len1 = pos1 - start1 + 1;
+        if (len1 < 24 || pool.num_threads() == 1) {
+            for (int h = 0; h < 8; h += 2) {
+                run_local_2heads_m2(sess, kv_source, head_dim, start0, start1, pos0, pos1,
+                                    q0, q1, out0, out1, h);
+            }
+        } else {
+            pool.parallel_for([&](int tid, int nt) {
+                const int p0 = 4 * tid / nt;
+                const int p1 = 4 * (tid + 1) / nt;
+                for (int p = p0; p < p1; ++p) {
+                    run_local_2heads_m2(sess, kv_source, head_dim, start0, start1, pos0, pos1,
+                                        q0, q1, out0, out1, p * 2);
+                }
+            });
         }
-        return vaddvq_f32(vaddq_f32(a0, a1));
+        return;
+    }
+
+    // Global layers (start == 0, up to 32K, FP16 or Q8_0):
+    // Zero-heap-alloc split-K online softmax across <= 4 thread partials (128 KiB total).
+    // Uses exact same per-thread block range as attention_single_pos(pos0) so pos0 is bit-exact!
+    const bool use_q8 = sess.layer_is_q8(kv_source);
+    Q8Query8Heads qq0{}, qq1{};
+    if (use_q8) {
+        quantize_q_8heads(q0, head_dim, qq0);
+        quantize_q_8heads(q1, head_dim, qq1);
+    }
+
+    const int len0 = pos0 + 1;
+    const int len1 = pos1 + 1;
+    constexpr int kTile = 256;
+    const int n_blks0 = (len0 + kTile - 1) / kTile;
+    const int n_blks1 = (len1 + kTile - 1) / kTile;
+
+    auto accum_tile_pair = [&](int b, AttnPartial &p0, AttnPartial &p1) {
+        const int b_begin = b * kTile;
+        const int b_end0 = std::min(len0, b_begin + kTile);
+        const int b_end1 = std::min(len1, b_begin + kTile);
+        const int tlen1 = b_end1 - b_begin;
+        const int tlen0 = std::max(0, b_end0 - b_begin);
+        if (tlen1 <= 0) return;
+
+        alignas(64) float sc0[kTile][8];
+        alignas(64) float sc1[kTile][8];
+        float tm0[8], tm1[8];
+        for (int h = 0; h < 8; ++h) {
+            tm0[h] = -std::numeric_limits<float>::infinity();
+            tm1[h] = -std::numeric_limits<float>::infinity();
+        }
+        for (int ti = 0; ti < tlen1; ++ti) {
+            const int pos = b_begin + ti;
+            if (use_q8) {
+                const int8_t *k8 = sess.k_q8_ptr(kv_source, pos);
+                const float *ks = sess.k_q8_scales(kv_source, pos);
+                if (ti + 2 < tlen1) __builtin_prefetch(sess.k_q8_ptr(kv_source, pos + 2), 0, 0);
+                if (ti < tlen0) {
+                    dot_q8_8heads(qq0, k8, ks, head_dim, sc0[ti]);
+                    for (int h = 0; h < 8; ++h) if (sc0[ti][h] > tm0[h]) tm0[h] = sc0[ti][h];
+                }
+                dot_q8_8heads(qq1, k8, ks, head_dim, sc1[ti]);
+                for (int h = 0; h < 8; ++h) if (sc1[ti][h] > tm1[h]) tm1[h] = sc1[ti][h];
+            } else {
+                const uint16_t *kp = sess.k_fp16_ptr(kv_source, pos);
+                if (ti + 2 < tlen1) __builtin_prefetch(sess.k_fp16_ptr(kv_source, pos + 2), 0, 0);
+                if (ti < tlen0) {
+                    dot_fp16_8heads(q0, kp, head_dim, sc0[ti]);
+                    for (int h = 0; h < 8; ++h) if (sc0[ti][h] > tm0[h]) tm0[h] = sc0[ti][h];
+                }
+                dot_fp16_8heads(q1, kp, head_dim, sc1[ti]);
+                for (int h = 0; h < 8; ++h) if (sc1[ti][h] > tm1[h]) tm1[h] = sc1[ti][h];
+            }
+        }
+        if (tlen0 > 0) {
+            for (int h = 0; h < 8; ++h) {
+                if (tm0[h] > p0.max_s[h]) {
+                    if (p0.sum_e[h] > 0.0f) {
+                        float a = std::exp(p0.max_s[h] - tm0[h]);
+                        p0.sum_e[h] *= a;
+                        rescale_head(p0.out[h], head_dim, a);
+                    }
+                    p0.max_s[h] = tm0[h];
+                }
+            }
+        }
+        for (int h = 0; h < 8; ++h) {
+            if (tm1[h] > p1.max_s[h]) {
+                if (p1.sum_e[h] > 0.0f) {
+                    float a = std::exp(p1.max_s[h] - tm1[h]);
+                    p1.sum_e[h] *= a;
+                    rescale_head(p1.out[h], head_dim, a);
+                }
+                p1.max_s[h] = tm1[h];
+            }
+        }
+        for (int ti = 0; ti < tlen1; ++ti) {
+            if (ti < tlen0) {
+                for (int h = 0; h < 8; ++h) { float e = std::exp(sc0[ti][h] - p0.max_s[h]); sc0[ti][h] = e; p0.sum_e[h] += e; }
+            }
+            for (int h = 0; h < 8; ++h) { float e = std::exp(sc1[ti][h] - p1.max_s[h]); sc1[ti][h] = e; p1.sum_e[h] += e; }
+        }
+        for (int ti = 0; ti < tlen1; ++ti) {
+            const int pos = b_begin + ti;
+            if (use_q8) {
+                const int8_t *v8 = sess.v_q8_ptr(kv_source, pos);
+                const float *vs = sess.v_q8_scales(kv_source, pos);
+                if (ti + 2 < tlen1) __builtin_prefetch(sess.v_q8_ptr(kv_source, pos + 2), 0, 0);
+                if (ti < tlen0) accum_v_q8_8heads(v8, vs, head_dim, sc0[ti], p0.out);
+                accum_v_q8_8heads(v8, vs, head_dim, sc1[ti], p1.out);
+            } else {
+                const uint16_t *vp = sess.v_fp16_ptr(kv_source, pos);
+                if (ti + 2 < tlen1) __builtin_prefetch(sess.v_fp16_ptr(kv_source, pos + 2), 0, 0);
+                if (ti < tlen0) accum_v_fp16_8heads(vp, head_dim, sc0[ti], p0.out);
+                accum_v_fp16_8heads(vp, head_dim, sc1[ti], p1.out);
+            }
+        }
     };
 
-    auto run_head = [&](int h, float *sc0, float *sc1) {
-        const float *qh0 = q0 + size_t(h) * size_t(head_dim);
-        const float *qh1 = q1 + size_t(h) * size_t(head_dim);
-        float max0 = -std::numeric_limits<float>::infinity();
-        float max1 = -std::numeric_limits<float>::infinity();
-
-        // Optional leading position belonging only to pos0 (sliding window shift)
-        if (start0 < start1) {
-            float d0 = dot_fp16(qh0, sess.k_fp16_ptr(kv_source, start0));
-            sc0[0] = d0;
-            max0 = d0;
-        }
-        // Shared causal range [start1 .. pos0]: load & convert FP16 K ONCE for both positions!
-        const int off0 = start1 - start0;
-        const int shared = pos0 - start1 + 1;
-        for (int i = 0; i < shared; ++i) {
-            const uint16_t *kp = sess.k_fp16_ptr(kv_source, start1 + i);
-            float32x4_t a0 = vdupq_n_f32(0.0f), a1 = vdupq_n_f32(0.0f);
-            float32x4_t b0 = vdupq_n_f32(0.0f), b1 = vdupq_n_f32(0.0f);
-            for (int d = 0; d < head_dim; d += 8) {
-                float16x8_t kh = vreinterpretq_f16_u16(vld1q_u16(kp + d));
-                float32x4_t kl = vcvt_f32_f16(vget_low_f16(kh));
-                float32x4_t k2 = vcvt_f32_f16(vget_high_f16(kh));
-                a0 = vfmaq_f32(a0, vld1q_f32(qh0 + d), kl);
-                b0 = vfmaq_f32(b0, vld1q_f32(qh1 + d), kl);
-                a1 = vfmaq_f32(a1, vld1q_f32(qh0 + d + 4), k2);
-                b1 = vfmaq_f32(b1, vld1q_f32(qh1 + d + 4), k2);
-            }
-            float d0 = vaddvq_f32(vaddq_f32(a0, a1));
-            float d1 = vaddvq_f32(vaddq_f32(b0, b1));
-            sc0[off0 + i] = d0;
-            sc1[i] = d1;
-            if (d0 > max0) max0 = d0;
-            if (d1 > max1) max1 = d1;
-        }
-        // Trailing position belonging only to pos1
-        {
-            float d1 = dot_fp16(qh1, sess.k_fp16_ptr(kv_source, pos1));
-            sc1[len1 - 1] = d1;
-            if (d1 > max1) max1 = d1;
-        }
-
-        float sum0 = 0.0f, sum1 = 0.0f;
-        for (int i = 0; i < len0; ++i) { float e = std::exp(sc0[i] - max0); sc0[i] = e; sum0 += e; }
-        for (int i = 0; i < len1; ++i) { float e = std::exp(sc1[i] - max1); sc1[i] = e; sum1 += e; }
-        const float inv0 = 1.0f / sum0;
-        const float inv1 = 1.0f / sum1;
-
-        float *oh0 = out0 + size_t(h) * size_t(head_dim);
-        float *oh1 = out1 + size_t(h) * size_t(head_dim);
-        std::memset(oh0, 0, size_t(head_dim) * sizeof(float));
-        std::memset(oh1, 0, size_t(head_dim) * sizeof(float));
-
-        if (start0 < start1) {
-            float32x4_t w0 = vdupq_n_f32(sc0[0] * inv0);
-            const uint16_t *vp = sess.v_fp16_ptr(kv_source, start0);
-            for (int d = 0; d < head_dim; d += 8) {
-                float16x8_t vh = vreinterpretq_f16_u16(vld1q_u16(vp + d));
-                vst1q_f32(oh0 + d, vfmaq_f32(vld1q_f32(oh0 + d), w0, vcvt_f32_f16(vget_low_f16(vh))));
-                vst1q_f32(oh0 + d + 4, vfmaq_f32(vld1q_f32(oh0 + d + 4), w0, vcvt_f32_f16(vget_high_f16(vh))));
-            }
-        }
-        // Shared V range: load & convert FP16 V ONCE for both outputs!
-        for (int i = 0; i < shared; ++i) {
-            float32x4_t w0 = vdupq_n_f32(sc0[off0 + i] * inv0);
-            float32x4_t w1 = vdupq_n_f32(sc1[i] * inv1);
-            const uint16_t *vp = sess.v_fp16_ptr(kv_source, start1 + i);
-            for (int d = 0; d < head_dim; d += 8) {
-                float16x8_t vh = vreinterpretq_f16_u16(vld1q_u16(vp + d));
-                float32x4_t vl = vcvt_f32_f16(vget_low_f16(vh));
-                float32x4_t v2 = vcvt_f32_f16(vget_high_f16(vh));
-                vst1q_f32(oh0 + d, vfmaq_f32(vld1q_f32(oh0 + d), w0, vl));
-                vst1q_f32(oh1 + d, vfmaq_f32(vld1q_f32(oh1 + d), w1, vl));
-                vst1q_f32(oh0 + d + 4, vfmaq_f32(vld1q_f32(oh0 + d + 4), w0, v2));
-                vst1q_f32(oh1 + d + 4, vfmaq_f32(vld1q_f32(oh1 + d + 4), w1, v2));
-            }
-        }
-        {
-            float32x4_t w1 = vdupq_n_f32(sc1[len1 - 1] * inv1);
-            const uint16_t *vp = sess.v_fp16_ptr(kv_source, pos1);
-            for (int d = 0; d < head_dim; d += 8) {
-                float16x8_t vh = vreinterpretq_f16_u16(vld1q_u16(vp + d));
-                vst1q_f32(oh1 + d, vfmaq_f32(vld1q_f32(oh1 + d), w1, vcvt_f32_f16(vget_low_f16(vh))));
-                vst1q_f32(oh1 + d + 4, vfmaq_f32(vld1q_f32(oh1 + d + 4), w1, vcvt_f32_f16(vget_high_f16(vh))));
-            }
-        }
-    };
-
-    const int max_len = std::max(len0, len1);
-    if (max_len < 24 || pool.num_threads() == 1) {
-        float s0[4096], s1[4096];
-        std::vector<float> h0, h1;
-        float *p0 = (max_len <= 4096) ? s0 : (h0.resize(size_t(max_len)), h0.data());
-        float *p1 = (max_len <= 4096) ? s1 : (h1.resize(size_t(max_len)), h1.data());
-        for (int h = 0; h < 8; ++h) run_head(h, p0, p1);
+    const int nt = std::min(pool.num_threads(), 16);
+    if (n_blks1 == 1 || nt == 1) {
+        AttnPartial p0, p1;
+        init_partial(p0, head_dim);
+        init_partial(p1, head_dim);
+        for (int b = 0; b < n_blks1; ++b) accum_tile_pair(b, p0, p1);
+        merge_partials(&p0, 1, head_dim, out0);
+        merge_partials(&p1, 1, head_dim, out1);
     } else {
-        pool.parallel_for([&](int tid, int nt) {
-            float s0[4096], s1[4096];
-            std::vector<float> h0, h1;
-            float *p0 = (max_len <= 4096) ? s0 : (h0.resize(size_t(max_len)), h0.data());
-            float *p1 = (max_len <= 4096) ? s1 : (h1.resize(size_t(max_len)), h1.data());
-            int h0_i = 8 * tid / nt;
-            int h1_i = 8 * (tid + 1) / nt;
-            for (int h = h0_i; h < h1_i; ++h) run_head(h, p0, p1);
+        AttnPartial parts0[16], parts1[16];
+        pool.parallel_for([&](int tid, int n_t) {
+            const int b0 = n_blks0 * tid / n_t;
+            const int b1 = n_blks0 * (tid + 1) / n_t;
+            init_partial(parts0[tid], head_dim);
+            init_partial(parts1[tid], head_dim);
+            for (int b = b0; b < b1; ++b) accum_tile_pair(b, parts0[tid], parts1[tid]);
+            // If pos1 just opened a new 256-token block beyond n_blks0, assign that 1-token block to the last thread
+            if (tid == n_t - 1 && n_blks1 > n_blks0) {
+                accum_tile_pair(n_blks0, parts0[tid], parts1[tid]);
+            }
         });
+        merge_partials(parts0, nt, head_dim, out0);
+        merge_partials(parts1, nt, head_dim, out1);
     }
 }
 

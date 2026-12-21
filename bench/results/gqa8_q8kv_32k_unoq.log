@@ -1,0 +1,137 @@
+=== 1. UNO Q Long-Context Sweep: FP16 vs Q8_0 (GQA-8 Flash-Decoding, 4 threads, warm) ===
+--- kv_len=1024 FP16 ---
+[init] load=1092.3 ms, warm_hot=19295.0 ms
+[engine] init_pack=1.6 ms, kv=12.75 MiB
+[after_init] VmRSS:	 1545668 kB | MemAvailable:    3327956 kB | SwapFree:        1740776 kB/SwapTotal:       1877852 kB | freq=2016000 | cpu_temp=46200
+[bench-kv] kv_len=1024 steps=8 kv_mib=12.75 mean_ms=334.72 tok/s=2.988 p50=320.19 ms p95=423.46 ms
+[breakdown ms/tok] ple=8.96 attn_proj=46.05 attn_core=38.59 ffn=177.35 ple_inj=14.84 lm_head=48.59 last_id=2084
+[after_bench_kv] VmRSS:	 1557076 kB | MemAvailable:    3327764 kB | SwapFree:        1740788 kB/SwapTotal:       1877852 kB | freq=2016000 | cpu_temp=62900
+--- kv_len=1024 Q8_0 ---
+[init] load=934.4 ms, warm_hot=300.4 ms
+[engine] init_pack=0.2 ms, kv=9.96 MiB
+[after_init] VmRSS:	 1542836 kB | MemAvailable:    3291088 kB | SwapFree:        1740792 kB/SwapTotal:       1877852 kB | freq=2016000 | cpu_temp=51900
+[bench-kv] kv_len=1024 steps=8 kv_mib=9.96 mean_ms=339.10 tok/s=2.949 p50=309.18 ms p95=436.44 ms
+[breakdown ms/tok] ple=6.64 attn_proj=47.15 attn_core=37.37 ffn=182.38 ple_inj=16.68 lm_head=48.57 last_id=236995
+[after_bench_kv] VmRSS:	 1554244 kB | MemAvailable:    3302092 kB | SwapFree:        1740800 kB/SwapTotal:       1877852 kB | freq=2016000 | cpu_temp=64500
+--- kv_len=4096 FP16 ---
+[init] load=936.1 ms, warm_hot=298.8 ms
+[engine] init_pack=0.2 ms, kv=30.75 MiB
+[after_init] VmRSS:	 1564100 kB | MemAvailable:    3300468 kB | SwapFree:        1740800 kB/SwapTotal:       1877852 kB | freq=2016000 | cpu_temp=53800
+[bench-kv] kv_len=4096 steps=8 kv_mib=30.75 mean_ms=368.89 tok/s=2.711 p50=337.96 ms p95=485.33 ms
+[breakdown ms/tok] ple=6.61 attn_proj=47.86 attn_core=73.85 ffn=176.92 ple_inj=14.63 lm_head=48.63 last_id=236743
+[after_bench_kv] VmRSS:	 1580032 kB | MemAvailable:    3299784 kB | SwapFree:        1740804 kB/SwapTotal:       1877852 kB | freq=2016000 | cpu_temp=63200
+--- kv_len=4096 Q8_0 ---
+[init] load=952.6 ms, warm_hot=299.7 ms
+[engine] init_pack=0.3 ms, kv=20.09 MiB
+[after_init] VmRSS:	 1557732 kB | MemAvailable:    3316724 kB | SwapFree:        1740804 kB/SwapTotal:       1877852 kB | freq=2016000 | cpu_temp=52200
+[bench-kv] kv_len=4096 steps=8 kv_mib=20.09 mean_ms=350.97 tok/s=2.849 p50=336.17 ms p95=426.24 ms
+[breakdown ms/tok] ple=6.63 attn_proj=43.77 attn_core=64.15 ffn=171.83 ple_inj=13.55 lm_head=50.69 last_id=236743
+[after_bench_kv] VmRSS:	 1569144 kB | MemAvailable:    3316048 kB | SwapFree:        1740812 kB/SwapTotal:       1877852 kB | freq=2016000 | cpu_temp=66000
+--- kv_len=8192 FP16 ---
+[init] load=962.8 ms, warm_hot=298.6 ms
+[engine] init_pack=0.2 ms, kv=54.75 MiB
+[after_init] VmRSS:	 1593220 kB | MemAvailable:    3278812 kB | SwapFree:        1740812 kB/SwapTotal:       1877852 kB | freq=2016000 | cpu_temp=53800
+[bench-kv] kv_len=8192 steps=8 kv_mib=54.75 mean_ms=423.77 tok/s=2.360 p50=418.76 ms p95=487.67 ms
+[breakdown ms/tok] ple=7.42 attn_proj=48.20 attn_core=121.15 ffn=177.98 ple_inj=17.72 lm_head=50.93 last_id=236814
+[after_bench_kv] VmRSS:	 1604636 kB | MemAvailable:    3281236 kB | SwapFree:        1740812 kB/SwapTotal:       1877852 kB | freq=2016000 | cpu_temp=66000
+--- kv_len=8192 Q8_0 ---
+[init] load=944.5 ms, warm_hot=300.1 ms
+[engine] init_pack=0.3 ms, kv=33.59 MiB
+[after_init] VmRSS:	 1571572 kB | MemAvailable:    3309756 kB | SwapFree:        1740812 kB/SwapTotal:       1877852 kB | freq=2016000 | cpu_temp=54100
+[bench-kv] kv_len=8192 steps=8 kv_mib=33.59 mean_ms=403.94 tok/s=2.476 p50=409.58 ms p95=487.91 ms
+[breakdown ms/tok] ple=6.59 attn_proj=47.33 attn_core=105.55 ffn=179.54 ple_inj=16.10 lm_head=48.46 last_id=7721
+[after_bench_kv] VmRSS:	 1582980 kB | MemAvailable:    3311196 kB | SwapFree:        1740812 kB/SwapTotal:       1877852 kB | freq=2016000 | cpu_temp=64500
+--- kv_len=16384 FP16 ---
+[init] load=948.6 ms, warm_hot=299.7 ms
+[engine] init_pack=0.3 ms, kv=102.75 MiB
+[after_init] VmRSS:	 1623632 kB | MemAvailable:    3246136 kB | SwapFree:        1740812 kB/SwapTotal:       1877852 kB | freq=2016000 | cpu_temp=52500
+[bench-kv] kv_len=16384 steps=8 kv_mib=102.75 mean_ms=537.07 tok/s=1.862 p50=518.31 ms p95=728.58 ms
+[breakdown ms/tok] ple=6.75 attn_proj=49.51 attn_core=216.97 ffn=199.73 ple_inj=15.32 lm_head=48.40 last_id=5213
+[after_bench_kv] VmRSS:	 1653808 kB | MemAvailable:    3251364 kB | SwapFree:        1740812 kB/SwapTotal:       1877852 kB | freq=2016000 | cpu_temp=66300
+--- kv_len=16384 Q8_0 ---
+[init] load=990.4 ms, warm_hot=300.5 ms
+[engine] init_pack=0.3 ms, kv=60.59 MiB
+[after_init] VmRSS:	 1599252 kB | MemAvailable:    3285452 kB | SwapFree:        1740812 kB/SwapTotal:       1877852 kB | freq=2016000 | cpu_temp=53400
+[bench-kv] kv_len=16384 steps=8 kv_mib=60.59 mean_ms=483.17 tok/s=2.070 p50=469.34 ms p95=597.75 ms
+[breakdown ms/tok] ple=7.13 attn_proj=46.71 attn_core=185.79 ffn=177.48 ple_inj=16.57 lm_head=49.12 last_id=623
+[after_bench_kv] VmRSS:	 1610668 kB | MemAvailable:    3284160 kB | SwapFree:        1740812 kB/SwapTotal:       1877852 kB | freq=2016000 | cpu_temp=65700
+--- kv_len=32700 FP16 ---
+[init] load=965.2 ms, warm_hot=296.0 ms
+[engine] init_pack=0.3 ms, kv=198.38 MiB
+[after_init] VmRSS:	 1672904 kB | MemAvailable:    3161776 kB | SwapFree:        1740812 kB/SwapTotal:       1877852 kB | freq=2016000 | cpu_temp=53400
+[bench-kv] kv_len=32700 steps=8 kv_mib=198.38 mean_ms=865.98 tok/s=1.155 p50=786.87 ms p95=1726.12 ms
+[breakdown ms/tok] ple=7.06 attn_proj=86.91 attn_core=412.69 ffn=283.55 ple_inj=24.57 lm_head=50.80 last_id=140543
+[after_bench_kv] VmRSS:	 1751584 kB | MemAvailable:    3164988 kB | SwapFree:        1740616 kB/SwapTotal:       1877852 kB | freq=2016000 | cpu_temp=66000
+--- kv_len=32700 Q8_0 ---
+[init] load=951.2 ms, warm_hot=300.8 ms
+[engine] init_pack=0.3 ms, kv=114.38 MiB
+[after_init] VmRSS:	 1654396 kB | MemAvailable:    3233220 kB | SwapFree:        1740616 kB/SwapTotal:       1877852 kB | freq=2016000 | cpu_temp=53400
+[bench-kv] kv_len=32700 steps=8 kv_mib=114.38 mean_ms=652.96 tok/s=1.531 p50=639.84 ms p95=761.76 ms
+[breakdown ms/tok] ple=6.68 attn_proj=49.99 attn_core=346.23 ffn=184.52 ple_inj=16.67 lm_head=48.50 last_id=240500
+[after_bench_kv] VmRSS:	 1665624 kB | MemAvailable:    3228936 kB | SwapFree:        1740692 kB/SwapTotal:       1877852 kB | freq=2016000 | cpu_temp=65700
+=== 2. UNO Q Short-Context Assistant Check (64 tok, default dyn k=1/2, warm) ===
+--- CODE dyn k=1/2 (fp16) ---
+[init] load=951.9 ms, warm_hot=331.4 ms
+[engine] init_pack=0.3 ms, kv=12.38 MiB, assistant_init=0.6 ms (draft_k=2)
+[after_init] VmRSS:	 1698264 kB | MemAvailable:    3316712 kB | SwapFree:        1740692 kB/SwapTotal:       1877852 kB | freq=2016000 | cpu_temp=52200
+[prefill] tokens=29 total=1969.74 ms (14.72 tok/s) first_id=8291
+[decode] emitted=64 rounds=34 tok/s=4.749 round_p50=344.54 ms round_p95=496.66 ms
+[breakdown ms/round] ple=8.86 attn_proj=53.59 attn_core=19.73 ffn=207.50 ple_inj=21.30 lm_head=61.16
+[ffn-split ms/round] gu_L0-14=36.98 down_L0-14=21.08 gu_L15-34=94.49 down_L15-34=53.32 other=1.41
+[assistant] rounds=33 proposed=39 accepted=29 accept_rate=74.4% avg_commit=1.85 draft_ms/round=18.10
+[after_decode] VmRSS:	 1713100 kB | MemAvailable:    3338660 kB | SwapFree:        1740692 kB/SwapTotal:       1877852 kB | freq=2016000 | cpu_temp=68900
+--- ZH dyn k=1/2 (fp16) ---
+[init] load=983.7 ms, warm_hot=332.2 ms
+[engine] init_pack=0.3 ms, kv=12.38 MiB, assistant_init=0.6 ms (draft_k=2)
+[after_init] VmRSS:	 1698264 kB | MemAvailable:    3339128 kB | SwapFree:        1740692 kB/SwapTotal:       1877852 kB | freq=2016000 | cpu_temp=55600
+[prefill] tokens=29 total=1880.16 ms (15.42 tok/s) first_id=19697
+[decode] emitted=64 rounds=40 tok/s=4.102 round_p50=351.49 ms round_p95=459.71 ms
+[breakdown ms/round] ple=9.16 attn_proj=53.53 attn_core=18.59 ffn=205.28 ple_inj=21.62 lm_head=59.80
+[ffn-split ms/round] gu_L0-14=36.11 down_L0-14=20.44 gu_L15-34=94.83 down_L15-34=52.34 other=1.34
+[assistant] rounds=39 proposed=43 accepted=23 accept_rate=53.5% avg_commit=1.57 draft_ms/round=15.91
+[after_decode] VmRSS:	 1713392 kB | MemAvailable:    3347292 kB | SwapFree:        1740692 kB/SwapTotal:       1877852 kB | freq=2016000 | cpu_temp=71100
+--- EN dyn k=1/2 (fp16) ---
+[init] load=954.7 ms, warm_hot=331.5 ms
+[engine] init_pack=0.3 ms, kv=12.38 MiB, assistant_init=0.6 ms (draft_k=2)
+[after_init] VmRSS:	 1698260 kB | MemAvailable:    3342232 kB | SwapFree:        1740692 kB/SwapTotal:       1877852 kB | freq=2016000 | cpu_temp=57200
+[prefill] tokens=35 total=2280.14 ms (15.35 tok/s) first_id=8291
+[decode] emitted=64 rounds=34 tok/s=4.581 round_p50=361.49 ms round_p95=536.18 ms
+[breakdown ms/round] ple=9.91 attn_proj=57.37 attn_core=21.01 ffn=212.01 ple_inj=22.52 lm_head=63.64
+[ffn-split ms/round] gu_L0-14=37.80 down_L0-14=22.15 gu_L15-34=95.60 down_L15-34=54.80 other=1.44
+[assistant] rounds=33 proposed=41 accepted=29 accept_rate=70.7% avg_commit=1.85 draft_ms/round=18.04
+[after_decode] VmRSS:	 1713932 kB | MemAvailable:    3345508 kB | SwapFree:        1740700 kB/SwapTotal:       1877852 kB | freq=2016000 | cpu_temp=70100
+--- CODE dyn k=1/2 (q8) ---
+[init] load=954.0 ms, warm_hot=330.1 ms
+[engine] init_pack=0.3 ms, kv=9.75 MiB, assistant_init=0.6 ms (draft_k=2)
+[after_init] VmRSS:	 1695596 kB | MemAvailable:    3346232 kB | SwapFree:        1740700 kB/SwapTotal:       1877852 kB | freq=2016000 | cpu_temp=56000
+[prefill] tokens=29 total=1958.98 ms (14.80 tok/s) first_id=8291
+[decode] emitted=64 rounds=34 tok/s=4.712 round_p50=359.56 ms round_p95=472.39 ms
+[breakdown ms/round] ple=8.70 attn_proj=56.16 attn_core=16.74 ffn=211.12 ple_inj=22.22 lm_head=61.69
+[ffn-split ms/round] gu_L0-14=37.93 down_L0-14=21.73 gu_L15-34=95.88 down_L15-34=53.96 other=1.41
+[assistant] rounds=33 proposed=39 accepted=29 accept_rate=74.4% avg_commit=1.85 draft_ms/round=16.65
+[after_decode] VmRSS:	 1710428 kB | MemAvailable:    3346932 kB | SwapFree:        1740724 kB/SwapTotal:       1877852 kB | freq=2016000 | cpu_temp=69800
+--- ZH dyn k=1/2 (q8) ---
+[init] load=953.7 ms, warm_hot=332.1 ms
+[engine] init_pack=0.3 ms, kv=9.75 MiB, assistant_init=0.6 ms (draft_k=2)
+[after_init] VmRSS:	 1695600 kB | MemAvailable:    3342180 kB | SwapFree:        1740724 kB/SwapTotal:       1877852 kB | freq=2016000 | cpu_temp=57500
+[prefill] tokens=29 total=1893.38 ms (15.32 tok/s) first_id=19697
+[decode] emitted=64 rounds=40 tok/s=4.286 round_p50=336.18 ms round_p95=459.95 ms
+[breakdown ms/round] ple=8.76 attn_proj=49.96 attn_core=15.43 ffn=200.26 ple_inj=19.23 lm_head=59.77
+[ffn-split ms/round] gu_L0-14=34.55 down_L0-14=19.57 gu_L15-34=93.08 down_L15-34=51.47 other=1.36
+[assistant] rounds=39 proposed=43 accepted=23 accept_rate=53.5% avg_commit=1.57 draft_ms/round=13.98
+[after_decode] VmRSS:	 1710744 kB | MemAvailable:    3348088 kB | SwapFree:        1740728 kB/SwapTotal:       1877852 kB | freq=2016000 | cpu_temp=72600
+--- EN dyn k=1/2 (q8) ---
+[init] load=993.0 ms, warm_hot=332.0 ms
+[engine] init_pack=0.3 ms, kv=9.75 MiB, assistant_init=0.7 ms (draft_k=2)
+[after_init] VmRSS:	 1695596 kB | MemAvailable:    3345608 kB | SwapFree:        1740728 kB/SwapTotal:       1877852 kB | freq=2016000 | cpu_temp=58800
+[prefill] tokens=35 total=2412.05 ms (14.51 tok/s) first_id=8291
+[decode] emitted=64 rounds=34 tok/s=4.653 round_p50=358.61 ms round_p95=478.39 ms
+[breakdown ms/round] ple=9.13 attn_proj=56.49 attn_core=17.98 ffn=211.47 ple_inj=21.61 lm_head=63.06
+[ffn-split ms/round] gu_L0-14=37.90 down_L0-14=22.19 gu_L15-34=94.85 down_L15-34=54.84 other=1.47
+[assistant] rounds=33 proposed=42 accepted=29 accept_rate=69.0% avg_commit=1.85 draft_ms/round=18.54
+[after_decode] VmRSS:	 1711280 kB | MemAvailable:    3346472 kB | SwapFree:        1740728 kB/SwapTotal:       1877852 kB | freq=2016000 | cpu_temp=71700
+=== 3. Verify k=0 vs dyn k=1/2 SHA-256 on UNO Q (CODE, 64 tok) ===
+50d2b38738cba58f47744d566e79b81dca9729283893d2e8f39ae6aeb6e0ba1e  /tmp/gqa_code_q8_k0.txt
+50d2b38738cba58f47744d566e79b81dca9729283893d2e8f39ae6aeb6e0ba1e  /tmp/gqa_code_q8_k2.txt
+50d2b38738cba58f47744d566e79b81dca9729283893d2e8f39ae6aeb6e0ba1e  /tmp/gqa_code_fp16_k0.txt
+50d2b38738cba58f47744d566e79b81dca9729283893d2e8f39ae6aeb6e0ba1e  /tmp/gqa_code_fp16_k2.txt
