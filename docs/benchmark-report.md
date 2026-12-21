@@ -167,13 +167,13 @@ scp build/a53/e2b_cli build/a53/e2b_inspect build/a53/mem_bw arduino@<UNO_Q_IP>:
   --threads 4 --kv fp16 --ctx 1024 --warm \
   --prompt "用一句中文解释什么是温度传感器。" --max-tokens 64
 
-# 4. 启用 Google Gemma 4 Assistant MTP 草稿推测解码（开放问答 4.0–5.3 tok/s，贪心逐字一致）
+# 4. 启用 Google Gemma 4 Assistant MTP（默认动态 k=1/2, gap=4.0, 4.0–5.65 tok/s；加 --draft-k 1 可切固定 k=1）
 ~/e2b/bin/e2b_cli ~/e2b/gemma-4-E2B_q4_0-it.gguf \
   --head-cache ~/e2b/head_q6_8.bin \
   --q4-cache ~/e2b/q4_panels_v3.bin \
   --assistant ~/e2b/gemma-4-E2B-assistant.safetensors \
   --assistant-cache ~/e2b/assistant_clusters.bin \
-  --draft-k 1 --threads 4 --kv fp16 --ctx 1024 --warm \
+  --threads 4 --kv fp16 --ctx 1024 --warm \
   --prompt "Write a short C function to compute a moving average over an array of floats." --max-tokens 64
 
 # 5. 板端 15 分钟完整稳定性长测命令

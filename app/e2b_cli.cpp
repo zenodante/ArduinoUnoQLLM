@@ -75,7 +75,7 @@ int main(int argc, char **argv) try {
                   << "  --q4-cache <path>         Optional mmap sidecar file for Q4<4> panels\n"
                   << "  --assistant <safetensors> Optional Google Gemma 4 E2B Assistant drafter\n"
                   << "  --assistant-cache <path>  Optional mmap sidecar for clustered assistant head\n"
-                  << "  --draft-k <0|1|2>         Assistant draft tokens per round (default 1 when --assistant set)\n"
+                  << "  --draft-k <0|1|2>         Assistant draft tokens/round (default 2 dynamic gap=4.0 when --assistant set)\n"
                   << "  --draft-min-gap <F>       Min top1-top2 margin for 2nd draft when draft_k=2 (default 4.0; 0=fixed)\n"
                   << "  --no-rerank               Disable hybrid LookupDraft ng>=3 rescue inside Assistant\n"
                   << "  --no-pack-q4              Disable Q4_0 4-row packing (direct mmap)\n"
@@ -256,7 +256,7 @@ int main(int argc, char **argv) try {
 
     if (chunk <= 0) throw std::runtime_error("--chunk must be >= 1");
     if (threads < 1 || threads > 4) throw std::runtime_error("--threads must be 1..4");
-    if (draft_k < 0) draft_k = assistant_path.empty() ? 0 : 1;
+    if (draft_k < 0) draft_k = assistant_path.empty() ? 0 : 2;
     if (draft_k > 2) draft_k = 2;
     if (spec_lookup < 0) spec_lookup = 0;
     if (spec_lookup > 2) spec_lookup = 2;

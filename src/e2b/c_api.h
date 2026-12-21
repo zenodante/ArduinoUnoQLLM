@@ -35,7 +35,7 @@ typedef struct e2b_sampling_config {
     int top_k;           // default 64
     float top_p;         // default 0.95f
     int spec_lookup;     // 0 = off, 1 or 2 = prompt-lookup speculative draft (greedy only)
-    int draft_k;         // 0 = off, 1 or 2 = assistant draft tokens per round (greedy only)
+    int draft_k;         // -1 = auto (2 dynamic gap=4.0 if assistant loaded, else 0), 0 = off, 1 or 2
 } e2b_sampling_config_t;
 
 // Streaming UTF-8 token callback. Return 0 to continue, non-zero to stop early.

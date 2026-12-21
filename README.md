@@ -11,10 +11,10 @@ Measured on real UNO Q hardware (4 threads, FP16 KV cache, `C=1024`, pinned offi
 | Workload | Decode Speed | Median Latency | Speedup vs ~1.0 tok/s Baseline |
 |---|---:|---:|---:|
 | Single-step decode (fixed 128+32 replay, `v3`) | **3.641 tok/s** | 265.34 ms/tok | **3.64×** |
-| **Gemma 4 Assistant MTP (`k=1`) · Chinese Q&A (review / unseen)** | **4.042 / 4.280 tok/s** | 305.4–320.2 ms/round | **4.04–4.28×** |
-| **Gemma 4 Assistant MTP (`k=1`) · English Q&A (review / unseen)** | **4.859 / 4.688 tok/s** | 314.6–321.0 ms/round | **4.69–4.86×** |
-| **Gemma 4 Assistant MTP (`k=1`) · C Code Gen (review / unseen)** | **4.930 / 5.266 tok/s** | 309.2–332.4 ms/round | **4.93–5.27×** |
-| **Assistant Dynamic `k=1/2` (`--draft-k 2 --draft-min-gap 4.0`) · ZH / EN / CODE (unseen)** | **4.449 / 4.916 / 5.650 tok/s** | 310.5–336.0 ms/round | **4.45–5.65×** |
+| **Assistant Default (`v3` dynamic `k=1/2`, `gap=4.0`) · Chinese Q&A (review / unseen)** | **4.011 / 4.449 tok/s** | 307.6–310.5 ms/round | **4.01–4.45×** |
+| **Assistant Default (`v3` dynamic `k=1/2`, `gap=4.0`) · English Q&A (review / unseen)** | **4.939 / 4.916 tok/s** | 315.5–319.5 ms/round | **4.92–4.94×** |
+| **Assistant Default (`v3` dynamic `k=1/2`, `gap=4.0`) · C Code Gen (review / unseen)** | **5.053 / 5.650 tok/s** | 315.1–336.0 ms/round | **5.05–5.65×** |
+| Assistant Fixed `k=1` (`--draft-k 1`, lowest P95 jitter) · ZH / EN / CODE (unseen) | **4.280 / 4.688 / 5.266 tok/s** | 315.6–332.4 ms/round | **4.28–5.27×** |
 | Prompt-lookup speculative (`k=1`, repetitive text) | **4.617 tok/s** | 346.5 ms/round (`100%` acc) | **4.62×** |
 | Prefill (128 / 512 tokens, L14-pruned chunked) | **20.60 / 20.36 tok/s** | 6.21 s / 25.15 s | — |
 
@@ -75,22 +75,22 @@ curl -fL -C - -o gemma-4-E2B-assistant.safetensors \
   --threads 4 --kv fp16 --ctx 1024 --warm \
   --prompt "用一句中文解释什么是温度传感器。" --max-tokens 64
 
-# With Google Gemma 4 Assistant MTP speculative decoding (~4.0-5.3 tok/s, exact greedy output)
+# Default fastest mode: Gemma 4 Assistant MTP with dynamic k=1/2 (gap=4.0, 4.0-5.65 tok/s, exact greedy output)
+./e2b_cli gemma-4-E2B_q4_0-it.gguf \
+  --head-cache head_q6_8.bin \
+  --q4-cache q4_panels_v3.bin \
+  --assistant gemma-4-E2B-assistant.safetensors \
+  --assistant-cache assistant_clusters.bin \
+  --threads 4 --kv fp16 --ctx 1024 --warm \
+  --prompt "Explain how an Arduino reads a temperature sensor in three sentences." --max-tokens 64
+
+# Optional fixed k=1 mode (lower P95 streaming jitter)
 ./e2b_cli gemma-4-E2B_q4_0-it.gguf \
   --head-cache head_q6_8.bin \
   --q4-cache q4_panels_v3.bin \
   --assistant gemma-4-E2B-assistant.safetensors \
   --assistant-cache assistant_clusters.bin \
   --draft-k 1 --threads 4 --kv fp16 --ctx 1024 --warm \
-  --prompt "Explain how an Arduino reads a temperature sensor in three sentences." --max-tokens 64
-
-# Optional dynamic k=1/2 mode (uses M=3 only when both draft margins >= 4.0, up to 5.65 tok/s on code)
-./e2b_cli gemma-4-E2B_q4_0-it.gguf \
-  --head-cache head_q6_8.bin \
-  --q4-cache q4_panels_v3.bin \
-  --assistant gemma-4-E2B-assistant.safetensors \
-  --assistant-cache assistant_clusters.bin \
-  --draft-k 2 --draft-min-gap 4.0 --threads 4 --kv fp16 --ctx 1024 --warm \
   --prompt "Write a short C function to compute a moving average over an array of floats." --max-tokens 64
 ```
 

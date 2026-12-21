@@ -58,7 +58,7 @@ e2b_sampling_config_t e2b_default_sampling_config(void) {
     c.top_k = 64;
     c.top_p = 0.95f;
     c.spec_lookup = 0;
-    c.draft_k = 0;
+    c.draft_k = -1;
     return c;
 }
 
@@ -184,7 +184,8 @@ int e2b_generate_chat(e2b_engine_t *engine,
         };
 
         if (!emit(next_id)) return generated;
-        const int clamped_draft_k = std::max(0, std::min(sc.draft_k, 2));
+        const int raw_draft_k = (sc.draft_k < 0) ? (engine->engine.has_assistant() ? 2 : 0) : sc.draft_k;
+        const int clamped_draft_k = std::max(0, std::min(raw_draft_k, 2));
         const int clamped_lookup = std::max(0, std::min(sc.spec_lookup, 2));
         int hidden_slot = 0;
 
