@@ -1,0 +1,48 @@
+=== 1. Default --kv auto under --ctx 32768 at kv_len=1024 (stays FP16, 18.38 MiB) ===
+[init] load=1091.2 ms, warm_hot=296.9 ms
+[engine] init_pack=0.3 ms, kv=18.38 MiB (auto:fp16, q8>=2048)
+[after_init] VmRSS:	 1556080 kB | MemAvailable:    3334364 kB | SwapFree:        1740912 kB/SwapTotal:       1877852 kB | freq=2016000 | cpu_temp=40200
+[bench-kv] kv_len=1024 steps=8 kv_mode=auto:fp16 kv_mib=18.38 mean_ms=324.68 tok/s=3.080 p50=310.88 ms p95=390.68 ms
+[breakdown ms/tok] ple=7.29 attn_proj=44.87 attn_core=36.65 ffn=172.38 ple_inj=13.54 lm_head=49.64 last_id=2084
+[after_bench_kv] VmRSS:	 1567340 kB | MemAvailable:    3333408 kB | SwapFree:        1740912 kB/SwapTotal:       1877852 kB | freq=2016000 | cpu_temp=53400
+=== 2. Default --kv auto under --ctx 32768 crossing 2048 mid-decode (kv_len=2044 -> 2052) ===
+[init] load=961.2 ms, warm_hot=296.5 ms
+[engine] init_pack=0.2 ms, kv=18.38 MiB (auto:fp16, q8>=2048)
+[after_init] VmRSS:	 1556080 kB | MemAvailable:    3324844 kB | SwapFree:        1740912 kB/SwapTotal:       1877852 kB | freq=2016000 | cpu_temp=40500
+[bench-kv] kv_len=2044 steps=8 kv_mode=auto:q8 kv_mib=114.38 mean_ms=348.58 tok/s=2.869 p50=329.26 ms p95=466.41 ms
+[breakdown ms/tok] ple=7.63 attn_proj=48.17 attn_core=49.15 ffn=176.60 ple_inj=16.02 lm_head=50.66 last_id=5213
+[kv-auto] promoted global KV FP16 -> Q8_0 at pos=2048 (kv=114.38 MiB, promote=182.0 ms)
+[after_bench_kv] VmRSS:	 1665668 kB | MemAvailable:    3221772 kB | SwapFree:        1740912 kB/SwapTotal:       1877852 kB | freq=2016000 | cpu_temp=55300
+=== 3. Default --kv auto under --ctx 32768 at kv_len=32700 (upfront Q8_0, 114.38 MiB) ===
+[init] load=990.4 ms, warm_hot=301.4 ms
+[engine] init_pack=0.2 ms, kv=18.38 MiB (auto:fp16, q8>=2048)
+[after_init] VmRSS:	 1556080 kB | MemAvailable:    3264368 kB | SwapFree:        1740912 kB/SwapTotal:       1877852 kB | freq=2016000 | cpu_temp=43400
+[bench-kv] kv_len=32700 steps=8 kv_mode=auto:q8 kv_mib=114.38 mean_ms=649.34 tok/s=1.540 p50=633.35 ms p95=716.64 ms
+[breakdown ms/tok] ple=7.19 attn_proj=48.15 attn_core=348.99 ffn=178.46 ple_inj=15.84 lm_head=50.34 last_id=240500
+[kv-auto] promoted global KV FP16 -> Q8_0 at pos=0 (kv=114.38 MiB, promote=136.6 ms)
+[after_bench_kv] VmRSS:	 1665668 kB | MemAvailable:    3211740 kB | SwapFree:        1740912 kB/SwapTotal:       1877852 kB | freq=2016000 | cpu_temp=56000
+=== 4. Live mid-decode switch + Assistant dyn k=1/2 vs k=0 SHA-256 on UNO Q (--ctx 32768 --kv-q8-threshold 48) ===
+--- k=0 stderr ---
+[init] load=949.2 ms, warm_hot=301.7 ms
+[engine] init_pack=0.3 ms, kv=6.66 MiB (auto:fp16, q8>=48)
+[after_init] VmRSS:	 1544080 kB | MemAvailable:    3324112 kB | SwapFree:        1740912 kB/SwapTotal:       1877852 kB | freq=2016000 | cpu_temp=43100
+[prefill] tokens=29 total=1945.20 ms (14.91 tok/s) first_id=8291
+[decode] emitted=64 rounds=63 tok/s=3.506 round_p50=275.62 ms round_p95=365.55 ms
+[breakdown ms/round] ple=6.32 attn_proj=38.96 attn_core=8.23 ffn=168.64 ple_inj=12.46 lm_head=48.59
+[ffn-split ms/round] gu_L0-14=31.13 down_L0-14=16.40 gu_L15-34=79.29 down_L15-34=40.92 other=0.68
+[kv-auto] promoted global KV FP16 -> Q8_0 at pos=48 (kv=114.38 MiB, promote=107.8 ms)
+[after_decode] VmRSS:	 1668788 kB | MemAvailable:    3229952 kB | SwapFree:        1740912 kB/SwapTotal:       1877852 kB | freq=2016000 | cpu_temp=63500
+--- dyn k=1/2 stderr ---
+[init] load=991.0 ms, warm_hot=331.4 ms
+[engine] init_pack=0.3 ms, kv=6.66 MiB (auto:fp16, q8>=48), assistant_init=0.6 ms (draft_k=2)
+[after_init] VmRSS:	 1697152 kB | MemAvailable:    3327204 kB | SwapFree:        1740912 kB/SwapTotal:       1877852 kB | freq=2016000 | cpu_temp=49300
+[prefill] tokens=29 total=1794.02 ms (16.16 tok/s) first_id=8291
+[decode] emitted=64 rounds=34 tok/s=4.657 round_p50=348.49 ms round_p95=525.01 ms
+[breakdown ms/round] ple=9.12 attn_proj=55.25 attn_core=16.71 ffn=213.01 ple_inj=21.70 lm_head=62.45
+[ffn-split ms/round] gu_L0-14=37.98 down_L0-14=21.91 gu_L15-34=96.84 down_L15-34=54.64 other=1.40
+[assistant] rounds=33 proposed=39 accepted=29 accept_rate=74.4% avg_commit=1.85 draft_ms/round=16.39
+[kv-auto] promoted global KV FP16 -> Q8_0 at pos=48 (kv=114.38 MiB, promote=111.2 ms)
+[after_decode] VmRSS:	 1822336 kB | MemAvailable:    3234448 kB | SwapFree:        1740912 kB/SwapTotal:       1877852 kB | freq=2016000 | cpu_temp=62900
+--- SHA-256 ---
+50d2b38738cba58f47744d566e79b81dca9729283893d2e8f39ae6aeb6e0ba1e  /tmp/auto_k0.txt
+50d2b38738cba58f47744d566e79b81dca9729283893d2e8f39ae6aeb6e0ba1e  /tmp/auto_k2.txt

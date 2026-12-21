@@ -48,6 +48,7 @@ e2b_session_config_t e2b_default_session_config(void) {
     c.max_context = 1024;
     c.kv_fp32 = 0;
     c.seed = 42;
+    c.kv_q8_threshold = 2048;
     return c;
 }
 
@@ -116,7 +117,10 @@ e2b_session_t *e2b_session_create(e2b_engine_t *engine,
         sc.max_context = c.max_context > 0 ? c.max_context : 1024;
         sc.max_chunk = 32;
         sc.kv_precision = (c.kv_fp32 == 1) ? e2b::KvPrecision::FP32
-                                            : ((c.kv_fp32 == 2) ? e2b::KvPrecision::Q8_0 : e2b::KvPrecision::FP16);
+                                            : ((c.kv_fp32 == 2) ? e2b::KvPrecision::Q8_0
+                                                                : ((c.kv_fp32 == 3) ? e2b::KvPrecision::FP16
+                                                                                    : e2b::KvPrecision::Auto));
+        sc.kv_q8_threshold = c.kv_q8_threshold > 0 ? c.kv_q8_threshold : 2048;
         sc.seed = c.seed;
         s->session.init(engine->model, sc);
         return s;

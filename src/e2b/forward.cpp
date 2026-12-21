@@ -1319,6 +1319,7 @@ int32_t Engine::prefill(Session &sess,
     if (sess.pos() + int(ids.size()) > sess.max_context()) {
         throw std::runtime_error("context length exceeded in prefill");
     }
+    sess.ensure_kv_capacity(sess.pos() + int(ids.size()), sess.pos());
 
     auto t_total = Clock::now();
     const int n = int(ids.size());
@@ -1444,6 +1445,7 @@ int32_t Engine::decode_step(Session &sess, int32_t token_id,
     if (sess.pos() >= sess.max_context()) {
         throw std::runtime_error("context length exceeded in decode_step");
     }
+    sess.ensure_kv_capacity(sess.pos() + 1, sess.pos());
     auto t_total = Clock::now();
     const int abs_pos = sess.pos();
 
@@ -1465,19 +1467,27 @@ void Engine::verify_step(Session &sess, const int32_t *tokens, int M,
                          const SamplingParams &samp, int32_t *next_out,
                          StepTiming *timing) {
     if (M < 1 || M > 3) throw std::runtime_error("verify_step supports M=1,2,3");
-    if (M == 1 || opts_.backend != Backend::NeonA8 || !head_q6_8_ptr_) {
+    if (sess.pos() + M > sess.max_context()) {
+        throw std::runtime_error("context length exceeded in verify_step");
+    }
+    const bool straddles_kv_promote = sess.will_promote_for(sess.pos() + M);
+    if (M == 1 || opts_.backend != Backend::NeonA8 || !head_q6_8_ptr_ || straddles_kv_promote) {
         std::array<std::array<float, 1536>, 3> saved_h{};
+        int ran = 0;
         for (int m = 0; m < M; ++m) {
             next_out[m] = decode_step(sess, tokens[m], samp, timing);
             std::memcpy(saved_h[size_t(m)].data(), sess.last_x_norm[0].data(), 1536 * sizeof(float));
+            ran = m + 1;
+            // When straddling the auto FP16->Q8_0 promotion boundary, stop right after the first
+            // greedy draft mismatch so a rejected draft token never prematurely promotes KV on rollback.
+            if (straddles_kv_promote && samp.greedy && m + 1 < M && next_out[m] != tokens[m + 1]) {
+                break;
+            }
         }
-        for (int m = 0; m < M; ++m) {
+        for (int m = 0; m < ran; ++m) {
             std::memcpy(sess.last_x_norm[size_t(m)].data(), saved_h[size_t(m)].data(), 1536 * sizeof(float));
         }
         return;
-    }
-    if (sess.pos() + M > sess.max_context()) {
-        throw std::runtime_error("context length exceeded in verify_step");
     }
 
     auto t_total = Clock::now();

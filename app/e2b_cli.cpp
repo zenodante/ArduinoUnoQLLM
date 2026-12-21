@@ -68,7 +68,8 @@ int main(int argc, char **argv) try {
                   << "  --ctx <C>                 Max context (default 1024)\n"
                   << "  --threads <T>             Threads 1..4 (default 4)\n"
                   << "  --chunk <B>               Prefill chunk size (default 16)\n"
-                  << "  --kv <fp16|q8|fp32>       KV cache precision (default fp16; q8 recommended for 8K-32K)\n"
+                  << "  --kv <auto|fp16|q8|fp32>  KV precision (default auto: FP16 < threshold, Q8_0 >= threshold)\n"
+                  << "  --kv-q8-threshold <N>     Auto-switch threshold in tokens (default 2048)\n"
                   << "  --backend <scalar|neon_fp32|neon_a8> (default neon_a8)\n"
                   << "  --no-unpack-head          Disable Q6<8> +96 MiB head packing\n"
                   << "  --head-cache <path>       Optional mmap sidecar file for Q6<8> head\n"
@@ -113,7 +114,8 @@ int main(int argc, char **argv) try {
     int bench_p = 0, bench_d = 0;
     int bench_kv_len = 0, bench_kv_d = 0;
     int soak_seconds = 0;
-    KvPrecision kv_prec = KvPrecision::FP16;
+    KvPrecision kv_prec = KvPrecision::Auto;
+    int kv_q8_threshold = 2048;
     Backend backend = Backend::NeonA8;
     bool unpack_head = true;
     bool pack_q4 = true;
@@ -139,11 +141,12 @@ int main(int argc, char **argv) try {
         else if (a == "--chunk") chunk = std::stoi(next());
         else if (a == "--kv") {
             std::string kv = next();
-            if (kv == "fp32") kv_prec = KvPrecision::FP32;
+            if (kv == "auto") kv_prec = KvPrecision::Auto;
+            else if (kv == "fp32") kv_prec = KvPrecision::FP32;
             else if (kv == "q8" || kv == "q8_0" || kv == "int8") kv_prec = KvPrecision::Q8_0;
             else if (kv == "fp16") kv_prec = KvPrecision::FP16;
             else throw std::runtime_error("unknown --kv precision: " + kv);
-        }
+        } else if (a == "--kv-q8-threshold") kv_q8_threshold = std::stoi(next());
         else if (a == "--backend") {
             std::string b = next();
             if (b == "scalar") backend = Backend::ScalarFP32;
@@ -208,6 +211,7 @@ int main(int argc, char **argv) try {
     scfg.max_context = ctx;
     scfg.max_chunk = std::max(32, chunk);
     scfg.kv_precision = kv_prec;
+    scfg.kv_q8_threshold = kv_q8_threshold;
     scfg.seed = seed;
 
     SamplingParams samp;
@@ -290,7 +294,11 @@ int main(int argc, char **argv) try {
     sess.init(mv, scfg);
     std::cerr << "[engine] init_pack=" << std::fixed << std::setprecision(1)
               << engine.init_pack_ms() << " ms, kv=" << std::setprecision(2)
-              << (double(sess.kv_bytes()) / (1024.0 * 1024.0)) << " MiB";
+              << (double(sess.kv_bytes()) / (1024.0 * 1024.0)) << " MiB (" << sess.kv_mode_str();
+    if (kv_prec == KvPrecision::Auto && ctx > kv_q8_threshold) {
+        std::cerr << ", q8>=" << kv_q8_threshold;
+    }
+    std::cerr << ")";
     if (engine.has_assistant()) {
         std::cerr << ", assistant_init=" << std::setprecision(1) << engine.assistant_init_ms()
                   << " ms (draft_k=" << draft_k << ")";
@@ -362,6 +370,11 @@ int main(int argc, char **argv) try {
         if (bench_kv_len + bench_kv_d > sess.max_context()) {
             throw std::runtime_error("--bench-kv L+D exceeds --ctx");
         }
+        // If L itself already exceeds the auto threshold, promote upfront (mirrors a long prefill);
+        // if L <= threshold < L+D, keep FP16 during fill so the decode loop exercises live promotion!
+        if (sess.will_promote_for(bench_kv_len)) {
+            sess.ensure_kv_capacity(bench_kv_len, 0);
+        }
         std::vector<float> kbuf(512), vbuf(512);
         for (int p = 0; p < bench_kv_len; ++p) {
             for (int d = 0; d < 512; ++d) {
@@ -394,6 +407,7 @@ int main(int argc, char **argv) try {
         double p50 = d_ms[d_ms.size() / 2];
         double p95 = d_ms[std::min(d_ms.size() - 1, size_t(d_ms.size() * 95 / 100))];
         std::cout << "[bench-kv] kv_len=" << bench_kv_len << " steps=" << bench_kv_d
+                  << " kv_mode=" << sess.kv_mode_str()
                   << " kv_mib=" << std::fixed << std::setprecision(2)
                   << (double(sess.kv_bytes()) / (1024.0 * 1024.0))
                   << " mean_ms=" << mean_ms << " tok/s=" << std::setprecision(3) << (1000.0 / mean_ms)
@@ -405,6 +419,12 @@ int main(int argc, char **argv) try {
                   << " ple_inj=" << da.ple_inject_ms / bench_kv_d
                   << " lm_head=" << da.lm_head_ms / bench_kv_d
                   << " last_id=" << cur << "\n";
+        if (sess.promoted_to_q8()) {
+            std::cerr << "[kv-auto] promoted global KV FP16 -> Q8_0 at pos=" << sess.promoted_at_pos()
+                      << " (kv=" << std::fixed << std::setprecision(2)
+                      << (double(sess.kv_bytes()) / (1024.0 * 1024.0))
+                      << " MiB, promote=" << std::setprecision(1) << sess.promote_ms() << " ms)\n";
+        }
         print_linux_mem_thermal(std::cerr, "after_bench_kv");
         return 0;
     }
@@ -681,6 +701,12 @@ int main(int argc, char **argv) try {
                       << " avg_commit=" << std::setprecision(2) << (n_emitted_after_first / n_rounds)
                       << " draft_ms/round=" << (draft_ms_total / double(draft_rounds)) << "\n";
         }
+    }
+    if (sess.promoted_to_q8()) {
+        std::cerr << "[kv-auto] promoted global KV FP16 -> Q8_0 at pos=" << sess.promoted_at_pos()
+                  << " (kv=" << std::fixed << std::setprecision(2)
+                  << (double(sess.kv_bytes()) / (1024.0 * 1024.0))
+                  << " MiB, promote=" << std::setprecision(1) << sess.promote_ms() << " ms)\n";
     }
     print_linux_mem_thermal(std::cerr, "after_decode");
     return 0;

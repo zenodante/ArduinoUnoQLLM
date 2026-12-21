@@ -137,7 +137,7 @@
 为在 4 GB Arduino UNO Q 上稳定支持 **32K 上下文** 并降低长上下文注意力带宽瓶颈，在 [src/e2b/session.cpp](../src/e2b/session.cpp)、[src/kernels/neon/neon_kernels.cpp](../src/kernels/neon/neon_kernels.cpp) 与 [src/e2b/assistant.cpp](../src/e2b/assistant.cpp) 中实现了 GQA 8 头融合注意力与混合 `Q8_0` KV 缓存（完整板端日志见 [bench/results/gqa8_q8kv_32k_unoq.log](../bench/results/gqa8_q8kv_32k_unoq.log)）：
 
 1. **8-Q-Head GQA 融合 + 栈上 Flash-Decoding**：全局层（L4/L9/L14，`n_q=8, n_kv=1, d=512`）将全部 8 个 Q 头合并到单次 K/V 流式扫描中（全局 KV 访存量直降 **8×**）；局部层（`n_q=8, n_kv=4, d=256`）采用无栈溢出的 2-Head 寄存器融合内核（`M=1` 读一次 KV 算 2 个 Q 头，`M=2` 读一次 KV 算 4 个 Q 头）。序列维按固定 **256-token 块** 分发给 4 线程在栈上维护 `AttnPartial[16]` 做在线 Softmax 归约（零堆内存分配，且保证 `M=1 == M=2` 浮点归约顺序逐比特一致）。
-2. **混合 `Q8_0` KV（`--kv q8`）+ 紧凑 RoPE 表**：12 层局部滑窗 KV 体积恒定仅 `6.38 MiB`（不随 `C` 增长），因此保留 FP16 以最大化精度；3 层全局 KV 采用按 32 维分组对称 `int8_t` (`[-127, 127]`) + FP32 scale，并使用无溢出 ARMv8.0 `vmull_s8/vmlal_high_s8` 执行 `Q8 × K8` 整数点积。RoPE 表仅预计算 `≤ 4096` 位置（`≤ 6 MiB`），`pos ≥ 4096` 使用 4 槽按需环形缓存（在 32K 下额外节省 **42 MiB**）。在 `C=32,768` 时总 KV 仅 **`114.38 MiB`**（对比 FP16 `198.38 MiB` 节省 **42.3%**）。
+2. **混合 `Q8_0` KV（`--kv q8`）+ 按上下文长度自动切换（默认 `--kv auto`, `--kv-q8-threshold 2048`）+ 紧凑 RoPE 表**：12 层局部滑窗 KV 体积恒定仅 `6.38 MiB`（不随 `C` 增长），因此保留 FP16 以最大化精度；3 层全局 KV 在默认 `auto` 模式下初始仅分配 `min(ctx, 2048)` 槽位的 FP16（即便 `--ctx 32768` 初始也仅占 **`18.38 MiB`**），当上下文超过阈值（默认 `2048`）时自动将已写入的全局 KV 原地量化升级为 `Q8_0`（按 32 维对称 `int8_t` + FP32 scale，无溢出 ARMv8.0 `vmull_s8/vmlal_high_s8` 点积）并立即释放临时 FP16 缓冲；跨阈值单轮由 `verify_step` 自动退化顺序校验，保证 `k=0/1/2` 跨切换点 **SHA-256 逐比特一致**。RoPE 表仅预计算 `≤ 4096` 位置（`≤ 6 MiB`），`pos ≥ 4096` 使用 4 槽按需环形缓存（在 32K 下额外节省 **42 MiB**）。在 `C=32,768` 时总 KV 仅 **`114.38 MiB`**（对比 FP16 `198.38 MiB` 节省 **42.3%**）。
 
 #### UNO Q 1K–32K 长上下文对比（`--bench-kv L,8`, 4 核 `2.016 GHz`, `--warm`）
 
@@ -158,6 +158,15 @@
 | C 代码生成 | **4.749** | 19.73 ms/轮 | 4.712 | **16.74 ms/轮** | `fp16` 与 `q8` 四组 **100% 逐字节相同** (`50d2b387...`) |
 | 中文设备树问答 | 4.102 | 18.59 ms/轮 | **4.286** | **15.43 ms/轮** | 接受率相同 (`53.5%`, `1.57 tok/轮`) |
 | 英文体系结构问答 | 4.581 | 21.01 ms/轮 | **4.653** | **17.98 ms/轮** | 接受率相同 (`69.0%–70.7%`, `1.85 tok/轮`) |
+
+#### `--kv auto` 动态切换实测（`--ctx 32768`, 默认阈值 `2048`，日志见 [bench/results/kv_auto_switch_unoq.log](../bench/results/kv_auto_switch_unoq.log)）
+
+| 测试场景 | 初始 KV | 结束模式与 KV | 一次性切换耗时 | 实测速度 (P50) | `MemAvailable` | 校验 |
+|---|---:|---|---:|---:|---:|---|
+| `--ctx 32768` · `kv_len=1,024`（未越阈值） | **18.38 MiB** | `auto:fp16` (`18.38 MiB`) | 0 ms（未触发） | **3.080 tok/s** (`310.9 ms`) | 3.18 GiB | 与 `fp16` 逐比特一致 |
+| `--ctx 32768` · `2,044 → 2,052`（解码中实时跨越 `2048`） | **18.38 MiB** | `auto:q8` (`114.38 MiB`) | **182.0 ms** (`pos=2048`) | **2.869 tok/s** (`329.3 ms`) | 3.07 GiB | 零 swap 增长 |
+| `--ctx 32768` · `kv_len=32,700`（超长预填充直接升级） | **18.38 MiB** | `auto:q8` (`114.38 MiB`) | **136.6 ms** (`pos=0`) | **1.540 tok/s** (`633.4 ms`) | 3.06 GiB | `56.0 °C`, `2.016 GHz` |
+| `--ctx 32768 --kv-q8-threshold 48` + Assistant (`CODE`, 64 tok) | **6.66 MiB** | `auto:q8` (`114.38 MiB`) | **111.2 ms** (`pos=48`) | **4.657 tok/s** (`k=0`: `3.506`) | 3.08 GiB | `k=0` 与 `dyn k=1/2` SHA-256 **100% 一致** |
 
 ---
 
@@ -203,11 +212,11 @@ scp build/a53/e2b_cli build/a53/e2b_inspect build/a53/mem_bw arduino@<UNO_Q_IP>:
   --threads 4 --kv fp16 --ctx 1024 --warm \
   --prompt "Write a short C function to compute a moving average over an array of floats." --max-tokens 64
 
-# 5. 32K 长上下文运行（GQA-8 Flash-Decoding + Q8_0 KV, 114.38 MiB KV, 1.531 tok/s @ 32K）
+# 5. 32K 长上下文运行（默认 --kv auto: <2048 用 18.38 MiB FP16，>=2048 自动切换 114.38 MiB Q8_0, 1.540 tok/s @ 32K）
 ~/e2b/bin/e2b_cli ~/e2b/gemma-4-E2B_q4_0-it.gguf \
   --head-cache ~/e2b/head_q6_8.bin \
   --q4-cache ~/e2b/q4_panels_v3.bin \
-  --threads 4 --kv q8 --ctx 32768 --warm \
+  --threads 4 --ctx 32768 --warm \
   --prompt "Summarize the key architecture trade-offs of running Gemma 4 E2B at 32K context on Cortex-A53." --max-tokens 128
 
 # 6. 板端 15 分钟完整稳定性长测命令

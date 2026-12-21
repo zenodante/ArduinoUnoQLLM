@@ -16,7 +16,7 @@ Measured on real UNO Q hardware (4 threads, FP16 KV cache, `C=1024`, pinned offi
 | **Assistant Default (`v3` dynamic `k=1/2`, `gap=4.0`) · C Code Gen (review / unseen)** | **5.053 / 5.650 tok/s** | 315.1–336.0 ms/round | **5.05–5.65×** |
 | Assistant Fixed `k=1` (`--draft-k 1`, lowest P95 jitter) · ZH / EN / CODE (unseen) | **4.280 / 4.688 / 5.266 tok/s** | 315.6–332.4 ms/round | **4.28–5.27×** |
 | Prompt-lookup speculative (`k=1`, repetitive text) | **4.617 tok/s** | 346.5 ms/round (`100%` acc) | **4.62×** |
-| **Long-context 32K (`--kv q8 --ctx 32768`, `kv_len=32,700`, GQA-8)** | **1.531 tok/s** | 639.84 ms/tok (`114.38 MiB` KV) | **+16–33% vs FP16 KV** |
+| **Long-context 32K (`--ctx 32768`, default `--kv auto`, `kv_len=32,700`)** | **1.540 tok/s** | 633.35 ms/tok (`114.38 MiB` KV) | **+16–33% vs FP16 KV** |
 | Prefill (128 / 512 tokens, L14-pruned chunked) | **20.60 / 20.36 tok/s** | 6.21 s / 25.15 s | — |
 
 - **Memory**: `VmRSS ≈ 1.52–1.56 GiB` at `C=1024` (**`MemAvailable ≈ 3.17–3.27 GiB`**), and **`1.59 GiB` `VmRSS` / `3.08 GiB` `MemAvailable`** at full **32K context** (`--kv q8`, `114.38 MiB` KV vs `198.38 MiB` FP16), `0 B` swap growth across 5-minute continuous soak (`2.96 tok/s` sustained avg, `76.1 °C` peak vs `90 °C` throttle trip, locked at `2.016 GHz`).
@@ -37,6 +37,7 @@ Measured on real UNO Q hardware (4 threads, FP16 KV cache, `C=1024`, pinned offi
 - **15-layer physical KV cache, GQA 8-head Flash-Decoding & `Q8_0` 8-bit KV (`--kv q8`)** (`src/e2b/session.*`, `src/e2b/forward.*`, `src/kernels/neon/`):
   - Only 12 local sliding-window ring buffers (`512 + 32` staging = constant `6.38 MiB`) + 3 global linear buffers = **12.38 MiB** at `C=1024` (FP16) or **114.38 MiB** at **`C=32,768` (`Q8_0`, `-42.3%` vs FP16 `198.38 MiB`)**.
   - **GQA 8-head fusion + Flash-Decoding**: all 8 Q heads share a single KV load per global layer (2-head register-fused path on local layers), reducing global KV traffic by **8×**; 4 threads split the sequence in deterministic 256-token online-softmax blocks using stack-only thread partials (zero heap churn, bit-exact `M=1 == M=2`).
+  - **Dynamic context-length KV auto-switching (`--kv auto`, default; `--kv-q8-threshold 2048`)**: starts with FP16 global KV capped at `min(ctx, threshold)` (`18.38 MiB` total even when `--ctx 32768`, `3.080 tok/s` at 1K with exact FP16 accuracy), then seamlessly promotes global layers to `Q8_0` (`114.38 MiB`, one-time `~182 ms` at `pos=2048`, freeing the temporary 12 MiB FP16 buffers) once context crosses the threshold — with sequential boundary guarding so `k=0 / k=1 / dyn k=1/2` remain **100% SHA-256 bit-exact** across the live switch.
   - **Hybrid `Q8_0` precision**: global layers (L4, L9, L14) store symmetric per-32-element `int8_t` + FP32 scales and execute overflow-free ARMv8.0 `vmull_s8/vmlal_high_s8` `Q8 × K8` dot products, while the 12 constant-size local layers stay FP16 (`6.38 MiB`) for near-zero PPL drift. Compact RoPE tables precompute `<= 4096` positions with a 4-slot on-demand ring above `4096` (saving `42 MiB` at 32K).
   - Non-output prefill positions stop right after Layer-14 KV writes, cutting MACs by 76.85% with zero numerical difference.
 - **Google Gemma 4 E2B Assistant MTP** (`src/e2b/assistant.*`):
@@ -96,11 +97,11 @@ curl -fL -C - -o gemma-4-E2B-assistant.safetensors \
   --draft-k 1 --threads 4 --kv fp16 --ctx 1024 --warm \
   --prompt "Write a short C function to compute a moving average over an array of floats." --max-tokens 64
 
-# Long-context 32K mode with GQA-8 Flash-Decoding + Q8_0 8-bit KV (114.38 MiB KV, 1.531 tok/s at 32K, 3.08 GiB RAM free)
+# Long-context 32K mode with default --kv auto (18.38 MiB FP16 < 2048 tok; auto-promotes to 114.38 MiB Q8_0 >= 2048 tok, 1.540 tok/s @ 32K)
 ./e2b_cli gemma-4-E2B_q4_0-it.gguf \
   --head-cache head_q6_8.bin \
   --q4-cache q4_panels_v3.bin \
-  --threads 4 --kv q8 --ctx 32768 --warm \
+  --threads 4 --ctx 32768 --warm \
   --prompt "Summarize the key architecture trade-offs of running Gemma 4 E2B at 32K context on Cortex-A53." --max-tokens 128
 ```
 

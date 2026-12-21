@@ -10,6 +10,7 @@
 namespace e2b {
 
 enum class KvPrecision {
+    Auto,  // FP16 global KV up to kv_q8_threshold, then seamlessly promotes global KV to Q8_0
     FP16,
     Q8_0,
     FP32,
@@ -18,7 +19,8 @@ enum class KvPrecision {
 struct SessionConfig {
     int max_context = 1024;
     int max_chunk = 32;
-    KvPrecision kv_precision = KvPrecision::FP16;
+    KvPrecision kv_precision = KvPrecision::Auto;
+    int kv_q8_threshold = 2048;  // Auto-switch threshold in tokens (global layers FP16 -> Q8_0)
     uint64_t seed = 42;
 };
 
@@ -37,11 +39,28 @@ public:
     int max_chunk() const { return cfg_.max_chunk; }
     int local_ring_cap() const { return local_ring_cap_; }
     KvPrecision kv_precision() const { return cfg_.kv_precision; }
-    // Under Q8_0 mode, the 12 tiny local sliding-window layers (6.38 MiB constant) stay FP16
-    // for zero accuracy loss, while the 3 global layers (scaling to 32K) use Q8_0 8-bit storage.
+    int kv_q8_threshold() const { return cfg_.kv_q8_threshold; }
+    bool global_is_q8() const { return global_is_q8_; }
+    bool promoted_to_q8() const { return promoted_to_q8_; }
+    int promoted_at_pos() const { return promoted_at_pos_; }
+    double promote_ms() const { return promote_ms_; }
+    const char *kv_mode_str() const;
+
+    // Under Q8_0 / promoted Auto mode, the 12 tiny local sliding-window layers (6.38 MiB constant)
+    // stay FP16 for zero accuracy loss, while the 3 global layers (scaling to 32K) use Q8_0 8-bit storage.
     bool layer_is_q8(int layer) const {
-        return cfg_.kv_precision == KvPrecision::Q8_0 && kv_[size_t(layer)].is_global;
+        return global_is_q8_ && kv_[size_t(layer)].is_global;
     }
+
+    // Returns true if advancing to `needed_len` tokens (exclusive end pos) will trigger FP16->Q8_0 promotion.
+    bool will_promote_for(int needed_len) const {
+        return cfg_.kv_precision == KvPrecision::Auto && !global_is_q8_ && needed_len > global_cap_;
+    }
+
+    // Ensure global KV storage can hold `needed_len` tokens. In Auto mode, promotes global layers
+    // from FP16 to Q8_0 once `needed_len > kv_q8_threshold`, quantizing existing [0, valid_len) rows
+    // in-place and freeing the temporary FP16 global buffers. Returns true if promotion occurred.
+    bool ensure_kv_capacity(int needed_len, int valid_len = -1);
 
     // Write K and V (already normed & RoPE'd for K, normed for V) for layer 0..14 at absolute pos.
     void write_kv(int layer, int abs_pos, const float *k, const float *v);
@@ -106,6 +125,11 @@ private:
     SessionConfig cfg_{};
     int pos_ = 0;
     int local_ring_cap_ = 0;
+    int global_cap_ = 0;
+    bool global_is_q8_ = false;
+    bool promoted_to_q8_ = false;
+    int promoted_at_pos_ = -1;
+    double promote_ms_ = 0.0;
     int rope_table_len_ = 0;
     std::array<KvLayer, 15> kv_{};
     std::vector<float> rope_local_cos_;
@@ -123,6 +147,7 @@ private:
     mutable std::array<std::array<float, 64>, 4> glo_sin_cache_{};
     std::mt19937_64 rng_{42};
 
+    void alloc_global_fp16(int cap);
     void fill_local_rope(int abs_pos) const;
     void fill_global_rope(int abs_pos) const;
 };

@@ -24,9 +24,10 @@ typedef struct e2b_engine_config {
 } e2b_engine_config_t;
 
 typedef struct e2b_session_config {
-    int max_context;     // default 1024 (supports up to 32768+)
-    int kv_fp32;         // 0 = FP16 KV (default), 1 = FP32 KV, 2 = Q8_0 8-bit KV (recommended for 8K-32K)
-    uint64_t seed;       // RNG seed for sampling
+    int max_context;      // default 1024 (supports up to 32768+)
+    int kv_fp32;          // 0 = Auto (FP16 < threshold, Q8_0 >= threshold; default), 1 = FP32, 2 = Q8_0, 3 = force FP16
+    uint64_t seed;        // RNG seed for sampling
+    int kv_q8_threshold;  // Auto-switch threshold in tokens (default 2048)
 } e2b_session_config_t;
 
 typedef struct e2b_sampling_config {
