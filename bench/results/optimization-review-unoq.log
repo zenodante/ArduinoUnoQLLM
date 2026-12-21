@@ -1,0 +1,213 @@
+=== A EN k=1 n=6 trial=warm ===
+[engine] init_pack=0.2 ms, kv=12.38 MiB, assistant_init=0.6 ms (draft_k=1)
+[after_init] VmRSS:	   75900 kB | MemAvailable:    3275020 kB | SwapFree:        1876948 kB/SwapTotal:       1877852 kB | freq=2016000 | cpu_temp=37400
+[prefill] tokens=21 total=1497.74 ms (14.02 tok/s) first_id=818
+[decode] emitted=6 rounds=3 tok/s=4.066 round_p50=399.75 ms round_p95=405.56 ms
+[breakdown ms/round] ple=12.58 attn_proj=61.27 attn_core=13.72 ffn=228.18 ple_inj=25.71 lm_head=58.10
+[assistant] rounds=3 proposed=3 accepted=2 accept_rate=66.7% avg_commit=1.67 draft_ms/round=9.83
+[after_decode] VmRSS:	 1583028 kB | MemAvailable:    3263064 kB | SwapFree:        1876948 kB/SwapTotal:       1877852 kB | freq=2016000 | cpu_temp=52500
+f1e9d9c0c4c8a1ccb3d77e90051947d84aed8cd6b83cc8f9b676f149245f1e44  A-EN-1-6-warm.out
+=== A ZH k=1 n=64 trial=1 ===
+[engine] init_pack=0.3 ms, kv=12.38 MiB, assistant_init=0.6 ms (draft_k=1)
+[after_init] VmRSS:	   75900 kB | MemAvailable:    3248216 kB | SwapFree:        1876948 kB/SwapTotal:       1877852 kB | freq=2016000 | cpu_temp=40500
+[prefill] tokens=19 total=1392.62 ms (13.64 tok/s) first_id=141151
+[decode] emitted=64 rounds=46 tok/s=3.587 round_p50=352.17 ms round_p95=444.09 ms
+[breakdown ms/round] ple=15.74 attn_proj=49.29 attn_core=14.08 ffn=212.88 ple_inj=18.45 lm_head=57.82
+[assistant] rounds=46 proposed=46 accepted=17 accept_rate=37.0% avg_commit=1.37 draft_ms/round=13.12
+[after_decode] VmRSS:	 1597540 kB | MemAvailable:    3274448 kB | SwapFree:        1876948 kB/SwapTotal:       1877852 kB | freq=2016000 | cpu_temp=60700
+a3baa1e14de3819a51054a82c023d8fdfc4602e73e7a39ac40ffed3ceb7bb4f8  A-ZH-1-64-1.out
+=== B ZH k=1 n=64 trial=1 ===
+[engine] init_pack=0.3 ms, kv=12.38 MiB, assistant_init=0.6 ms (draft_k=1)
+[after_init] VmRSS:	   75896 kB | MemAvailable:    3269952 kB | SwapFree:        1876948 kB/SwapTotal:       1877852 kB | freq=2016000 | cpu_temp=47500
+[prefill] tokens=19 total=1393.26 ms (13.64 tok/s) first_id=141151
+[decode] emitted=64 rounds=46 tok/s=3.695 round_p50=343.76 ms round_p95=450.37 ms
+[breakdown ms/round] ple=12.69 attn_proj=46.16 attn_core=13.78 ffn=214.37 ple_inj=17.28 lm_head=56.96
+[assistant] rounds=46 proposed=46 accepted=17 accept_rate=37.0% avg_commit=1.37 draft_ms/round=8.97
+[after_decode] VmRSS:	 1597588 kB | MemAvailable:    3271536 kB | SwapFree:        1876948 kB/SwapTotal:       1877852 kB | freq=2016000 | cpu_temp=63800
+a3baa1e14de3819a51054a82c023d8fdfc4602e73e7a39ac40ffed3ceb7bb4f8  B-ZH-1-64-1.out
+=== B CODE k=1 n=64 trial=1 ===
+[engine] init_pack=0.3 ms, kv=12.38 MiB, assistant_init=0.6 ms (draft_k=1)
+[after_init] VmRSS:	   75900 kB | MemAvailable:    3272276 kB | SwapFree:        1876948 kB/SwapTotal:       1877852 kB | freq=2016000 | cpu_temp=50900
+[prefill] tokens=25 total=1707.23 ms (14.64 tok/s) first_id=8291
+[decode] emitted=64 rounds=38 tok/s=4.537 round_p50=341.56 ms round_p95=441.92 ms
+[breakdown ms/round] ple=12.81 attn_proj=43.64 attn_core=14.02 ffn=212.38 ple_inj=15.84 lm_head=57.63
+[assistant] rounds=38 proposed=38 accepted=25 accept_rate=65.8% avg_commit=1.66 draft_ms/round=8.57
+[after_decode] VmRSS:	 1601732 kB | MemAvailable:    3271676 kB | SwapFree:        1876948 kB/SwapTotal:       1877852 kB | freq=2016000 | cpu_temp=66000
+d66db6ba1e1e1e94b049dcfe620a2eefd2b4ae4f68274e48452d6f6311a860af  B-CODE-1-64-1.out
+=== A CODE k=1 n=64 trial=1 ===
+[engine] init_pack=0.3 ms, kv=12.38 MiB, assistant_init=0.6 ms (draft_k=1)
+[after_init] VmRSS:	   75904 kB | MemAvailable:    3254360 kB | SwapFree:        1876948 kB/SwapTotal:       1877852 kB | freq=2016000 | cpu_temp=52800
+[prefill] tokens=25 total=1686.29 ms (14.83 tok/s) first_id=8291
+[decode] emitted=64 rounds=38 tok/s=4.576 round_p50=344.31 ms round_p95=407.58 ms
+[breakdown ms/round] ple=13.36 attn_proj=45.10 attn_core=13.76 ffn=206.69 ple_inj=15.81 lm_head=58.29
+[assistant] rounds=38 proposed=38 accepted=25 accept_rate=65.8% avg_commit=1.66 draft_ms/round=8.79
+[after_decode] VmRSS:	 1601732 kB | MemAvailable:    3269036 kB | SwapFree:        1876948 kB/SwapTotal:       1877852 kB | freq=2016000 | cpu_temp=67300
+d66db6ba1e1e1e94b049dcfe620a2eefd2b4ae4f68274e48452d6f6311a860af  A-CODE-1-64-1.out
+=== A EN k=1 n=64 trial=1 ===
+[engine] init_pack=0.3 ms, kv=12.38 MiB, assistant_init=0.6 ms (draft_k=1)
+[after_init] VmRSS:	   75900 kB | MemAvailable:    3268680 kB | SwapFree:        1876948 kB/SwapTotal:       1877852 kB | freq=2016000 | cpu_temp=53100
+[prefill] tokens=21 total=1487.62 ms (14.12 tok/s) first_id=818
+[decode] emitted=64 rounds=38 tok/s=4.414 round_p50=353.59 ms round_p95=459.87 ms
+[breakdown ms/round] ple=14.76 attn_proj=47.65 attn_core=14.39 ffn=212.27 ple_inj=17.77 lm_head=58.56
+[assistant] rounds=38 proposed=38 accepted=25 accept_rate=65.8% avg_commit=1.66 draft_ms/round=9.70
+[after_decode] VmRSS:	 1600860 kB | MemAvailable:    3270436 kB | SwapFree:        1876948 kB/SwapTotal:       1877852 kB | freq=2016000 | cpu_temp=69500
+4d5daf6142a62e9f7c65dd5329d92832856e5976c3613fd6e28eaa2be5cb791f  A-EN-1-64-1.out
+=== B EN k=1 n=64 trial=1 ===
+[engine] init_pack=0.3 ms, kv=12.38 MiB, assistant_init=0.6 ms (draft_k=1)
+[after_init] VmRSS:	   75900 kB | MemAvailable:    3263748 kB | SwapFree:        1876948 kB/SwapTotal:       1877852 kB | freq=2016000 | cpu_temp=55300
+[prefill] tokens=21 total=1515.01 ms (13.86 tok/s) first_id=818
+[decode] emitted=64 rounds=38 tok/s=4.564 round_p50=343.12 ms round_p95=463.86 ms
+[breakdown ms/round] ple=12.54 attn_proj=44.07 attn_core=13.70 ffn=210.90 ple_inj=16.40 lm_head=56.84
+[assistant] rounds=38 proposed=38 accepted=25 accept_rate=65.8% avg_commit=1.66 draft_ms/round=8.36
+[after_decode] VmRSS:	 1600860 kB | MemAvailable:    3265704 kB | SwapFree:        1876948 kB/SwapTotal:       1877852 kB | freq=2016000 | cpu_temp=69800
+4d5daf6142a62e9f7c65dd5329d92832856e5976c3613fd6e28eaa2be5cb791f  B-EN-1-64-1.out
+=== B CODE k=2 n=64 trial=1 ===
+[engine] init_pack=0.3 ms, kv=12.38 MiB, assistant_init=0.6 ms (draft_k=2)
+[after_init] VmRSS:	   75896 kB | MemAvailable:    3256756 kB | SwapFree:        1876948 kB/SwapTotal:       1877852 kB | freq=2016000 | cpu_temp=55600
+[prefill] tokens=25 total=1527.99 ms (16.36 tok/s) first_id=8291
+[decode] emitted=64 rounds=32 tok/s=4.159 round_p50=445.56 ms round_p95=545.58 ms
+[breakdown ms/round] ple=19.67 attn_proj=57.50 attn_core=21.00 ffn=260.56 ple_inj=21.66 lm_head=74.74
+[assistant] rounds=32 proposed=63 accepted=31 accept_rate=49.2% avg_commit=1.97 draft_ms/round=17.69
+[after_decode] VmRSS:	 1606940 kB | MemAvailable:    3270636 kB | SwapFree:        1876948 kB/SwapTotal:       1877852 kB | freq=2016000 | cpu_temp=70400
+d66db6ba1e1e1e94b049dcfe620a2eefd2b4ae4f68274e48452d6f6311a860af  B-CODE-2-64-1.out
+=== A CODE k=2 n=64 trial=1 ===
+[engine] init_pack=0.3 ms, kv=12.38 MiB, assistant_init=0.6 ms (draft_k=2)
+[after_init] VmRSS:	   75896 kB | MemAvailable:    3263640 kB | SwapFree:        1876948 kB/SwapTotal:       1877852 kB | freq=2016000 | cpu_temp=56600
+[prefill] tokens=25 total=1770.13 ms (14.12 tok/s) first_id=8291
+[decode] emitted=64 rounds=32 tok/s=2.046 round_p50=937.29 ms round_p95=1049.24 ms
+[breakdown ms/round] ple=24.19 attn_proj=117.32 attn_core=23.26 ffn=570.28 ple_inj=28.89 lm_head=175.02
+[assistant] rounds=32 proposed=63 accepted=31 accept_rate=49.2% avg_commit=1.97 draft_ms/round=22.38
+[after_decode] VmRSS:	 1606940 kB | MemAvailable:    3272804 kB | SwapFree:        1876948 kB/SwapTotal:       1877852 kB | freq=2016000 | cpu_temp=69200
+d66db6ba1e1e1e94b049dcfe620a2eefd2b4ae4f68274e48452d6f6311a860af  A-CODE-2-64-1.out
+=== B ZH k=2 n=64 trial=1 ===
+[engine] init_pack=0.3 ms, kv=12.38 MiB, assistant_init=0.6 ms (draft_k=2)
+[after_init] VmRSS:	   75900 kB | MemAvailable:    3255096 kB | SwapFree:        1876948 kB/SwapTotal:       1877852 kB | freq=2016000 | cpu_temp=55600
+[prefill] tokens=19 total=1242.59 ms (15.29 tok/s) first_id=141151
+[decode] emitted=64 rounds=43 tok/s=2.982 round_p50=459.59 ms round_p95=569.47 ms
+[breakdown ms/round] ple=20.27 attn_proj=62.01 attn_core=21.55 ffn=268.04 ple_inj=24.55 lm_head=75.93
+[assistant] rounds=43 proposed=85 accepted=20 accept_rate=23.5% avg_commit=1.47 draft_ms/round=18.46
+[after_decode] VmRSS:	 1602700 kB | MemAvailable:    3271616 kB | SwapFree:        1876948 kB/SwapTotal:       1877852 kB | freq=2016000 | cpu_temp=71100
+a3baa1e14de3819a51054a82c023d8fdfc4602e73e7a39ac40ffed3ceb7bb4f8  B-ZH-2-64-1.out
+=== B EN k=2 n=64 trial=1 ===
+[engine] init_pack=0.3 ms, kv=12.38 MiB, assistant_init=0.7 ms (draft_k=2)
+[after_init] VmRSS:	   75900 kB | MemAvailable:    3274284 kB | SwapFree:        1876948 kB/SwapTotal:       1877852 kB | freq=2016000 | cpu_temp=58200
+[prefill] tokens=21 total=1433.74 ms (14.65 tok/s) first_id=818
+[decode] emitted=64 rounds=30 tok/s=4.339 round_p50=455.76 ms round_p95=553.65 ms
+[breakdown ms/round] ple=20.81 attn_proj=60.50 attn_core=21.61 ffn=261.93 ple_inj=23.68 lm_head=75.67
+[assistant] rounds=30 proposed=59 accepted=33 accept_rate=55.9% avg_commit=2.10 draft_ms/round=19.20
+[after_decode] VmRSS:	 1606772 kB | MemAvailable:    3270460 kB | SwapFree:        1876948 kB/SwapTotal:       1877852 kB | freq=2016000 | cpu_temp=72300
+4d5daf6142a62e9f7c65dd5329d92832856e5976c3613fd6e28eaa2be5cb791f  B-EN-2-64-1.out
+=== C EN k=2 n=1 trial=0 ===
+[engine] init_pack=0.3 ms, kv=12.38 MiB, assistant_init=0.6 ms (draft_k=2)
+[after_init] VmRSS:	   75896 kB | MemAvailable:    3262372 kB | SwapFree:        1876948 kB/SwapTotal:       1877852 kB | freq=2016000 | cpu_temp=56900
+[prefill] tokens=21 total=1352.17 ms (15.53 tok/s) first_id=818
+[after_decode] VmRSS:	 1557996 kB | MemAvailable:    3261520 kB | SwapFree:        1876948 kB/SwapTotal:       1877852 kB | freq=2016000 | cpu_temp=67900
+fa649e968cd7276ea12cf659e683c2e49fa521d1d676e25f236888481c5ff1e5  C-EN-2-1-0.out
+=== C EN k=2 n=64 trial=1 ===
+[engine] init_pack=0.3 ms, kv=12.38 MiB, assistant_init=0.6 ms (draft_k=2)
+[after_init] VmRSS:	   75896 kB | MemAvailable:    3263720 kB | SwapFree:        1876948 kB/SwapTotal:       1877852 kB | freq=2016000 | cpu_temp=57200
+[prefill] tokens=21 total=1374.07 ms (15.28 tok/s) first_id=818
+[decode] emitted=64 rounds=36 tok/s=4.596 round_p50=348.92 ms round_p95=466.23 ms
+[breakdown ms/round] ple=14.01 attn_proj=47.43 attn_core=15.50 ffn=213.10 ple_inj=18.35 lm_head=60.42
+[assistant] rounds=36 proposed=41 accepted=27 accept_rate=65.9% avg_commit=1.75 draft_ms/round=11.47
+[after_decode] VmRSS:	 1603920 kB | MemAvailable:    3268468 kB | SwapFree:        1876948 kB/SwapTotal:       1877852 kB | freq=2016000 | cpu_temp=74200
+4d5daf6142a62e9f7c65dd5329d92832856e5976c3613fd6e28eaa2be5cb791f  C-EN-2-64-1.out
+=== B EN k=1 n=64 trial=2 ===
+[engine] init_pack=0.3 ms, kv=12.38 MiB, assistant_init=0.7 ms (draft_k=1)
+[after_init] VmRSS:	   75900 kB | MemAvailable:    3270900 kB | SwapFree:        1876948 kB/SwapTotal:       1877852 kB | freq=2016000 | cpu_temp=57800
+[prefill] tokens=21 total=1381.92 ms (15.20 tok/s) first_id=818
+[decode] emitted=64 rounds=38 tok/s=4.552 round_p50=346.42 ms round_p95=423.96 ms
+[breakdown ms/round] ple=13.21 attn_proj=46.50 attn_core=14.19 ffn=205.17 ple_inj=17.65 lm_head=57.64
+[assistant] rounds=38 proposed=38 accepted=25 accept_rate=65.8% avg_commit=1.66 draft_ms/round=9.35
+[after_decode] VmRSS:	 1600860 kB | MemAvailable:    3270792 kB | SwapFree:        1876948 kB/SwapTotal:       1877852 kB | freq=2016000 | cpu_temp=73900
+4d5daf6142a62e9f7c65dd5329d92832856e5976c3613fd6e28eaa2be5cb791f  B-EN-1-64-2.out
+=== A EN k=1 n=64 trial=2 ===
+[engine] init_pack=0.3 ms, kv=12.38 MiB, assistant_init=0.6 ms (draft_k=1)
+[after_init] VmRSS:	   75896 kB | MemAvailable:    3276220 kB | SwapFree:        1876948 kB/SwapTotal:       1877852 kB | freq=2016000 | cpu_temp=58800
+[prefill] tokens=21 total=1546.49 ms (13.58 tok/s) first_id=818
+[decode] emitted=64 rounds=38 tok/s=4.435 round_p50=349.37 ms round_p95=460.55 ms
+[breakdown ms/round] ple=13.36 attn_proj=45.89 attn_core=13.61 ffn=216.29 ple_inj=16.37 lm_head=58.28
+[assistant] rounds=38 proposed=38 accepted=25 accept_rate=65.8% avg_commit=1.66 draft_ms/round=9.55
+[after_decode] VmRSS:	 1600860 kB | MemAvailable:    3273212 kB | SwapFree:        1876948 kB/SwapTotal:       1877852 kB | freq=2016000 | cpu_temp=75200
+4d5daf6142a62e9f7c65dd5329d92832856e5976c3613fd6e28eaa2be5cb791f  A-EN-1-64-2.out
+=== A CODE k=1 n=64 trial=2 ===
+[engine] init_pack=0.3 ms, kv=12.38 MiB, assistant_init=0.6 ms (draft_k=1)
+[after_init] VmRSS:	   75900 kB | MemAvailable:    3267604 kB | SwapFree:        1876948 kB/SwapTotal:       1877852 kB | freq=2016000 | cpu_temp=60400
+[prefill] tokens=25 total=1716.67 ms (14.56 tok/s) first_id=8291
+[decode] emitted=64 rounds=38 tok/s=4.531 round_p50=344.66 ms round_p95=425.14 ms
+[breakdown ms/round] ple=13.22 attn_proj=45.26 attn_core=13.71 ffn=209.33 ple_inj=15.98 lm_head=58.73
+[assistant] rounds=38 proposed=38 accepted=25 accept_rate=65.8% avg_commit=1.66 draft_ms/round=9.16
+[after_decode] VmRSS:	 1601728 kB | MemAvailable:    3270688 kB | SwapFree:        1876948 kB/SwapTotal:       1877852 kB | freq=2016000 | cpu_temp=75500
+d66db6ba1e1e1e94b049dcfe620a2eefd2b4ae4f68274e48452d6f6311a860af  A-CODE-1-64-2.out
+=== B CODE k=1 n=64 trial=2 ===
+[engine] init_pack=0.3 ms, kv=12.38 MiB, assistant_init=0.6 ms (draft_k=1)
+[after_init] VmRSS:	   75904 kB | MemAvailable:    3276052 kB | SwapFree:        1876948 kB/SwapTotal:       1877852 kB | freq=2016000 | cpu_temp=59700
+[prefill] tokens=25 total=1673.32 ms (14.94 tok/s) first_id=8291
+[decode] emitted=64 rounds=38 tok/s=4.581 round_p50=342.35 ms round_p95=443.67 ms
+[breakdown ms/round] ple=12.48 attn_proj=43.52 attn_core=13.95 ffn=210.93 ple_inj=15.95 lm_head=56.47
+[assistant] rounds=38 proposed=38 accepted=25 accept_rate=65.8% avg_commit=1.66 draft_ms/round=8.09
+[after_decode] VmRSS:	 1601736 kB | MemAvailable:    3276708 kB | SwapFree:        1876948 kB/SwapTotal:       1877852 kB | freq=2016000 | cpu_temp=75800
+d66db6ba1e1e1e94b049dcfe620a2eefd2b4ae4f68274e48452d6f6311a860af  B-CODE-1-64-2.out
+=== C CODE k=2 n=64 trial=1 ===
+[engine] init_pack=0.3 ms, kv=12.38 MiB, assistant_init=0.6 ms (draft_k=2)
+[after_init] VmRSS:	   75900 kB | MemAvailable:    3275296 kB | SwapFree:        1876948 kB/SwapTotal:       1877852 kB | freq=2016000 | cpu_temp=60700
+[prefill] tokens=25 total=1882.48 ms (13.28 tok/s) first_id=8291
+[decode] emitted=64 rounds=34 tok/s=4.709 round_p50=347.61 ms round_p95=492.76 ms
+[breakdown ms/round] ple=14.46 attn_proj=47.46 attn_core=16.03 ffn=222.87 ple_inj=17.03 lm_head=62.21
+[assistant] rounds=34 proposed=43 accepted=29 accept_rate=67.4% avg_commit=1.85 draft_ms/round=12.94
+[after_decode] VmRSS:	 1604908 kB | MemAvailable:    3271600 kB | SwapFree:        1876948 kB/SwapTotal:       1877852 kB | freq=2016000 | cpu_temp=75800
+d66db6ba1e1e1e94b049dcfe620a2eefd2b4ae4f68274e48452d6f6311a860af  C-CODE-2-64-1.out
+=== C ZH k=2 n=64 trial=1 ===
+[engine] init_pack=0.2 ms, kv=12.38 MiB, assistant_init=0.8 ms (draft_k=2)
+[after_init] VmRSS:	   75896 kB | MemAvailable:    3270636 kB | SwapFree:        1876948 kB/SwapTotal:       1877852 kB | freq=2016000 | cpu_temp=62300
+[prefill] tokens=19 total=1247.23 ms (15.23 tok/s) first_id=141151
+[decode] emitted=64 rounds=46 tok/s=3.741 round_p50=336.59 ms round_p95=434.26 ms
+[breakdown ms/round] ple=13.38 attn_proj=46.65 attn_core=13.49 ffn=204.92 ple_inj=17.69 lm_head=57.81
+[assistant] rounds=46 proposed=47 accepted=17 accept_rate=36.2% avg_commit=1.37 draft_ms/round=11.71
+[after_decode] VmRSS:	 1599356 kB | MemAvailable:    3272836 kB | SwapFree:        1876948 kB/SwapTotal:       1877852 kB | freq=2016000 | cpu_temp=76400
+a3baa1e14de3819a51054a82c023d8fdfc4602e73e7a39ac40ffed3ceb7bb4f8  C-ZH-2-64-1.out
+=== B ZH k=1 n=64 trial=2 ===
+[engine] init_pack=0.2 ms, kv=12.38 MiB, assistant_init=0.6 ms (draft_k=1)
+[after_init] VmRSS:	   75904 kB | MemAvailable:    3265708 kB | SwapFree:        1876948 kB/SwapTotal:       1877852 kB | freq=2016000 | cpu_temp=61900
+[prefill] tokens=19 total=1235.39 ms (15.38 tok/s) first_id=141151
+[decode] emitted=64 rounds=46 tok/s=3.726 round_p50=345.58 ms round_p95=435.55 ms
+[breakdown ms/round] ple=13.35 attn_proj=46.56 attn_core=14.01 ffn=207.28 ple_inj=18.12 lm_head=58.17
+[assistant] rounds=46 proposed=46 accepted=17 accept_rate=37.0% avg_commit=1.37 draft_ms/round=9.63
+[after_decode] VmRSS:	 1597592 kB | MemAvailable:    3272692 kB | SwapFree:        1876948 kB/SwapTotal:       1877852 kB | freq=2016000 | cpu_temp=76700
+a3baa1e14de3819a51054a82c023d8fdfc4602e73e7a39ac40ffed3ceb7bb4f8  B-ZH-1-64-2.out
+=== A ZH k=1 n=64 trial=2 ===
+[engine] init_pack=0.3 ms, kv=12.38 MiB, assistant_init=0.7 ms (draft_k=1)
+[after_init] VmRSS:	   75896 kB | MemAvailable:    3259984 kB | SwapFree:        1876948 kB/SwapTotal:       1877852 kB | freq=2016000 | cpu_temp=62900
+[prefill] tokens=19 total=1316.26 ms (14.43 tok/s) first_id=141151
+[decode] emitted=64 rounds=46 tok/s=3.682 round_p50=350.74 ms round_p95=448.51 ms
+[breakdown ms/round] ple=12.74 attn_proj=46.40 attn_core=13.67 ffn=216.40 ple_inj=16.20 lm_head=57.50
+[assistant] rounds=46 proposed=46 accepted=17 accept_rate=37.0% avg_commit=1.37 draft_ms/round=8.61
+[after_decode] VmRSS:	 1597588 kB | MemAvailable:    3270212 kB | SwapFree:        1876948 kB/SwapTotal:       1877852 kB | freq=2016000 | cpu_temp=77700
+a3baa1e14de3819a51054a82c023d8fdfc4602e73e7a39ac40ffed3ceb7bb4f8  A-ZH-1-64-2.out
+=== C ZH k=2 n=64 trial=2 ===
+[engine] init_pack=0.4 ms, kv=12.38 MiB, assistant_init=0.7 ms (draft_k=2)
+[after_init] VmRSS:	   75900 kB | MemAvailable:    3273980 kB | SwapFree:        1876948 kB/SwapTotal:       1877852 kB | freq=2016000 | cpu_temp=58800
+[prefill] tokens=19 total=1386.65 ms (13.70 tok/s) first_id=141151
+[decode] emitted=64 rounds=46 tok/s=3.733 round_p50=339.39 ms round_p95=447.30 ms
+[breakdown ms/round] ple=12.91 attn_proj=45.57 attn_core=14.56 ffn=206.52 ple_inj=17.40 lm_head=58.32
+[assistant] rounds=46 proposed=47 accepted=17 accept_rate=36.2% avg_commit=1.37 draft_ms/round=11.10
+[after_decode] VmRSS:	 1599360 kB | MemAvailable:    3267384 kB | SwapFree:        1876948 kB/SwapTotal:       1877852 kB | freq=2016000 | cpu_temp=77000
+a3baa1e14de3819a51054a82c023d8fdfc4602e73e7a39ac40ffed3ceb7bb4f8  C-ZH-2-64-2.out
+=== C CODE k=2 n=64 trial=2 ===
+[engine] init_pack=0.3 ms, kv=12.38 MiB, assistant_init=0.6 ms (draft_k=2)
+[after_init] VmRSS:	   75892 kB | MemAvailable:    3260064 kB | SwapFree:        1876948 kB/SwapTotal:       1877852 kB | freq=2016000 | cpu_temp=61000
+[prefill] tokens=25 total=1654.12 ms (15.11 tok/s) first_id=8291
+[decode] emitted=64 rounds=34 tok/s=4.651 round_p50=352.75 ms round_p95=464.51 ms
+[breakdown ms/round] ple=14.45 attn_proj=48.62 attn_core=16.30 ffn=223.79 ple_inj=18.15 lm_head=62.99
+[assistant] rounds=34 proposed=43 accepted=29 accept_rate=67.4% avg_commit=1.85 draft_ms/round=13.53
+[after_decode] VmRSS:	 1604904 kB | MemAvailable:    3266204 kB | SwapFree:        1876948 kB/SwapTotal:       1877852 kB | freq=2016000 | cpu_temp=76400
+d66db6ba1e1e1e94b049dcfe620a2eefd2b4ae4f68274e48452d6f6311a860af  C-CODE-2-64-2.out
+=== C EN k=2 n=64 trial=2 ===
+[engine] init_pack=0.3 ms, kv=12.38 MiB, assistant_init=0.6 ms (draft_k=2)
+[after_init] VmRSS:	   75896 kB | MemAvailable:    3274216 kB | SwapFree:        1876948 kB/SwapTotal:       1877852 kB | freq=2016000 | cpu_temp=61900
+[prefill] tokens=21 total=1567.25 ms (13.40 tok/s) first_id=818
+[decode] emitted=64 rounds=36 tok/s=4.524 round_p50=353.15 ms round_p95=543.60 ms
+[breakdown ms/round] ple=13.71 attn_proj=48.71 attn_core=15.01 ffn=219.87 ple_inj=18.29 lm_head=59.70
+[assistant] rounds=36 proposed=41 accepted=27 accept_rate=65.9% avg_commit=1.75 draft_ms/round=11.05
+[after_decode] VmRSS:	 1603920 kB | MemAvailable:    3274368 kB | SwapFree:        1876948 kB/SwapTotal:       1877852 kB | freq=2016000 | cpu_temp=77700
+4d5daf6142a62e9f7c65dd5329d92832856e5976c3613fd6e28eaa2be5cb791f  C-EN-2-64-2.out

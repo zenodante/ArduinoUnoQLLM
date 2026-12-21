@@ -76,6 +76,8 @@ int main(int argc, char **argv) try {
                   << "  --assistant <safetensors> Optional Google Gemma 4 E2B Assistant drafter\n"
                   << "  --assistant-cache <path>  Optional mmap sidecar for clustered assistant head\n"
                   << "  --draft-k <0|1|2>         Assistant draft tokens per round (default 1 when --assistant set)\n"
+                  << "  --draft-min-gap <F>       Min top1-top2 margin for 2nd draft when draft_k=2 (default 4.0; 0=fixed)\n"
+                  << "  --no-rerank               Disable hybrid LookupDraft ng>=3 rescue inside Assistant\n"
                   << "  --no-pack-q4              Disable Q4_0 4-row packing (direct mmap)\n"
                   << "  --pin                     Pin threads to CPU cores 0..(T-1)\n"
                   << "  --no-prune                Disable layer-14 prefill pruning\n"
@@ -105,6 +107,8 @@ int main(int argc, char **argv) try {
     int chunk = 16;
     int spec_lookup = 0;
     int draft_k = -1;
+    float draft_min_gap = 4.0f;
+    bool use_rerank = true;
     int bench_p = 0, bench_d = 0;
     int soak_seconds = 0;
     KvPrecision kv_prec = KvPrecision::FP16;
@@ -144,6 +148,8 @@ int main(int argc, char **argv) try {
         else if (a == "--assistant") assistant_path = next();
         else if (a == "--assistant-cache") assistant_cache = next();
         else if (a == "--draft-k") draft_k = std::stoi(next());
+        else if (a == "--draft-min-gap") draft_min_gap = std::stof(next());
+        else if (a == "--no-rerank") use_rerank = false;
         else if (a == "--pack-q4") pack_q4 = true;
         else if (a == "--no-pack-q4") pack_q4 = false;
         else if (a == "--pin") pin_threads = true;
@@ -171,15 +177,6 @@ int main(int argc, char **argv) try {
     Tokenizer tok;
     tok.init(mv);
     double load_ms = std::chrono::duration<double, std::milli>(Clock::now() - t_load0).count();
-
-    if (warm) {
-        auto tw0 = Clock::now();
-        volatile uint64_t sink = mv.warm_hot_weights();
-        (void)sink;
-        double warm_ms = std::chrono::duration<double, std::milli>(Clock::now() - tw0).count();
-        std::cerr << "[init] load=" << std::fixed << std::setprecision(1) << load_ms
-                  << " ms, warm_hot=" << warm_ms << " ms\n";
-    }
 
     std::vector<int32_t> input_ids;
     if (!ids_str.empty()) {
@@ -257,11 +254,24 @@ int main(int argc, char **argv) try {
         return (id_full == id_prune && max_logit_diff <= 1e-3 && max_kv_diff <= 1e-4) ? 0 : 1;
     }
 
+    if (chunk <= 0) throw std::runtime_error("--chunk must be >= 1");
+    if (threads < 1 || threads > 4) throw std::runtime_error("--threads must be 1..4");
     if (draft_k < 0) draft_k = assistant_path.empty() ? 0 : 1;
+    if (draft_k > 2) draft_k = 2;
+    if (spec_lookup < 0) spec_lookup = 0;
+    if (spec_lookup > 2) spec_lookup = 2;
     EngineOptions eopts{backend, threads, chunk, prune, unpack_head, pack_q4, pin_threads, !dump_dir.empty(),
                         head_cache, q4_cache, assistant_path, assistant_cache};
     Engine engine;
     engine.init(mv, eopts);
+    if (warm) {
+        auto tw0 = Clock::now();
+        volatile uint64_t sink = engine.warm_weights();
+        (void)sink;
+        double warm_ms = std::chrono::duration<double, std::milli>(Clock::now() - tw0).count();
+        std::cerr << "[init] load=" << std::fixed << std::setprecision(1) << load_ms
+                  << " ms, warm_hot=" << warm_ms << " ms\n";
+    }
     Session sess;
     sess.init(mv, scfg);
     std::cerr << "[engine] init_pack=" << std::fixed << std::setprecision(1)
@@ -297,6 +307,11 @@ int main(int argc, char **argv) try {
             da.attn_proj_ms += st.attn_proj_ms;
             da.attn_core_ms += st.attn_core_ms;
             da.ffn_ms += st.ffn_ms;
+            da.ffn_gu_l0_14_ms += st.ffn_gu_l0_14_ms;
+            da.ffn_down_l0_14_ms += st.ffn_down_l0_14_ms;
+            da.ffn_gu_l15_34_ms += st.ffn_gu_l15_34_ms;
+            da.ffn_down_l15_34_ms += st.ffn_down_l15_34_ms;
+            da.ffn_other_ms += st.ffn_other_ms;
             da.ple_inject_ms += st.ple_inject_ms;
             da.lm_head_ms += st.lm_head_ms;
             da.total_ms += st.total_ms;
@@ -317,7 +332,12 @@ int main(int argc, char **argv) try {
                       << " ffn=" << da.ffn_ms / n
                       << " ple_inj=" << da.ple_inject_ms / n
                       << " lm_head=" << da.lm_head_ms / n
-                      << " last_id=" << cur << "\n";
+                      << " last_id=" << cur << "\n"
+                      << "[ffn-split ms/tok] gu_L0-14=" << da.ffn_gu_l0_14_ms / n
+                      << " down_L0-14=" << da.ffn_down_l0_14_ms / n
+                      << " gu_L15-34=" << da.ffn_gu_l15_34_ms / n
+                      << " down_L15-34=" << da.ffn_down_l15_34_ms / n
+                      << " other=" << da.ffn_other_ms / n << "\n";
         }
         print_linux_mem_thermal(std::cerr, "after_bench");
         return 0;
@@ -342,10 +362,11 @@ int main(int argc, char **argv) try {
                 hidden_slot = 0;
                 continue;
             }
-            if (engine.has_assistant() && draft_k > 0 && samp.greedy &&
-                sess.pos() + 1 + draft_k <= sess.max_context()) {
+            const int rem_ctx = sess.max_context() - sess.pos();
+            const int k_soak = std::max(0, std::min(draft_k, rem_ctx - 1));
+            if (engine.has_assistant() && k_soak > 0 && samp.greedy) {
                 int32_t dtoks[2]{};
-                int nd = engine.draft_assistant(sess, cur, hidden_slot, draft_k, dtoks);
+                int nd = engine.draft_assistant(sess, cur, hidden_slot, k_soak, dtoks, draft_min_gap);
                 int M = 1 + nd;
                 int32_t batch[3] = {cur, dtoks[0], dtoks[1]};
                 int32_t tnext[3]{};
@@ -450,18 +471,23 @@ int main(int argc, char **argv) try {
         int32_t cur_tok = generated.back();
         int32_t draft_toks[2]{};
         int nd = 0;
+        const int rem_out = max_tokens - int(generated.size());
+        const int rem_ctx = sess.max_context() - sess.pos();
         const bool use_asst = engine.has_assistant() && draft_k > 0 && samp.greedy;
-        if (use_asst && sess.pos() + 1 + draft_k <= sess.max_context() &&
-            int(generated.size()) + 1 <= max_tokens) {
-            int max_d = std::min(draft_k, max_tokens - int(generated.size()));
-            if (max_d > 0) {
+        if (use_asst) {
+            const int k_eff = std::max(0, std::min({draft_k, rem_out - 1, rem_ctx - 1}));
+            if (k_eff > 0) {
                 auto td0 = Clock::now();
-                nd = engine.draft_assistant(sess, cur_tok, hidden_slot, max_d, draft_toks);
+                nd = engine.draft_assistant(sess, cur_tok, hidden_slot, k_eff, draft_toks,
+                                            draft_min_gap, use_rerank ? &history : nullptr);
                 draft_ms_total += std::chrono::duration<double, std::milli>(Clock::now() - td0).count();
             }
-        } else if (spec_lookup > 0 && samp.greedy && sess.pos() + 1 + spec_lookup <= sess.max_context() &&
-                   int(generated.size()) + 1 + spec_lookup <= max_tokens) {
-            nd = draft.propose(history, cur_tok, draft_toks);
+        } else if (spec_lookup > 0 && samp.greedy) {
+            const int k_eff = std::max(0, std::min({spec_lookup, rem_out - 1, rem_ctx - 1}));
+            if (k_eff > 0) {
+                LookupDraft ld{k_eff, draft.min_ngram, draft.max_ngram};
+                nd = ld.propose(history, cur_tok, draft_toks);
+            }
         }
 
         if (nd > 0) {
@@ -476,6 +502,11 @@ int main(int argc, char **argv) try {
             decode_accum.attn_proj_ms += st.attn_proj_ms;
             decode_accum.attn_core_ms += st.attn_core_ms;
             decode_accum.ffn_ms += st.ffn_ms;
+            decode_accum.ffn_gu_l0_14_ms += st.ffn_gu_l0_14_ms;
+            decode_accum.ffn_down_l0_14_ms += st.ffn_down_l0_14_ms;
+            decode_accum.ffn_gu_l15_34_ms += st.ffn_gu_l15_34_ms;
+            decode_accum.ffn_down_l15_34_ms += st.ffn_down_l15_34_ms;
+            decode_accum.ffn_other_ms += st.ffn_other_ms;
             decode_accum.ple_inject_ms += st.ple_inject_ms;
             decode_accum.lm_head_ms += st.lm_head_ms;
             decode_accum.total_ms += st.total_ms;
@@ -535,6 +566,11 @@ int main(int argc, char **argv) try {
             decode_accum.attn_proj_ms += st.attn_proj_ms;
             decode_accum.attn_core_ms += st.attn_core_ms;
             decode_accum.ffn_ms += st.ffn_ms;
+            decode_accum.ffn_gu_l0_14_ms += st.ffn_gu_l0_14_ms;
+            decode_accum.ffn_down_l0_14_ms += st.ffn_down_l0_14_ms;
+            decode_accum.ffn_gu_l15_34_ms += st.ffn_gu_l15_34_ms;
+            decode_accum.ffn_down_l15_34_ms += st.ffn_down_l15_34_ms;
+            decode_accum.ffn_other_ms += st.ffn_other_ms;
             decode_accum.ple_inject_ms += st.ple_inject_ms;
             decode_accum.lm_head_ms += st.lm_head_ms;
             decode_accum.total_ms += st.total_ms;
@@ -564,7 +600,12 @@ int main(int argc, char **argv) try {
                   << " attn_core=" << decode_accum.attn_core_ms / n_rounds
                   << " ffn=" << decode_accum.ffn_ms / n_rounds
                   << " ple_inj=" << decode_accum.ple_inject_ms / n_rounds
-                  << " lm_head=" << decode_accum.lm_head_ms / n_rounds << "\n";
+                  << " lm_head=" << decode_accum.lm_head_ms / n_rounds << "\n"
+                  << "[ffn-split ms/round] gu_L0-14=" << decode_accum.ffn_gu_l0_14_ms / n_rounds
+                  << " down_L0-14=" << decode_accum.ffn_down_l0_14_ms / n_rounds
+                  << " gu_L15-34=" << decode_accum.ffn_gu_l15_34_ms / n_rounds
+                  << " down_L15-34=" << decode_accum.ffn_down_l15_34_ms / n_rounds
+                  << " other=" << decode_accum.ffn_other_ms / n_rounds << "\n";
         if (draft_rounds > 0) {
             std::cerr << "[" << (engine.has_assistant() ? "assistant" : "spec-lookup") << "] rounds=" << draft_rounds
                       << " proposed=" << draft_proposed

@@ -184,21 +184,26 @@ int e2b_generate_chat(e2b_engine_t *engine,
         };
 
         if (!emit(next_id)) return generated;
-        e2b::LookupDraft draft{sc.spec_lookup, 3, 8};
+        const int clamped_draft_k = std::max(0, std::min(sc.draft_k, 2));
+        const int clamped_lookup = std::max(0, std::min(sc.spec_lookup, 2));
         int hidden_slot = 0;
 
         while (generated < max_tokens && session->session.pos() < session->session.max_context()) {
             int32_t cur = next_id;
             int32_t dtoks[2]{};
             int nd = 0;
-            if (engine->engine.has_assistant() && sc.draft_k > 0 && sp.greedy &&
-                session->session.pos() + 1 + sc.draft_k <= session->session.max_context()) {
-                int max_d = sc.draft_k < (max_tokens - generated) ? sc.draft_k : (max_tokens - generated);
-                if (max_d > 0) nd = engine->engine.draft_assistant(session->session, cur, hidden_slot, max_d, dtoks);
-            } else if (sc.spec_lookup > 0 && sp.greedy &&
-                       session->session.pos() + 1 + sc.spec_lookup <= session->session.max_context() &&
-                       generated + 1 + sc.spec_lookup <= max_tokens) {
-                nd = draft.propose(history, cur, dtoks);
+            const int rem_out = max_tokens - generated;
+            const int rem_ctx = session->session.max_context() - session->session.pos();
+            if (engine->engine.has_assistant() && clamped_draft_k > 0 && sp.greedy) {
+                const int k_eff = std::max(0, std::min({clamped_draft_k, rem_out - 1, rem_ctx - 1}));
+                if (k_eff > 0) nd = engine->engine.draft_assistant(session->session, cur, hidden_slot,
+                                                                   k_eff, dtoks, 4.0f, &history);
+            } else if (clamped_lookup > 0 && sp.greedy) {
+                const int k_eff = std::max(0, std::min({clamped_lookup, rem_out - 1, rem_ctx - 1}));
+                if (k_eff > 0) {
+                    e2b::LookupDraft ld{k_eff, 3, 8};
+                    nd = ld.propose(history, cur, dtoks);
+                }
             }
             if (nd > 0) {
                 int M = 1 + nd;

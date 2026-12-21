@@ -182,6 +182,256 @@ static inline void kernel_q4_raw_4rows(const uint8_t *r0, const uint8_t *r1,
     for (int m = 0; m < M; ++m) out[m] = acc[m];
 }
 
+// ============================================================================
+// v3 Cortex-A53 Hand-Scheduled 64B-Aligned Q4Super8 Micro-Kernels (M=1, 2, 3)
+// Accumulates `n_sp` super-panels (each = 4 rows x 256 inputs = 8 blocks of 32)
+// into existing FP32 accumulators `acc[0..M-1]` so both standard and K-tiled
+// down projection share the exact same bit-exact accumulation order.
+// ============================================================================
+template <int M>
+static inline void kernel_q4_super8_accum(const PackedQ4Super8 *__restrict__ sp, int n_sp,
+                                          const BlockA8 *const x[M],
+                                          float32x4_t acc[M]) {
+    const uint8x16_t mask0f = vdupq_n_u8(0x0Fu);
+
+    if constexpr (M == 1) {
+        const BlockA8 *__restrict__ x0 = x[0];
+        float32x4_t a0 = acc[0];
+        const PackedQ4Super8 *__restrict__ end = sp + n_sp;
+        for (const PackedQ4Super8 *__restrict__ cur = sp; cur < end; ++cur, x0 += 8) {
+            // M=1 consumes 64B in ~22ns, so prefetch 1 full super-panel (+576..1024B) ahead
+            // to cover 4-core LPDDR4X latency (~160ns).
+            const char *pf = reinterpret_cast<const char *>(cur + 1);
+            __builtin_prefetch(pf + 0, 0, 0);
+            __builtin_prefetch(pf + 64, 0, 0);
+            __builtin_prefetch(pf + 192, 0, 0);
+            __builtin_prefetch(pf + 320, 0, 0);
+            __builtin_prefetch(pf + 448, 0, 0);
+
+            for (int b = 0; b < 8; ++b) {
+                const BlockA8 &xb = x0[b];
+                // Aligned 64B cache line load (2 x LDP Q on AArch64)
+                const uint8_t *__restrict__ wb = cur->w[b][0];
+                uint8x16_t u0 = vld1q_u8(wb + 0);
+                uint8x16_t u1 = vld1q_u8(wb + 16);
+                uint8x16_t u2 = vld1q_u8(wb + 32);
+                uint8x16_t u3 = vld1q_u8(wb + 48);
+
+                // Early scale conversion hides FCVTL + FMUL latency behind integer MACs
+                float32x4_t sc0 = vmulq_n_f32(load_fp16x4(cur->d[b]), xb.scale);
+                int8x16_t xlo = vld1q_s8(xb.q);
+                int8x16_t xhi = vld1q_s8(xb.q + 16);
+                int8x8_t xlo_l = vget_low_s8(xlo);
+                int8x8_t xhi_l = vget_low_s8(xhi);
+
+                int8x16_t l0 = vreinterpretq_s8_u8(vandq_u8(u0, mask0f));
+                int8x16_t l1 = vreinterpretq_s8_u8(vandq_u8(u1, mask0f));
+                int8x16_t l2 = vreinterpretq_s8_u8(vandq_u8(u2, mask0f));
+                int8x16_t l3 = vreinterpretq_s8_u8(vandq_u8(u3, mask0f));
+
+                int16x8_t p0 = vmull_s8(vget_low_s8(l0), xlo_l);
+                int16x8_t p1 = vmull_s8(vget_low_s8(l1), xlo_l);
+                int16x8_t p2 = vmull_s8(vget_low_s8(l2), xlo_l);
+                int16x8_t p3 = vmull_s8(vget_low_s8(l3), xlo_l);
+
+                int8x16_t h0 = vreinterpretq_s8_u8(vshrq_n_u8(u0, 4));
+                int8x16_t h1 = vreinterpretq_s8_u8(vshrq_n_u8(u1, 4));
+                int8x16_t h2 = vreinterpretq_s8_u8(vshrq_n_u8(u2, 4));
+                int8x16_t h3 = vreinterpretq_s8_u8(vshrq_n_u8(u3, 4));
+
+                p0 = vmlal_high_s8(p0, l0, xlo);
+                p1 = vmlal_high_s8(p1, l1, xlo);
+                p2 = vmlal_high_s8(p2, l2, xlo);
+                p3 = vmlal_high_s8(p3, l3, xlo);
+
+                p0 = vmlal_s8(p0, vget_low_s8(h0), xhi_l);
+                p1 = vmlal_s8(p1, vget_low_s8(h1), xhi_l);
+                p2 = vmlal_s8(p2, vget_low_s8(h2), xhi_l);
+                p3 = vmlal_s8(p3, vget_low_s8(h3), xhi_l);
+
+                p0 = vmlal_high_s8(p0, h0, xhi);
+                p1 = vmlal_high_s8(p1, h1, xhi);
+                p2 = vmlal_high_s8(p2, h2, xhi);
+                p3 = vmlal_high_s8(p3, h3, xhi);
+
+                int32x4_t sum = vpaddlq_s16(vpaddq_s16(vpaddq_s16(p0, p1), vpaddq_s16(p2, p3)));
+                sum = vsubq_s32(sum, vdupq_n_s32(xb.sum8));
+                a0 = vfmaq_f32(a0, vcvtq_f32_s32(sum), sc0);
+            }
+        }
+        acc[0] = a0;
+        return;
+    }
+
+    if constexpr (M == 2) {
+        const BlockA8 *__restrict__ x0 = x[0];
+        const BlockA8 *__restrict__ x1 = x[1];
+        float32x4_t a0 = acc[0];
+        float32x4_t a1 = acc[1];
+        const PackedQ4Super8 *__restrict__ end = sp + n_sp;
+        for (const PackedQ4Super8 *__restrict__ cur = sp; cur < end; ++cur, x0 += 8, x1 += 8) {
+            __builtin_prefetch(cur + 1, 0, 0);
+
+            for (int b = 0; b < 8; ++b) {
+                const BlockA8 &xb0 = x0[b];
+                const BlockA8 &xb1 = x1[b];
+
+                // Aligned 64B weight load (2 x LDP Q) + smooth 1-line/block prefetch (no A53 LFB overflow)
+                const uint8_t *__restrict__ wb = cur->w[b][0];
+                __builtin_prefetch(wb + 320, 0, 0);
+                uint8x16_t u0 = vld1q_u8(wb + 0);
+                uint8x16_t u1 = vld1q_u8(wb + 16);
+                uint8x16_t u2 = vld1q_u8(wb + 32);
+                uint8x16_t u3 = vld1q_u8(wb + 48);
+
+                int8x16_t x0lo = vld1q_s8(xb0.q);
+                int8x16_t x1lo = vld1q_s8(xb1.q);
+                int8x8_t x0lo_l = vget_low_s8(x0lo);
+                int8x8_t x1lo_l = vget_low_s8(x1lo);
+
+                int8x16_t l0 = vreinterpretq_s8_u8(vandq_u8(u0, mask0f));
+                int8x16_t l1 = vreinterpretq_s8_u8(vandq_u8(u1, mask0f));
+                int8x16_t l2 = vreinterpretq_s8_u8(vandq_u8(u2, mask0f));
+                int8x16_t l3 = vreinterpretq_s8_u8(vandq_u8(u3, mask0f));
+
+                // Interleave ALL 8 independent int16x8 accumulators (4 rows x 2 positions)
+                int16x8_t p0 = vmull_s8(vget_low_s8(l0), x0lo_l);
+                int16x8_t q0 = vmull_s8(vget_low_s8(l0), x1lo_l);
+                int16x8_t p1 = vmull_s8(vget_low_s8(l1), x0lo_l);
+                int16x8_t q1 = vmull_s8(vget_low_s8(l1), x1lo_l);
+                int16x8_t p2 = vmull_s8(vget_low_s8(l2), x0lo_l);
+                int16x8_t q2 = vmull_s8(vget_low_s8(l2), x1lo_l);
+                int16x8_t p3 = vmull_s8(vget_low_s8(l3), x0lo_l);
+                int16x8_t q3 = vmull_s8(vget_low_s8(l3), x1lo_l);
+
+                p0 = vmlal_high_s8(p0, l0, x0lo);
+                q0 = vmlal_high_s8(q0, l0, x1lo);
+                p1 = vmlal_high_s8(p1, l1, x0lo);
+                q1 = vmlal_high_s8(q1, l1, x1lo);
+                p2 = vmlal_high_s8(p2, l2, x0lo);
+                q2 = vmlal_high_s8(q2, l2, x1lo);
+                p3 = vmlal_high_s8(p3, l3, x0lo);
+                q3 = vmlal_high_s8(q3, l3, x1lo);
+
+                // Unpack high nibbles & load high activations while low MACs drain
+                int8x16_t h0 = vreinterpretq_s8_u8(vshrq_n_u8(u0, 4));
+                int8x16_t h1 = vreinterpretq_s8_u8(vshrq_n_u8(u1, 4));
+                int8x16_t h2 = vreinterpretq_s8_u8(vshrq_n_u8(u2, 4));
+                int8x16_t h3 = vreinterpretq_s8_u8(vshrq_n_u8(u3, 4));
+                int8x16_t x0hi = vld1q_s8(xb0.q + 16);
+                int8x16_t x1hi = vld1q_s8(xb1.q + 16);
+                int8x8_t x0hi_l = vget_low_s8(x0hi);
+                int8x8_t x1hi_l = vget_low_s8(x1hi);
+
+                // Early FP16 scale conversion + multiply (zero dep on integer MACs)
+                float32x4_t d = load_fp16x4(cur->d[b]);
+
+                p0 = vmlal_s8(p0, vget_low_s8(h0), x0hi_l);
+                q0 = vmlal_s8(q0, vget_low_s8(h0), x1hi_l);
+                p1 = vmlal_s8(p1, vget_low_s8(h1), x0hi_l);
+                q1 = vmlal_s8(q1, vget_low_s8(h1), x1hi_l);
+                p2 = vmlal_s8(p2, vget_low_s8(h2), x0hi_l);
+                q2 = vmlal_s8(q2, vget_low_s8(h2), x1hi_l);
+                p3 = vmlal_s8(p3, vget_low_s8(h3), x0hi_l);
+                q3 = vmlal_s8(q3, vget_low_s8(h3), x1hi_l);
+
+                p0 = vmlal_high_s8(p0, h0, x0hi);
+                q0 = vmlal_high_s8(q0, h0, x1hi);
+                p1 = vmlal_high_s8(p1, h1, x0hi);
+                q1 = vmlal_high_s8(q1, h1, x1hi);
+                p2 = vmlal_high_s8(p2, h2, x0hi);
+                q2 = vmlal_high_s8(q2, h2, x1hi);
+                p3 = vmlal_high_s8(p3, h3, x0hi);
+                q3 = vmlal_high_s8(q3, h3, x1hi);
+
+                // Interleaved dual-position reduction (hides addp/saddlp/sub/scvtf latency)
+                int16x8_t r0a = vpaddq_s16(p0, p1);
+                int16x8_t r1a = vpaddq_s16(q0, q1);
+                int16x8_t r0b = vpaddq_s16(p2, p3);
+                int16x8_t r1b = vpaddq_s16(q2, q3);
+
+                float32x4_t sc0 = vmulq_n_f32(d, xb0.scale);
+                float32x4_t sc1 = vmulq_n_f32(d, xb1.scale);
+
+                int16x8_t r0 = vpaddq_s16(r0a, r0b);
+                int16x8_t r1 = vpaddq_s16(r1a, r1b);
+
+                int32x4_t s0 = vpaddlq_s16(r0);
+                int32x4_t s1 = vpaddlq_s16(r1);
+
+                s0 = vsubq_s32(s0, vdupq_n_s32(xb0.sum8));
+                s1 = vsubq_s32(s1, vdupq_n_s32(xb1.sum8));
+
+                float32x4_t f0 = vcvtq_f32_s32(s0);
+                float32x4_t f1 = vcvtq_f32_s32(s1);
+
+                a0 = vfmaq_f32(a0, f0, sc0);
+                a1 = vfmaq_f32(a1, f1, sc1);
+            }
+        }
+        acc[0] = a0;
+        acc[1] = a1;
+        return;
+    }
+
+    // M == 3
+    const BlockA8 *__restrict__ x0 = x[0];
+    const BlockA8 *__restrict__ x1 = x[1];
+    const BlockA8 *__restrict__ x2 = x[2];
+    const PackedQ4Super8 *__restrict__ end = sp + n_sp;
+    for (const PackedQ4Super8 *__restrict__ cur = sp; cur < end; ++cur, x0 += 8, x1 += 8, x2 += 8) {
+        __builtin_prefetch(cur + 1, 0, 0);
+
+        for (int b = 0; b < 8; ++b) {
+            const uint8_t *__restrict__ wb = cur->w[b][0];
+            __builtin_prefetch(wb + 320, 0, 0);
+            uint8x16_t u0 = vld1q_u8(wb + 0);
+            uint8x16_t u1 = vld1q_u8(wb + 16);
+            uint8x16_t u2 = vld1q_u8(wb + 32);
+            uint8x16_t u3 = vld1q_u8(wb + 48);
+            float32x4_t d = load_fp16x4(cur->d[b]);
+
+            int8x16_t l0 = vreinterpretq_s8_u8(vandq_u8(u0, mask0f));
+            int8x16_t l1 = vreinterpretq_s8_u8(vandq_u8(u1, mask0f));
+            int8x16_t l2 = vreinterpretq_s8_u8(vandq_u8(u2, mask0f));
+            int8x16_t l3 = vreinterpretq_s8_u8(vandq_u8(u3, mask0f));
+            int8x16_t h0 = vreinterpretq_s8_u8(vshrq_n_u8(u0, 4));
+            int8x16_t h1 = vreinterpretq_s8_u8(vshrq_n_u8(u1, 4));
+            int8x16_t h2 = vreinterpretq_s8_u8(vshrq_n_u8(u2, 4));
+            int8x16_t h3 = vreinterpretq_s8_u8(vshrq_n_u8(u3, 4));
+
+            auto run_pos = [&](const BlockA8 &xb, float32x4_t &a) {
+                int8x16_t xlo = vld1q_s8(xb.q);
+                int8x16_t xhi = vld1q_s8(xb.q + 16);
+                int8x8_t xlo_l = vget_low_s8(xlo);
+                int8x8_t xhi_l = vget_low_s8(xhi);
+                int16x8_t p0 = vmull_s8(vget_low_s8(l0), xlo_l);
+                int16x8_t p1 = vmull_s8(vget_low_s8(l1), xlo_l);
+                int16x8_t p2 = vmull_s8(vget_low_s8(l2), xlo_l);
+                int16x8_t p3 = vmull_s8(vget_low_s8(l3), xlo_l);
+                p0 = vmlal_high_s8(p0, l0, xlo);
+                p1 = vmlal_high_s8(p1, l1, xlo);
+                p2 = vmlal_high_s8(p2, l2, xlo);
+                p3 = vmlal_high_s8(p3, l3, xlo);
+                p0 = vmlal_s8(p0, vget_low_s8(h0), xhi_l);
+                p1 = vmlal_s8(p1, vget_low_s8(h1), xhi_l);
+                p2 = vmlal_s8(p2, vget_low_s8(h2), xhi_l);
+                p3 = vmlal_s8(p3, vget_low_s8(h3), xhi_l);
+                p0 = vmlal_high_s8(p0, h0, xhi);
+                p1 = vmlal_high_s8(p1, h1, xhi);
+                p2 = vmlal_high_s8(p2, h2, xhi);
+                p3 = vmlal_high_s8(p3, h3, xhi);
+                int32x4_t sum = vpaddlq_s16(vpaddq_s16(vpaddq_s16(p0, p1), vpaddq_s16(p2, p3)));
+                sum = vsubq_s32(sum, vdupq_n_s32(xb.sum8));
+                a = vfmaq_f32(a, vcvtq_f32_s32(sum), vmulq_n_f32(d, xb.scale));
+            };
+            run_pos(x0[b], acc[0]);
+            run_pos(x1[b], acc[1]);
+            run_pos(x2[b], acc[2]);
+        }
+    }
+}
+
 // Compute 4 output rows for packed Q4_4 panels against M={1,2,3} BlockA8 inputs.
 // Uses unsigned-nibble unpack (2 insns/row) + precomputed sum8 bias correction
 // AND full 4-row interleaving for M=1 and M=2 to hide Cortex-A53 in-order latencies.
@@ -241,11 +491,8 @@ static inline void kernel_q4_packed_4rows(const PackedQ4_4 *__restrict__ t, int 
             p2 = vmlal_high_s8(p2, h2, xhi);
             p3 = vmlal_high_s8(p3, h3, xhi);
 
-            int32x4_t q0 = vpaddlq_s16(p0);
-            int32x4_t q1 = vpaddlq_s16(p1);
-            int32x4_t q2 = vpaddlq_s16(p2);
-            int32x4_t q3 = vpaddlq_s16(p3);
-            int32x4_t sum = vpaddq_s32(vpaddq_s32(q0, q1), vpaddq_s32(q2, q3));
+            // Bound before widening: 4 lanes x 4 products x 15 x 128 = 30720.
+            int32x4_t sum = vpaddlq_s16(vpaddq_s16(vpaddq_s16(p0, p1), vpaddq_s16(p2, p3)));
             sum = vsubq_s32(sum, vdupq_n_s32(x0[b].sum8));
             float32x4_t sc = vmulq_n_f32(d, x0[b].scale);
             acc[0] = vfmaq_f32(acc[0], vcvtq_f32_s32(sum), sc);
@@ -254,7 +501,7 @@ static inline void kernel_q4_packed_4rows(const PackedQ4_4 *__restrict__ t, int 
         return;
     }
 
-    if constexpr (M == 2) {
+    if constexpr (M == 2 || M == 3) {
         const BlockA8 *__restrict__ x0 = x[0];
         const BlockA8 *__restrict__ x1 = x[1];
         for (int b = 0; b < nb; ++b) {
@@ -298,16 +545,17 @@ static inline void kernel_q4_packed_4rows(const PackedQ4_4 *__restrict__ t, int 
                 p1 = vmlal_high_s8(p1, h1, xhi);
                 p2 = vmlal_high_s8(p2, h2, xhi);
                 p3 = vmlal_high_s8(p3, h3, xhi);
-                int32x4_t sum = vpaddq_s32(vpaddq_s32(vpaddlq_s16(p0), vpaddlq_s16(p1)),
-                                           vpaddq_s32(vpaddlq_s16(p2), vpaddlq_s16(p3)));
+                int32x4_t sum = vpaddlq_s16(vpaddq_s16(vpaddq_s16(p0, p1), vpaddq_s16(p2, p3)));
                 sum = vsubq_s32(sum, vdupq_n_s32(xb.sum8));
                 a = vfmaq_f32(a, vcvtq_f32_s32(sum), vmulq_n_f32(d, xb.scale));
             };
             run_pos(x0[b], acc[0]);
             run_pos(x1[b], acc[1]);
+            if constexpr (M == 3) run_pos(x[2][b], acc[2]);
         }
         out[0] = acc[0];
         out[1] = acc[1];
+        if constexpr (M == 3) out[2] = acc[2];
         return;
     }
 
@@ -410,7 +658,7 @@ static inline void kernel_q6_8_4rows(const PackedQ6_8 *__restrict__ t, int count
         return;
     }
 
-    if constexpr (M == 2) {
+    if constexpr (M == 2 || M == 3) {
         const BlockA8 *__restrict__ x0 = x[0];
         const BlockA8 *__restrict__ x1 = x[1];
         for (int i = 0; i < count; ++i) {
@@ -456,10 +704,12 @@ static inline void kernel_q6_8_4rows(const PackedQ6_8 *__restrict__ t, int count
                 };
                 run_pos(x0[blk], acc[0]);
                 run_pos(x1[blk], acc[1]);
+                if constexpr (M == 3) run_pos(x[2][blk], acc[2]);
             }
         }
         out[0] = acc[0];
         out[1] = acc[1];
+        if constexpr (M == 3) out[2] = acc[2];
         return;
     }
 
@@ -720,6 +970,99 @@ void matvec_f16_rows(const TensorView &W, int row_begin, int row_end,
             y[r + 1] = vaddvq_f32(a1);
             y[r + 2] = vaddvq_f32(a2);
             y[r + 3] = vaddvq_f32(a3);
+        }
+    });
+}
+
+void matvec_f16_rows_m2(const TensorView &W, int row_begin, int row_end,
+                        const float *x0, const float *x1,
+                        float *y0, float *y1, ThreadPool &pool) {
+    const int n_rows = row_end - row_begin;
+    const int k = int(W.ne[0]);
+    const size_t rb = size_t(W.row_bytes);
+    const uint8_t *base = W.data;
+
+    pool.parallel_for([&](int tid, int nt) {
+        const int g_total = n_rows / 4;
+        const int g0 = g_total * tid / nt;
+        const int g1 = g_total * (tid + 1) / nt;
+        for (int g = g0; g < g1; ++g) {
+            const int r = row_begin + g * 4;
+            const uint16_t *p0 = reinterpret_cast<const uint16_t *>(base + size_t(r + 0) * rb);
+            const uint16_t *p1 = reinterpret_cast<const uint16_t *>(base + size_t(r + 1) * rb);
+            const uint16_t *p2 = reinterpret_cast<const uint16_t *>(base + size_t(r + 2) * rb);
+            const uint16_t *p3 = reinterpret_cast<const uint16_t *>(base + size_t(r + 3) * rb);
+            float32x4_t a0 = vdupq_n_f32(0.0f), a1 = vdupq_n_f32(0.0f);
+            float32x4_t a2 = vdupq_n_f32(0.0f), a3 = vdupq_n_f32(0.0f);
+            float32x4_t b0 = vdupq_n_f32(0.0f), b1 = vdupq_n_f32(0.0f);
+            float32x4_t b2 = vdupq_n_f32(0.0f), b3 = vdupq_n_f32(0.0f);
+            for (int j = 0; j < k; j += 8) {
+                float32x4_t x0l = vld1q_f32(x0 + j), x0h = vld1q_f32(x0 + j + 4);
+                float32x4_t x1l = vld1q_f32(x1 + j), x1h = vld1q_f32(x1 + j + 4);
+                auto acc8 = [&](float32x4_t &aa, float32x4_t &bb, const uint16_t *p) {
+                    __builtin_prefetch(p + j + 64, 0, 0);
+                    float16x8_t h = vreinterpretq_f16_u16(vld1q_u16(p + j));
+                    float32x4_t wl = vcvt_f32_f16(vget_low_f16(h));
+                    float32x4_t wh = vcvt_f32_f16(vget_high_f16(h));
+                    aa = vfmaq_f32(aa, wl, x0l);
+                    bb = vfmaq_f32(bb, wl, x1l);
+                    aa = vfmaq_f32(aa, wh, x0h);
+                    bb = vfmaq_f32(bb, wh, x1h);
+                };
+                acc8(a0, b0, p0);
+                acc8(a1, b1, p1);
+                acc8(a2, b2, p2);
+                acc8(a3, b3, p3);
+            }
+            y0[r + 0] = vaddvq_f32(a0); y0[r + 1] = vaddvq_f32(a1);
+            y0[r + 2] = vaddvq_f32(a2); y0[r + 3] = vaddvq_f32(a3);
+            y1[r + 0] = vaddvq_f32(b0); y1[r + 1] = vaddvq_f32(b1);
+            y1[r + 2] = vaddvq_f32(b2); y1[r + 3] = vaddvq_f32(b3);
+        }
+    });
+}
+
+void matvec_f16_rows_m3(const TensorView &W, int row_begin, int row_end,
+                        const float *x0, const float *x1, const float *x2,
+                        float *y0, float *y1, float *y2, ThreadPool &pool) {
+    const int n_rows = row_end - row_begin;
+    const int k = int(W.ne[0]);
+    const size_t rb = size_t(W.row_bytes);
+    const uint8_t *base = W.data;
+
+    pool.parallel_for([&](int tid, int nt) {
+        const int g_total = n_rows / 4;
+        const int g0 = g_total * tid / nt;
+        const int g1 = g_total * (tid + 1) / nt;
+        for (int g = g0; g < g1; ++g) {
+            const int r = row_begin + g * 4;
+            const uint16_t *p0 = reinterpret_cast<const uint16_t *>(base + size_t(r + 0) * rb);
+            const uint16_t *p1 = reinterpret_cast<const uint16_t *>(base + size_t(r + 1) * rb);
+            const uint16_t *p2 = reinterpret_cast<const uint16_t *>(base + size_t(r + 2) * rb);
+            const uint16_t *p3 = reinterpret_cast<const uint16_t *>(base + size_t(r + 3) * rb);
+            float32x4_t a0 = vdupq_n_f32(0.0f), a1 = vdupq_n_f32(0.0f), a2 = vdupq_n_f32(0.0f), a3 = vdupq_n_f32(0.0f);
+            float32x4_t b0 = vdupq_n_f32(0.0f), b1 = vdupq_n_f32(0.0f), b2 = vdupq_n_f32(0.0f), b3 = vdupq_n_f32(0.0f);
+            float32x4_t c0 = vdupq_n_f32(0.0f), c1 = vdupq_n_f32(0.0f), c2 = vdupq_n_f32(0.0f), c3 = vdupq_n_f32(0.0f);
+            for (int j = 0; j < k; j += 8) {
+                float32x4_t x0l = vld1q_f32(x0 + j), x0h = vld1q_f32(x0 + j + 4);
+                float32x4_t x1l = vld1q_f32(x1 + j), x1h = vld1q_f32(x1 + j + 4);
+                float32x4_t x2l = vld1q_f32(x2 + j), x2h = vld1q_f32(x2 + j + 4);
+                auto acc8 = [&](float32x4_t &aa, float32x4_t &bb, float32x4_t &cc, const uint16_t *p) {
+                    __builtin_prefetch(p + j + 64, 0, 0);
+                    float16x8_t h = vreinterpretq_f16_u16(vld1q_u16(p + j));
+                    float32x4_t wl = vcvt_f32_f16(vget_low_f16(h));
+                    float32x4_t wh = vcvt_f32_f16(vget_high_f16(h));
+                    aa = vfmaq_f32(aa, wl, x0l); bb = vfmaq_f32(bb, wl, x1l); cc = vfmaq_f32(cc, wl, x2l);
+                    aa = vfmaq_f32(aa, wh, x0h); bb = vfmaq_f32(bb, wh, x1h); cc = vfmaq_f32(cc, wh, x2h);
+                };
+                acc8(a0, b0, c0, p0);
+                acc8(a1, b1, c1, p1);
+                acc8(a2, b2, c2, p2);
+                acc8(a3, b3, c3, p3);
+            }
+            y0[r + 0] = vaddvq_f32(a0); y0[r + 1] = vaddvq_f32(a1); y0[r + 2] = vaddvq_f32(a2); y0[r + 3] = vaddvq_f32(a3);
+            y1[r + 0] = vaddvq_f32(b0); y1[r + 1] = vaddvq_f32(b1); y1[r + 2] = vaddvq_f32(b2); y1[r + 3] = vaddvq_f32(b3);
+            y2[r + 0] = vaddvq_f32(c0); y2[r + 1] = vaddvq_f32(c1); y2[r + 2] = vaddvq_f32(c2); y2[r + 3] = vaddvq_f32(c3);
         }
     });
 }
@@ -1132,6 +1475,288 @@ void ffn_gate_up_gelu_interleaved_m3(const PackedQ4_4 *gu_p, int ffn_dim,
             quantize_a8(a[2], &act2[ob], 32);
         }
     });
+}
+
+// ============================================================================
+// v3 Q4Super8 Packing & Dispatch (Standard, Interleaved Gate+Up, K-Tiled Down)
+// ============================================================================
+static inline void pack_one_super8(const uint8_t *base, size_t rb, int row_base, int sp_idx,
+                                   PackedQ4Super8 &dst) {
+    for (int r = 0; r < 4; ++r) {
+        const uint8_t *rp = base + size_t(row_base + r) * rb + size_t(sp_idx * 8) * 18;
+        for (int b = 0; b < 8; ++b) {
+            const uint8_t *p = rp + size_t(b) * 18;
+            dst.d[b][r] = scalar::read_u16_le(p);
+            std::memcpy(dst.w[b][r], p + 2, 16);
+        }
+    }
+}
+
+void pack_q4_super8(const TensorView &W, std::vector<PackedQ4Super8> &out, ThreadPool &pool) {
+    const int rows = int(W.ne[1]);
+    const int n_sp = int(W.ne[0] / 256);
+    const int groups = rows / 4;
+    const size_t rb = size_t(W.row_bytes);
+    const uint8_t *base = W.data;
+    out.resize(size_t(groups) * size_t(n_sp));
+
+    pool.parallel_for([&](int tid, int nt) {
+        const int g0 = groups * tid / nt;
+        const int g1 = groups * (tid + 1) / nt;
+        for (int g = g0; g < g1; ++g) {
+            PackedQ4Super8 *dst = &out[size_t(g) * size_t(n_sp)];
+            for (int s = 0; s < n_sp; ++s) {
+                pack_one_super8(base, rb, g * 4, s, dst[s]);
+            }
+        }
+    });
+}
+
+void pack_q4_super8_gate_up(const TensorView &W_gate, const TensorView &W_up,
+                            std::vector<PackedQ4Super8> &out, ThreadPool &pool) {
+    const int rows = int(W_gate.ne[1]);
+    const int n_sp = int(W_gate.ne[0] / 256);  // 6 for K=1536
+    const int groups = rows / 4;
+    const size_t rb = size_t(W_gate.row_bytes);
+    const uint8_t *bg = W_gate.data;
+    const uint8_t *bu = W_up.data;
+    out.resize(size_t(groups) * 2 * size_t(n_sp));
+
+    pool.parallel_for([&](int tid, int nt) {
+        const int g0 = groups * tid / nt;
+        const int g1 = groups * (tid + 1) / nt;
+        for (int g = g0; g < g1; ++g) {
+            PackedQ4Super8 *dst_g = &out[size_t(g * 2 + 0) * size_t(n_sp)];
+            PackedQ4Super8 *dst_u = &out[size_t(g * 2 + 1) * size_t(n_sp)];
+            for (int s = 0; s < n_sp; ++s) {
+                pack_one_super8(bg, rb, g * 4, s, dst_g[s]);
+                pack_one_super8(bu, rb, g * 4, s, dst_u[s]);
+            }
+        }
+    });
+}
+
+void pack_q4_super8_down_ktiled(const TensorView &W_down,
+                                std::vector<PackedQ4Super8> &out, ThreadPool &pool) {
+    const int rows = int(W_down.ne[1]);          // 1536
+    const int k = int(W_down.ne[0]);             // 6144 or 12288
+    const int n_strips = rows / kDownRowStrip;   // 24
+    const int groups_per_strip = kDownRowStrip / 4;  // 16
+    const int n_ktiles = k / kDownKTile;         // 6 or 12
+    const int sp_per_ktile = kDownKTile / 256;   // 4
+    const size_t rb = size_t(W_down.row_bytes);
+    const uint8_t *base = W_down.data;
+    out.resize(size_t(rows / 4) * size_t(k / 256));
+
+    pool.parallel_for([&](int tid, int nt) {
+        const int s0 = n_strips * tid / nt;
+        const int s1 = n_strips * (tid + 1) / nt;
+        for (int strip = s0; strip < s1; ++strip) {
+            PackedQ4Super8 *dst = &out[size_t(strip) * size_t(n_ktiles) *
+                                       size_t(groups_per_strip) * size_t(sp_per_ktile)];
+            for (int kt = 0; kt < n_ktiles; ++kt) {
+                for (int g = 0; g < groups_per_strip; ++g) {
+                    int row_base = strip * kDownRowStrip + g * 4;
+                    for (int s = 0; s < sp_per_ktile; ++s) {
+                        pack_one_super8(base, rb, row_base, kt * sp_per_ktile + s, *dst++);
+                    }
+                }
+            }
+        }
+    });
+}
+
+void matvec_q4_super8_m1(const PackedQ4Super8 *panels, int rows, int k,
+                         const BlockA8 *x, float *y, ThreadPool &pool) {
+    const int n_sp = k / 256;
+    const int groups = rows / 4;
+    const BlockA8 *xs[1] = {x};
+    pool.parallel_for([&](int tid, int nt) {
+        const int g0 = groups * tid / nt;
+        const int g1 = groups * (tid + 1) / nt;
+        for (int g = g0; g < g1; ++g) {
+            float32x4_t acc[1] = {vdupq_n_f32(0.0f)};
+            kernel_q4_super8_accum<1>(&panels[size_t(g) * size_t(n_sp)], n_sp, xs, acc);
+            vst1q_f32(y + g * 4, acc[0]);
+        }
+    });
+}
+
+void matvec_q4_super8_m2(const PackedQ4Super8 *panels, int rows, int k,
+                         const BlockA8 *x0, const BlockA8 *x1,
+                         float *y0, float *y1, ThreadPool &pool) {
+    const int n_sp = k / 256;
+    const int groups = rows / 4;
+    const BlockA8 *xs[2] = {x0, x1};
+    pool.parallel_for([&](int tid, int nt) {
+        const int g0 = groups * tid / nt;
+        const int g1 = groups * (tid + 1) / nt;
+        for (int g = g0; g < g1; ++g) {
+            float32x4_t acc[2] = {vdupq_n_f32(0.0f), vdupq_n_f32(0.0f)};
+            kernel_q4_super8_accum<2>(&panels[size_t(g) * size_t(n_sp)], n_sp, xs, acc);
+            vst1q_f32(y0 + g * 4, acc[0]);
+            vst1q_f32(y1 + g * 4, acc[1]);
+        }
+    });
+}
+
+void matvec_q4_super8_m3(const PackedQ4Super8 *panels, int rows, int k,
+                         const BlockA8 *x0, const BlockA8 *x1, const BlockA8 *x2,
+                         float *y0, float *y1, float *y2, ThreadPool &pool) {
+    const int n_sp = k / 256;
+    const int groups = rows / 4;
+    const BlockA8 *xs[3] = {x0, x1, x2};
+    pool.parallel_for([&](int tid, int nt) {
+        const int g0 = groups * tid / nt;
+        const int g1 = groups * (tid + 1) / nt;
+        for (int g = g0; g < g1; ++g) {
+            float32x4_t acc[3] = {vdupq_n_f32(0.0f), vdupq_n_f32(0.0f), vdupq_n_f32(0.0f)};
+            kernel_q4_super8_accum<3>(&panels[size_t(g) * size_t(n_sp)], n_sp, xs, acc);
+            vst1q_f32(y0 + g * 4, acc[0]);
+            vst1q_f32(y1 + g * 4, acc[1]);
+            vst1q_f32(y2 + g * 4, acc[2]);
+        }
+    });
+}
+
+void ffn_gate_up_gelu_super8_m1(const PackedQ4Super8 *gu_p, int ffn_dim,
+                                const BlockA8 *u_a8, BlockA8 *act_a8, ThreadPool &pool) {
+    const int n_sp = 1536 / 256;  // 6
+    const int nb_out = ffn_dim / 32;
+    const BlockA8 *xs[1] = {u_a8};
+    pool.parallel_for([&](int tid, int nt) {
+        const int b0 = nb_out * tid / nt;
+        const int b1 = nb_out * (tid + 1) / nt;
+        alignas(16) float act[32];
+        for (int ob = b0; ob < b1; ++ob) {
+            const int g_base = ob * 8;
+            for (int t = 0; t < 8; ++t) {
+                const PackedQ4Super8 *tile = &gu_p[size_t((g_base + t) * 2) * n_sp];
+                float32x4_t og[1] = {vdupq_n_f32(0.0f)};
+                float32x4_t ou[1] = {vdupq_n_f32(0.0f)};
+                kernel_q4_super8_accum<1>(tile, n_sp, xs, og);
+                kernel_q4_super8_accum<1>(tile + n_sp, n_sp, xs, ou);
+                vst1q_f32(act + t * 4, neon_gelu_mul_f32(og[0], ou[0]));
+            }
+            quantize_a8(act, &act_a8[ob], 32);
+        }
+    });
+}
+
+void ffn_gate_up_gelu_super8_m2(const PackedQ4Super8 *gu_p, int ffn_dim,
+                                const BlockA8 *u0, const BlockA8 *u1,
+                                BlockA8 *act0, BlockA8 *act1, ThreadPool &pool) {
+    const int n_sp = 1536 / 256;  // 6
+    const int nb_out = ffn_dim / 32;
+    const BlockA8 *xs[2] = {u0, u1};
+    pool.parallel_for([&](int tid, int nt) {
+        const int b0 = nb_out * tid / nt;
+        const int b1 = nb_out * (tid + 1) / nt;
+        alignas(16) float a0[32], a1[32];
+        for (int ob = b0; ob < b1; ++ob) {
+            const int g_base = ob * 8;
+            for (int t = 0; t < 8; ++t) {
+                const PackedQ4Super8 *tile = &gu_p[size_t((g_base + t) * 2) * n_sp];
+                float32x4_t og[2] = {vdupq_n_f32(0.0f), vdupq_n_f32(0.0f)};
+                float32x4_t ou[2] = {vdupq_n_f32(0.0f), vdupq_n_f32(0.0f)};
+                kernel_q4_super8_accum<2>(tile, n_sp, xs, og);
+                kernel_q4_super8_accum<2>(tile + n_sp, n_sp, xs, ou);
+                vst1q_f32(a0 + t * 4, neon_gelu_mul_f32(og[0], ou[0]));
+                vst1q_f32(a1 + t * 4, neon_gelu_mul_f32(og[1], ou[1]));
+            }
+            quantize_a8(a0, &act0[ob], 32);
+            quantize_a8(a1, &act1[ob], 32);
+        }
+    });
+}
+
+void ffn_gate_up_gelu_super8_m3(const PackedQ4Super8 *gu_p, int ffn_dim,
+                                const BlockA8 *u0, const BlockA8 *u1, const BlockA8 *u2,
+                                BlockA8 *act0, BlockA8 *act1, BlockA8 *act2, ThreadPool &pool) {
+    const int n_sp = 1536 / 256;
+    const int nb_out = ffn_dim / 32;
+    const BlockA8 *xs[3] = {u0, u1, u2};
+    pool.parallel_for([&](int tid, int nt) {
+        const int b0 = nb_out * tid / nt;
+        const int b1 = nb_out * (tid + 1) / nt;
+        alignas(16) float a[3][32];
+        for (int ob = b0; ob < b1; ++ob) {
+            const int g_base = ob * 8;
+            for (int t = 0; t < 8; ++t) {
+                const PackedQ4Super8 *tile = &gu_p[size_t((g_base + t) * 2) * n_sp];
+                float32x4_t og[3] = {vdupq_n_f32(0.0f), vdupq_n_f32(0.0f), vdupq_n_f32(0.0f)};
+                float32x4_t ou[3] = {vdupq_n_f32(0.0f), vdupq_n_f32(0.0f), vdupq_n_f32(0.0f)};
+                kernel_q4_super8_accum<3>(tile, n_sp, xs, og);
+                kernel_q4_super8_accum<3>(tile + n_sp, n_sp, xs, ou);
+                for (int m = 0; m < 3; ++m) {
+                    vst1q_f32(a[m] + t * 4, neon_gelu_mul_f32(og[m], ou[m]));
+                }
+            }
+            quantize_a8(a[0], &act0[ob], 32);
+            quantize_a8(a[1], &act1[ob], 32);
+            quantize_a8(a[2], &act2[ob], 32);
+        }
+    });
+}
+
+template <int M>
+static void ffn_down_ktiled_super8_impl(const PackedQ4Super8 *panels, int rows, int k,
+                                        const BlockA8 *const x[M], float *const y[M],
+                                        ThreadPool &pool) {
+    const int n_strips = rows / kDownRowStrip;          // 24
+    constexpr int G = kDownRowStrip / 4;                // 16 groups = 64 rows
+    const int n_ktiles = k / kDownKTile;                // 6 or 12
+    constexpr int SP = kDownKTile / 256;                // 4 super-panels = 1024 elems
+    constexpr int BLK_PER_KT = kDownKTile / 32;         // 32 blocks (2.56 KiB for M=2)
+
+    pool.parallel_for([&](int tid, int nt) {
+        const int s0 = n_strips * tid / nt;
+        const int s1 = n_strips * (tid + 1) / nt;
+        for (int strip = s0; strip < s1; ++strip) {
+            alignas(64) float32x4_t acc[G][M];
+            for (int g = 0; g < G; ++g) {
+                for (int m = 0; m < M; ++m) acc[g][m] = vdupq_n_f32(0.0f);
+            }
+            const PackedQ4Super8 *p = &panels[size_t(strip) * size_t(n_ktiles) * size_t(G) * size_t(SP)];
+            for (int kt = 0; kt < n_ktiles; ++kt) {
+                const BlockA8 *xk[M];
+                for (int m = 0; m < M; ++m) xk[m] = x[m] + size_t(kt) * BLK_PER_KT;
+                for (int g = 0; g < G; ++g) {
+                    kernel_q4_super8_accum<M>(p, SP, xk, acc[g]);
+                    p += SP;
+                }
+            }
+            const int row_base = strip * kDownRowStrip;
+            for (int g = 0; g < G; ++g) {
+                for (int m = 0; m < M; ++m) {
+                    vst1q_f32(y[m] + row_base + g * 4, acc[g][m]);
+                }
+            }
+        }
+    });
+}
+
+void ffn_down_ktiled_super8_m1(const PackedQ4Super8 *panels, int rows, int k,
+                               const BlockA8 *x, float *y, ThreadPool &pool) {
+    const BlockA8 *xs[1] = {x};
+    float *ys[1] = {y};
+    ffn_down_ktiled_super8_impl<1>(panels, rows, k, xs, ys, pool);
+}
+
+void ffn_down_ktiled_super8_m2(const PackedQ4Super8 *panels, int rows, int k,
+                               const BlockA8 *x0, const BlockA8 *x1,
+                               float *y0, float *y1, ThreadPool &pool) {
+    const BlockA8 *xs[2] = {x0, x1};
+    float *ys[2] = {y0, y1};
+    ffn_down_ktiled_super8_impl<2>(panels, rows, k, xs, ys, pool);
+}
+
+void ffn_down_ktiled_super8_m3(const PackedQ4Super8 *panels, int rows, int k,
+                               const BlockA8 *x0, const BlockA8 *x1, const BlockA8 *x2,
+                               float *y0, float *y1, float *y2, ThreadPool &pool) {
+    const BlockA8 *xs[3] = {x0, x1, x2};
+    float *ys[3] = {y0, y1, y2};
+    ffn_down_ktiled_super8_impl<3>(panels, rows, k, xs, ys, pool);
 }
 
 void pack_q6_8(const TensorView &W, std::vector<PackedQ6_8> &out, ThreadPool &pool) {
@@ -1583,6 +2208,143 @@ void attention_single_pos(const Session &sess, int kv_source, bool is_global,
             int h0 = 8 * tid / nt;
             int h1 = 8 * (tid + 1) / nt;
             for (int h = h0; h < h1; ++h) run_head(h, sp);
+        });
+    }
+}
+
+void attention_pair_pos(const Session &sess, int kv_source, bool is_global,
+                        int head_dim, int abs_pos0,
+                        const float *q0, const float *q1,
+                        float *out0, float *out1, ThreadPool &pool) {
+    const int pos0 = abs_pos0;
+    const int pos1 = abs_pos0 + 1;
+    const int start0 = is_global ? 0 : std::max(0, pos0 - 511);
+    const int start1 = is_global ? 0 : std::max(0, pos1 - 511);
+    const int len0 = pos0 - start0 + 1;
+    const int len1 = pos1 - start1 + 1;
+    const bool fp16_kv = (sess.kv_precision() == KvPrecision::FP16);
+
+    if (!fp16_kv) {
+        attention_single_pos(sess, kv_source, is_global, head_dim, pos0, q0, out0, pool);
+        attention_single_pos(sess, kv_source, is_global, head_dim, pos1, q1, out1, pool);
+        return;
+    }
+
+    auto dot_fp16 = [&](const float *qh, const uint16_t *kp) -> float {
+        float32x4_t a0 = vdupq_n_f32(0.0f);
+        float32x4_t a1 = vdupq_n_f32(0.0f);
+        for (int d = 0; d < head_dim; d += 8) {
+            float16x8_t kh = vreinterpretq_f16_u16(vld1q_u16(kp + d));
+            a0 = vfmaq_f32(a0, vld1q_f32(qh + d), vcvt_f32_f16(vget_low_f16(kh)));
+            a1 = vfmaq_f32(a1, vld1q_f32(qh + d + 4), vcvt_f32_f16(vget_high_f16(kh)));
+        }
+        return vaddvq_f32(vaddq_f32(a0, a1));
+    };
+
+    auto run_head = [&](int h, float *sc0, float *sc1) {
+        const float *qh0 = q0 + size_t(h) * size_t(head_dim);
+        const float *qh1 = q1 + size_t(h) * size_t(head_dim);
+        float max0 = -std::numeric_limits<float>::infinity();
+        float max1 = -std::numeric_limits<float>::infinity();
+
+        // Optional leading position belonging only to pos0 (sliding window shift)
+        if (start0 < start1) {
+            float d0 = dot_fp16(qh0, sess.k_fp16_ptr(kv_source, start0));
+            sc0[0] = d0;
+            max0 = d0;
+        }
+        // Shared causal range [start1 .. pos0]: load & convert FP16 K ONCE for both positions!
+        const int off0 = start1 - start0;
+        const int shared = pos0 - start1 + 1;
+        for (int i = 0; i < shared; ++i) {
+            const uint16_t *kp = sess.k_fp16_ptr(kv_source, start1 + i);
+            float32x4_t a0 = vdupq_n_f32(0.0f), a1 = vdupq_n_f32(0.0f);
+            float32x4_t b0 = vdupq_n_f32(0.0f), b1 = vdupq_n_f32(0.0f);
+            for (int d = 0; d < head_dim; d += 8) {
+                float16x8_t kh = vreinterpretq_f16_u16(vld1q_u16(kp + d));
+                float32x4_t kl = vcvt_f32_f16(vget_low_f16(kh));
+                float32x4_t k2 = vcvt_f32_f16(vget_high_f16(kh));
+                a0 = vfmaq_f32(a0, vld1q_f32(qh0 + d), kl);
+                b0 = vfmaq_f32(b0, vld1q_f32(qh1 + d), kl);
+                a1 = vfmaq_f32(a1, vld1q_f32(qh0 + d + 4), k2);
+                b1 = vfmaq_f32(b1, vld1q_f32(qh1 + d + 4), k2);
+            }
+            float d0 = vaddvq_f32(vaddq_f32(a0, a1));
+            float d1 = vaddvq_f32(vaddq_f32(b0, b1));
+            sc0[off0 + i] = d0;
+            sc1[i] = d1;
+            if (d0 > max0) max0 = d0;
+            if (d1 > max1) max1 = d1;
+        }
+        // Trailing position belonging only to pos1
+        {
+            float d1 = dot_fp16(qh1, sess.k_fp16_ptr(kv_source, pos1));
+            sc1[len1 - 1] = d1;
+            if (d1 > max1) max1 = d1;
+        }
+
+        float sum0 = 0.0f, sum1 = 0.0f;
+        for (int i = 0; i < len0; ++i) { float e = std::exp(sc0[i] - max0); sc0[i] = e; sum0 += e; }
+        for (int i = 0; i < len1; ++i) { float e = std::exp(sc1[i] - max1); sc1[i] = e; sum1 += e; }
+        const float inv0 = 1.0f / sum0;
+        const float inv1 = 1.0f / sum1;
+
+        float *oh0 = out0 + size_t(h) * size_t(head_dim);
+        float *oh1 = out1 + size_t(h) * size_t(head_dim);
+        std::memset(oh0, 0, size_t(head_dim) * sizeof(float));
+        std::memset(oh1, 0, size_t(head_dim) * sizeof(float));
+
+        if (start0 < start1) {
+            float32x4_t w0 = vdupq_n_f32(sc0[0] * inv0);
+            const uint16_t *vp = sess.v_fp16_ptr(kv_source, start0);
+            for (int d = 0; d < head_dim; d += 8) {
+                float16x8_t vh = vreinterpretq_f16_u16(vld1q_u16(vp + d));
+                vst1q_f32(oh0 + d, vfmaq_f32(vld1q_f32(oh0 + d), w0, vcvt_f32_f16(vget_low_f16(vh))));
+                vst1q_f32(oh0 + d + 4, vfmaq_f32(vld1q_f32(oh0 + d + 4), w0, vcvt_f32_f16(vget_high_f16(vh))));
+            }
+        }
+        // Shared V range: load & convert FP16 V ONCE for both outputs!
+        for (int i = 0; i < shared; ++i) {
+            float32x4_t w0 = vdupq_n_f32(sc0[off0 + i] * inv0);
+            float32x4_t w1 = vdupq_n_f32(sc1[i] * inv1);
+            const uint16_t *vp = sess.v_fp16_ptr(kv_source, start1 + i);
+            for (int d = 0; d < head_dim; d += 8) {
+                float16x8_t vh = vreinterpretq_f16_u16(vld1q_u16(vp + d));
+                float32x4_t vl = vcvt_f32_f16(vget_low_f16(vh));
+                float32x4_t v2 = vcvt_f32_f16(vget_high_f16(vh));
+                vst1q_f32(oh0 + d, vfmaq_f32(vld1q_f32(oh0 + d), w0, vl));
+                vst1q_f32(oh1 + d, vfmaq_f32(vld1q_f32(oh1 + d), w1, vl));
+                vst1q_f32(oh0 + d + 4, vfmaq_f32(vld1q_f32(oh0 + d + 4), w0, v2));
+                vst1q_f32(oh1 + d + 4, vfmaq_f32(vld1q_f32(oh1 + d + 4), w1, v2));
+            }
+        }
+        {
+            float32x4_t w1 = vdupq_n_f32(sc1[len1 - 1] * inv1);
+            const uint16_t *vp = sess.v_fp16_ptr(kv_source, pos1);
+            for (int d = 0; d < head_dim; d += 8) {
+                float16x8_t vh = vreinterpretq_f16_u16(vld1q_u16(vp + d));
+                vst1q_f32(oh1 + d, vfmaq_f32(vld1q_f32(oh1 + d), w1, vcvt_f32_f16(vget_low_f16(vh))));
+                vst1q_f32(oh1 + d + 4, vfmaq_f32(vld1q_f32(oh1 + d + 4), w1, vcvt_f32_f16(vget_high_f16(vh))));
+            }
+        }
+    };
+
+    const int max_len = std::max(len0, len1);
+    if (max_len < 24 || pool.num_threads() == 1) {
+        float s0[4096], s1[4096];
+        std::vector<float> h0, h1;
+        float *p0 = (max_len <= 4096) ? s0 : (h0.resize(size_t(max_len)), h0.data());
+        float *p1 = (max_len <= 4096) ? s1 : (h1.resize(size_t(max_len)), h1.data());
+        for (int h = 0; h < 8; ++h) run_head(h, p0, p1);
+    } else {
+        pool.parallel_for([&](int tid, int nt) {
+            float s0[4096], s1[4096];
+            std::vector<float> h0, h1;
+            float *p0 = (max_len <= 4096) ? s0 : (h0.resize(size_t(max_len)), h0.data());
+            float *p1 = (max_len <= 4096) ? s1 : (h1.resize(size_t(max_len)), h1.data());
+            int h0_i = 8 * tid / nt;
+            int h1_i = 8 * (tid + 1) / nt;
+            for (int h = h0_i; h < h1_i; ++h) run_head(h, p0, p1);
         });
     }
 }

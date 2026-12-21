@@ -25,6 +25,16 @@ struct PackedQ4_4 {
 };
 static_assert(sizeof(PackedQ4_4) == 72);
 
+// 64-byte-aligned Q4 super-panel: 4 rows x 256 inputs (8 blocks of 32).
+// Separates 64B of FP16 scales (1 cache line) from 512B of 64B-aligned packed nibbles (8 cache lines),
+// enabling aligned LDP Q loads and branchless prefetch on Cortex-A53.
+struct alignas(64) PackedQ4Super8 {
+    uint16_t d[8][4];      // 64 B (1 cache line)
+    uint8_t w[8][4][16];   // 512 B (8 cache lines, each block's 4 rows are 64B aligned)
+};
+static_assert(sizeof(PackedQ4Super8) == 576);
+static_assert(alignof(PackedQ4Super8) == 64);
+
 // Packed 4-row Q6<8> panel (1096 bytes per 4 rows x 256 elems, unpacked signed 8-bit codes).
 struct PackedQ6_8 {
     uint16_t d[4];
@@ -50,6 +60,12 @@ void residual_add_scale_f32(float *x, const float *r, float scale, int n);
 // NEON F16 matvec for rows [row_begin, row_end) (for per_layer_model_proj).
 void matvec_f16_rows(const TensorView &W, int row_begin, int row_end,
                      const float *x, float *y, ThreadPool &pool);
+void matvec_f16_rows_m2(const TensorView &W, int row_begin, int row_end,
+                        const float *x0, const float *x1,
+                        float *y0, float *y1, ThreadPool &pool);
+void matvec_f16_rows_m3(const TensorView &W, int row_begin, int row_end,
+                        const float *x0, const float *x1, const float *x2,
+                        float *y0, float *y1, float *y2, ThreadPool &pool);
 
 // Direct GGUF mmap Q4_0 x A8 matvec (M=1, 2, 3 positions, 4 rows at a time).
 // x_m points to M contiguous vectors of (k/32) BlockA8s, or interleaved per block.
@@ -94,6 +110,43 @@ void ffn_gate_up_gelu_interleaved_m2(const PackedQ4_4 *gu_p, int ffn_dim,
 void ffn_gate_up_gelu_interleaved_m3(const PackedQ4_4 *gu_p, int ffn_dim,
                                      const BlockA8 *u0, const BlockA8 *u1, const BlockA8 *u2,
                                      BlockA8 *act0, BlockA8 *act1, BlockA8 *act2, ThreadPool &pool);
+
+// v3 64B-aligned Super-Panel (576B = 4 rows x 256 inputs) packing & Cortex-A53 scheduled kernels.
+constexpr int kDownRowStrip = 64;   // 16 four-row groups; 1536/64 = 24 strips (divides 1,2,3,4 threads)
+constexpr int kDownKTile = 1024;    // 4 super-panels = 32 blocks (2.56 KiB M=2 activations -> 100% L1D!)
+
+void pack_q4_super8(const TensorView &W, std::vector<PackedQ4Super8> &out, ThreadPool &pool);
+void pack_q4_super8_gate_up(const TensorView &W_gate, const TensorView &W_up,
+                            std::vector<PackedQ4Super8> &out, ThreadPool &pool);
+void pack_q4_super8_down_ktiled(const TensorView &W_down,
+                                std::vector<PackedQ4Super8> &out, ThreadPool &pool);
+
+void matvec_q4_super8_m1(const PackedQ4Super8 *panels, int rows, int k,
+                         const BlockA8 *x, float *y, ThreadPool &pool);
+void matvec_q4_super8_m2(const PackedQ4Super8 *panels, int rows, int k,
+                         const BlockA8 *x0, const BlockA8 *x1,
+                         float *y0, float *y1, ThreadPool &pool);
+void matvec_q4_super8_m3(const PackedQ4Super8 *panels, int rows, int k,
+                         const BlockA8 *x0, const BlockA8 *x1, const BlockA8 *x2,
+                         float *y0, float *y1, float *y2, ThreadPool &pool);
+
+void ffn_gate_up_gelu_super8_m1(const PackedQ4Super8 *gu_p, int ffn_dim,
+                                const BlockA8 *u_a8, BlockA8 *act_a8, ThreadPool &pool);
+void ffn_gate_up_gelu_super8_m2(const PackedQ4Super8 *gu_p, int ffn_dim,
+                                const BlockA8 *u0, const BlockA8 *u1,
+                                BlockA8 *act0, BlockA8 *act1, ThreadPool &pool);
+void ffn_gate_up_gelu_super8_m3(const PackedQ4Super8 *gu_p, int ffn_dim,
+                                const BlockA8 *u0, const BlockA8 *u1, const BlockA8 *u2,
+                                BlockA8 *act0, BlockA8 *act1, BlockA8 *act2, ThreadPool &pool);
+
+void ffn_down_ktiled_super8_m1(const PackedQ4Super8 *panels, int rows, int k,
+                               const BlockA8 *x, float *y, ThreadPool &pool);
+void ffn_down_ktiled_super8_m2(const PackedQ4Super8 *panels, int rows, int k,
+                               const BlockA8 *x0, const BlockA8 *x1,
+                               float *y0, float *y1, ThreadPool &pool);
+void ffn_down_ktiled_super8_m3(const PackedQ4Super8 *panels, int rows, int k,
+                               const BlockA8 *x0, const BlockA8 *x1, const BlockA8 *x2,
+                               float *y0, float *y1, float *y2, ThreadPool &pool);
 
 // Packed Q6<8> LM head (+96 MiB layout winner from UNO Q probe).
 void pack_q6_8(const TensorView &W, std::vector<PackedQ6_8> &out, ThreadPool &pool);
@@ -140,5 +193,10 @@ int32_t lm_head_q6_k_f32_m1(const TensorView &W, const float *x,
 void attention_single_pos(const Session &sess, int kv_source, bool is_global,
                           int head_dim, int abs_pos,
                           const float *q, float *attn_out, ThreadPool &pool);
+// Fused 2-position attention sharing KV reads for overlapping causal range [start1 .. abs_pos0].
+void attention_pair_pos(const Session &sess, int kv_source, bool is_global,
+                        int head_dim, int abs_pos0,
+                        const float *q0, const float *q1,
+                        float *out0, float *out1, ThreadPool &pool);
 
 }  // namespace e2b::neon

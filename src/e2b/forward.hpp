@@ -31,6 +31,11 @@ struct StepTiming {
     double attn_proj_ms = 0.0;
     double attn_core_ms = 0.0;
     double ffn_ms = 0.0;
+    double ffn_gu_l0_14_ms = 0.0;
+    double ffn_down_l0_14_ms = 0.0;
+    double ffn_gu_l15_34_ms = 0.0;
+    double ffn_down_l15_34_ms = 0.0;
+    double ffn_other_ms = 0.0;
     double ple_inject_ms = 0.0;
     double lm_head_ms = 0.0;
     double total_ms = 0.0;
@@ -107,17 +112,19 @@ public:
     const ModelView &model() const { return *model_; }
     const EngineOptions &options() const { return opts_; }
     double init_pack_ms() const { return init_pack_ms_; }
+    uint64_t warm_weights() const;
     bool has_assistant() const { return assistant_.is_loaded(); }
     double assistant_init_ms() const { return assistant_.init_ms(); }
 
     int draft_assistant(const Session &sess, int32_t last_tok, int hidden_slot,
-                        int k, int32_t *out_draft) const;
+                        int k, int32_t *out_draft, float min_gap = 4.0f,
+                        const std::vector<int32_t> *history = nullptr) const;
 
 private:
     struct PackedLayerQ4 {
-        const neon::PackedQ4_4 *q = nullptr, *k = nullptr, *v = nullptr, *o = nullptr;
-        const neon::PackedQ4_4 *gate_up = nullptr, *down = nullptr;
-        const neon::PackedQ4_4 *inp_gate = nullptr, *proj = nullptr;
+        const neon::PackedQ4Super8 *q = nullptr, *k = nullptr, *v = nullptr, *o = nullptr;
+        const neon::PackedQ4Super8 *gate_up = nullptr, *down = nullptr;
+        const neon::PackedQ4Super8 *inp_gate = nullptr, *proj = nullptr;
     };
 
     const ModelView *model_ = nullptr;
@@ -132,10 +139,10 @@ private:
     const neon::PackedQ6_8 *head_q6_8_ptr_ = nullptr;
     size_t head_mmap_bytes_ = 0;
 
-    // Optional Q4<4> packed layer weights (contiguous RAM arena or mmap sidecar)
-    std::vector<neon::PackedQ4_4> q4_arena_ram_;
+    // Optional Q4Super8 (v3, 64B-aligned) packed layer weights (contiguous RAM arena or mmap sidecar)
+    std::vector<neon::PackedQ4Super8> q4_arena_ram_;
     int q4_mmap_fd_ = -1;
-    const neon::PackedQ4_4 *q4_arena_ptr_ = nullptr;
+    const neon::PackedQ4Super8 *q4_arena_ptr_ = nullptr;
     size_t q4_mmap_bytes_ = 0;
     std::array<PackedLayerQ4, 35> packed_q4_{};
 
@@ -150,6 +157,11 @@ private:
 
     void compute_ple_range(int32_t token_id, int layer_begin, int layer_end,
                            float *x_out, float *ple_out, bool compute_x);
+    void compute_ple_range_m2(int32_t tok0, int32_t tok1, int layer_begin, int layer_end,
+                              float *x0, float *x1, float *ple0, float *ple1);
+    void compute_ple_range_m3(int32_t tok0, int32_t tok1, int32_t tok2, int layer_begin, int layer_end,
+                              float *x0, float *x1, float *x2,
+                              float *ple0, float *ple1, float *ple2);
 
     void run_layer_single(Session &sess, int layer_idx, int abs_pos,
                           float *x, const float *ple_layer,
@@ -175,11 +187,11 @@ private:
     int32_t run_lm_head(Session &sess, const float *x, const SamplingParams &samp,
                         StepTiming *timing, const CheckpointDumper *dumper);
 
-    void matvec_q4_generic(const TensorView &W, const neon::PackedQ4_4 *packed,
+    void matvec_q4_generic(const TensorView &W, const neon::PackedQ4Super8 *packed,
                            const float *x_f32, const neon::BlockA8 *x_a8, float *y);
-    void matvec_q4_m2(const TensorView &W, const neon::PackedQ4_4 *packed,
+    void matvec_q4_m2(const TensorView &W, const neon::PackedQ4Super8 *packed,
                       const neon::BlockA8 *x0, const neon::BlockA8 *x1, float *y0, float *y1);
-    void matvec_q4_m3(const TensorView &W, const neon::PackedQ4_4 *packed,
+    void matvec_q4_m3(const TensorView &W, const neon::PackedQ4Super8 *packed,
                       const neon::BlockA8 *x0, const neon::BlockA8 *x1, const neon::BlockA8 *x2,
                       float *y0, float *y1, float *y2);
     void matvec_f16_rows(const TensorView &W, int row_begin, int row_end, const float *x, float *y);

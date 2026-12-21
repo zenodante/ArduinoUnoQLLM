@@ -12,6 +12,11 @@
 
 namespace e2b {
 
+struct DraftCand {
+    int32_t id = 0;
+    float score = -1e30f;
+};
+
 // Google Gemma 4 E2B Assistant (MTP drafter) — 4 layers, hidden=256, FFN=2048,
 // 4 Q heads reusing target Layer 13 (sliding) and Layer 14 (global) KV caches,
 // plus 2048-cluster top-32 (4096-candidate) ordered BF16 LM head.
@@ -30,13 +35,16 @@ public:
 
     bool is_loaded() const { return loaded_; }
     double init_ms() const { return init_ms_; }
+    uint64_t warm_weights() const;
 
-    // Draft `k` tokens (k = 1 or 2) starting from:
+    // Draft up to `k` tokens (clamped to [0, 2]) starting from:
     //   - `last_tok`: the last committed token ID (to be placed at position `abs_pos`)
     //   - `target_x_norm`: target model's post-output_norm hidden state [1536] that produced `last_tok`
     //   - `sess`: target session holding KV caches for layers 13 & 14 over [0 .. kv_len-1]
     //   - `kv_len`: number of valid target KV entries (== abs_pos)
-    // Writes drafted token IDs into `out_draft[0..k-1]`, returns count drafted (may stop early on stop token).
+    //   - `min_gap`: when k >= 2, require margin >= min_gap on step 1 & step 2 to emit 2nd draft (<=0 forces fixed k)
+    //   - `history`: optional committed token history (excluding `last_tok`) for zero-hurt ng>=3 LookupDraft rescue
+    // Writes drafted token IDs into `out_draft[0..1]`, returns count drafted (0..2).
     int draft_tokens(const ModelView &target_model,
                      const Session &sess,
                      int32_t last_tok,
@@ -44,7 +52,24 @@ public:
                      int kv_len,
                      int k,
                      int32_t *out_draft,
-                     ThreadPool &pool) const;
+                     ThreadPool &pool,
+                     float min_gap = 4.0f,
+                     const std::vector<int32_t> *history = nullptr) const;
+
+    // Extract Top-8 assistant candidates (sorted descending) and optionally compute
+    // post_proj @ h (the assistant's predicted 1536-dim target hidden state).
+    int draft_step_top8(const ModelView &target_model,
+                        const Session &sess,
+                        int32_t tok_id,
+                        const float *hidden_1536,
+                        int kv_len,
+                        int abs_pos,
+                        DraftCand out_top8[8],
+                        float *out_post_1536,
+                        ThreadPool &pool) const;
+
+    // Project a 256-dim assistant final hidden state through post_projection [1536, 256].
+    void project_post(const float *h256, float *out_1536, ThreadPool &pool) const;
 
 private:
     struct LayerBF16 {
@@ -103,7 +128,10 @@ private:
                            int kv_len,
                            int abs_pos,
                            float *next_hidden_1536,  // nullable if not needed
-                           ThreadPool &pool) const;
+                           float min_gap,
+                           float &margin,
+                           ThreadPool &pool,
+                           const std::vector<int32_t> *history = nullptr) const;
 };
 
 }  // namespace e2b

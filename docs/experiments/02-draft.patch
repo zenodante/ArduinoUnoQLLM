@@ -1,0 +1,116 @@
+--- a/src/e2b/assistant.hpp
++++ b/src/e2b/assistant.hpp
+@@ -103,6 +103,7 @@
+                            int kv_len,
+                            int abs_pos,
+                            float *next_hidden_1536,  // nullable if not needed
++                           float &margin,
+                            ThreadPool &pool) const;
+ };
+ 
+--- a/src/e2b/assistant.cpp
++++ b/src/e2b/assistant.cpp
+@@ -577,6 +577,9 @@
+     init_ms_ = std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
+ }
+ 
++// Experimental threshold for this E2B assistant, with top-32 clusters.
++static constexpr float kReviewMinGap = 4.0f;
++
+ int32_t AssistantModel::draft_one_step(const ModelView &target_model,
+                                        const Session &sess,
+                                        int32_t tok_id,
+@@ -584,6 +587,7 @@
+                                        int kv_len,
+                                        int abs_pos,
+                                        float *next_hidden_1536,
++                                       float &margin,
+                                        ThreadPool &pool) const {
+     constexpr float kSqrt1536 = 39.191835884530846f;
+     constexpr float kEps = 1e-6f;
+@@ -645,12 +649,7 @@
+     // 4. Final RMSNorm -> [256]
+     neon::rms_norm_f32(x, final_norm_f32_.data(), h, 256, kEps);
+ 
+-    // 5. Optional post_projection for multi-step draft feedback
+-    if (next_hidden_1536) {
+-        matvec_bf16_f32(post_proj_, 1536, 256, h, next_hidden_1536, pool);
+-    }
+-
+-    // 6. Clustered LM head: centroids [2048, 256] -> top-32 clusters -> 4096 rows
++    // 5. Clustered LM head: centroids [2048, 256] -> top-32 clusters -> 4096 rows
+     alignas(16) float cent_logits[2048];
+     matvec_bf16_f32(centroids_, 2048, 256, h, cent_logits, pool);
+ 
+@@ -661,6 +660,7 @@
+ 
+     struct alignas(64) LocalBest {
+         float val = -std::numeric_limits<float>::infinity();
++        float runner_up = -std::numeric_limits<float>::infinity();
+         int32_t id = 0;
+     };
+     const int nt = pool.num_threads();
+@@ -671,6 +671,7 @@
+         const int ci1 = 32 * (tid + 1) / n_t;
+         float best_v = -std::numeric_limits<float>::infinity();
+         int32_t best_id = 0;
++        float second = -std::numeric_limits<float>::infinity();
+ 
+         for (int ci = ci0; ci < ci1; ++ci) {
+             const int cl = cidx[size_t(ci)];
+@@ -707,23 +708,36 @@
+                 vst1q_f32(vals, vpaddq_f32(vpaddq_f32(a0, a1), vpaddq_f32(a2, a3)));
+                 for (int t = 0; t < 4; ++t) {
+                     if (vals[t] > best_v) {
++                        second = best_v;
+                         best_v = vals[t];
+                         best_id = int32_t(ids_cl[r + t]);
++                    } else if (vals[t] > second) {
++                        second = vals[t];
+                     }
+                 }
+             }
+         }
+         locals[size_t(tid)].val = best_v;
+         locals[size_t(tid)].id = best_id;
++        locals[size_t(tid)].runner_up = second;
+     });
+ 
+     float bv = locals[0].val;
+     int32_t bid = locals[0].id;
++    float second = locals[0].runner_up;
+     for (int t = 1; t < nt; ++t) {
+         if (locals[size_t(t)].val > bv) {
++            second = std::max(bv, locals[size_t(t)].runner_up);
+             bv = locals[size_t(t)].val;
+             bid = locals[size_t(t)].id;
+-        }
++        } else {
++            second = std::max(second, locals[size_t(t)].val);
++        }
++    }
++    margin = bv - second;
++    // Only project feedback if we will actually run the second draft step.
++    if (next_hidden_1536 && margin >= kReviewMinGap) {
++        matvec_bf16_f32(post_proj_, 1536, 256, h, next_hidden_1536, pool);
+     }
+     return bid;
+ }
+@@ -744,11 +758,14 @@
+ 
+     for (int step = 0; step < k; ++step) {
+         float *next_hid = (step + 1 < k) ? hid_buf : nullptr;
++        float margin = 0.0f;
+         int32_t pred = draft_one_step(target_model, sess, cur_tok, cur_hid,
+-                                      kv_len, kv_len, next_hid, pool);
+-        // Stop drafting if assistant predicts a stop token (let target verify up to here)
++                                      kv_len, kv_len, next_hid, margin, pool);
++        // Always verify the first proposal. Use width 3 only for two confident drafts.
++        const bool stop = pred == 1 || pred == 106 || pred == 50;
++        if (step > 0 && (margin < kReviewMinGap || stop)) break;
+         out_draft[produced++] = pred;
+-        if (pred == 1 || pred == 106 || pred == 50) break;
++        if (stop || !(margin >= kReviewMinGap)) break;
+         cur_tok = pred;
+         cur_hid = hid_buf;
+     }

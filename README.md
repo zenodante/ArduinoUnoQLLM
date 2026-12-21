@@ -10,12 +10,11 @@ Measured on real UNO Q hardware (4 threads, FP16 KV cache, `C=1024`, pinned offi
 
 | Workload | Decode Speed | Median Latency | Speedup vs ~1.0 tok/s Baseline |
 |---|---:|---:|---:|
-| Single-step decode (fixed 128+64 replay) | **3.228 tok/s** | 298.35 ms/tok | **3.23×** |
-| Natural English Q&A (greedy / official sampling) | **3.152 / 3.240 tok/s** | 303.5 / 298.1 ms | **3.15–3.24×** |
-| Natural Chinese Q&A (greedy) | **3.099 tok/s** | 309.00 ms/tok | **3.10×** |
-| **Gemma 4 Assistant MTP (`draft_k=1`) · Chinese Q&A** | **3.917 tok/s** | 340.7 ms/round (`43.2%` acc) | **3.92×** |
-| **Gemma 4 Assistant MTP (`draft_k=1`) · English Q&A** | **4.245 tok/s** | 351.5 ms/round (`57.5%` acc) | **4.25×** |
-| **Gemma 4 Assistant MTP (`draft_k=1`) · C Code Gen** | **4.408 tok/s** | 355.7 ms/round (`65.8%` acc) | **4.41×** |
+| Single-step decode (fixed 128+32 replay, `v3`) | **3.641 tok/s** | 265.34 ms/tok | **3.64×** |
+| **Gemma 4 Assistant MTP (`k=1`) · Chinese Q&A (review / unseen)** | **4.042 / 4.280 tok/s** | 305.4–320.2 ms/round | **4.04–4.28×** |
+| **Gemma 4 Assistant MTP (`k=1`) · English Q&A (review / unseen)** | **4.859 / 4.688 tok/s** | 314.6–321.0 ms/round | **4.69–4.86×** |
+| **Gemma 4 Assistant MTP (`k=1`) · C Code Gen (review / unseen)** | **4.930 / 5.266 tok/s** | 309.2–332.4 ms/round | **4.93–5.27×** |
+| **Assistant Dynamic `k=1/2` (`--draft-k 2 --draft-min-gap 4.0`) · ZH / EN / CODE (unseen)** | **4.449 / 4.916 / 5.650 tok/s** | 310.5–336.0 ms/round | **4.45–5.65×** |
 | Prompt-lookup speculative (`k=1`, repetitive text) | **4.617 tok/s** | 346.5 ms/round (`100%` acc) | **4.62×** |
 | Prefill (128 / 512 tokens, L14-pruned chunked) | **20.60 / 20.36 tok/s** | 6.21 s / 25.15 s | — |
 
@@ -29,18 +28,17 @@ Measured on real UNO Q hardware (4 threads, FP16 KV cache, `C=1024`, pinned offi
 ## Key Engineering Techniques
 
 - **Hardware-guided layout selection**: Measured UNO Q's 4-core DRAM bandwidth (**7.454 GB/s** median, **8.820 GB/s** peak) and all 12 projection layouts via `bench/e2b_probe.cpp`, locking in compact 4-bit Q4 (`4/4`) + 8-bit unpacked `Q6<8>` LM head (`+96 MiB` net).
-- **Cortex-A53 in-order NEON kernels** (`src/kernels/neon/`):
-  - Algebraic `sum8` bias-free unsigned-nibble Q4 unpack (saves 3 NEON instructions per 4-row block, bit-exact).
-  - 4-row interleaved pipeline for both `M=1` and `M=2` (`Q4<4>` and `Q6<8>`), achieving **8.85 GB/s** on the 262k LM head (`48.7 ms`).
-  - Contiguous interleaved `gate_up` FFN arena with fused vectorized `GELU_tanh` + dynamic per-32-element A8 quantization.
-  - Fused greedy argmax / top-64 sampling inside the LM head thread loop (eliminates 262,144 `tanh` calls/token).
+- **Cortex-A53 in-order NEON kernels (`v3`)** (`src/kernels/neon/`):
+  - **64B-aligned `Q4Super8` super-panel layout (`q4_panels_v3.bin`, 576 B = 4 rows × 256 inputs)**: separates 64 B FP16 scales from eight 64B-aligned weight lines for 2× aligned `ldp q, q` loads per block, algebraic `sum8` unsigned-nibble unpack, and 16-bit `vpaddq_s16` reduction.
+  - **K-tiled Down Projection (`kDownRowStrip=64`, `kDownKTile=1024`)**: shrinks `M=2` L1D activation footprint on 12288-dim layers from 30.72 KiB to **2.56 KiB** while keeping weights 100% linear and FP32 summation bit-exact, cutting `down_L15-34` by **25–30%** (`M=1: 56.9 → 39.9 ms`, `M=2: 63.1 → 46.2 ms`).
+  - **Fused `M=2/3` PLE FP16 matvec & paired `M=2` KV attention**: scans the 26.25 MiB FP16 PLE matrix and shared FP16 KV cache once per round (`ple: 15.5 → 8.4 ms`, `attn_core: 14.5 → 10.9 ms`), plus 4-row interleaved `Q6<8>` LM head (**8.85 GB/s**, `48.7 ms`).
+  - Contiguous interleaved `gate_up` FFN arena with fused vectorized `GELU_tanh` + dynamic per-32-element A8 quantization, and fused greedy argmax / top-64 sampling inside the LM head thread loop.
 - **15-layer physical KV cache & Layer-14 prefill pruning** (`src/e2b/session.*`, `src/e2b/forward.*`):
   - Only 12 local sliding-window ring buffers (`512 + 32` staging) + 3 global linear buffers = **12.38 MiB** at `C=1024` (FP16).
   - Non-output prefill positions stop right after Layer-14 KV writes, cutting MACs by 76.85% with zero numerical difference.
 - **Google Gemma 4 E2B Assistant MTP** (`src/e2b/assistant.*`):
-  - Native zero-dependency safetensors loader + 4-layer 256-dim BF16 NEON path reusing target Layer 13/14 KV caches.
-  - Lossless 2,048-cluster × 128-row reordered BF16 output table (top-32 clusters = 2 MiB/step -> **8.4–9.1 ms/draft** on UNO Q).
-  - Combined with `M=2` interleaved verification (`V2/T1 ≈ 1.18×`), delivers net speedup on open-ended ZH, EN, and code generation.
+  - Native zero-dependency safetensors loader + 4-layer 256-dim BF16 NEON path reusing target Layer 13/14 KV caches, with explicit prefetching and `--warm` arena residency (`8.5–11.3 ms/draft` on UNO Q).
+  - Lossless 2,048-cluster × 128-row reordered BF16 output table (top-32 clusters = 2 MiB/step), zero-hurt `LookupDraft` (`ng >= 3`, `margin < 3.0`) hybrid rescue, and confidence-gated dynamic `k=1/2` (`--draft-k 2 --draft-min-gap 4.0`).
 - **Clean C11 static library API** (`src/e2b/c_api.h`, `build/a53/libe2b.a`) with streaming UTF-8 callbacks.
 
 ## Quick Start
@@ -73,25 +71,35 @@ curl -fL -C - -o gemma-4-E2B-assistant.safetensors \
 # Single-step mode (first run creates read-only mmap sidecar caches; subsequent startups ~0.3 ms)
 ./e2b_cli gemma-4-E2B_q4_0-it.gguf \
   --head-cache head_q6_8.bin \
-  --q4-cache q4_panels_v2.bin \
-  --threads 4 --kv fp16 --ctx 1024 \
+  --q4-cache q4_panels_v3.bin \
+  --threads 4 --kv fp16 --ctx 1024 --warm \
   --prompt "用一句中文解释什么是温度传感器。" --max-tokens 64
 
-# With Google Gemma 4 Assistant MTP speculative decoding (~3.9-4.4 tok/s, exact greedy output)
+# With Google Gemma 4 Assistant MTP speculative decoding (~4.0-5.3 tok/s, exact greedy output)
 ./e2b_cli gemma-4-E2B_q4_0-it.gguf \
   --head-cache head_q6_8.bin \
-  --q4-cache q4_panels_v2.bin \
+  --q4-cache q4_panels_v3.bin \
   --assistant gemma-4-E2B-assistant.safetensors \
   --assistant-cache assistant_clusters.bin \
-  --draft-k 1 --threads 4 --kv fp16 --ctx 1024 \
+  --draft-k 1 --threads 4 --kv fp16 --ctx 1024 --warm \
   --prompt "Explain how an Arduino reads a temperature sensor in three sentences." --max-tokens 64
+
+# Optional dynamic k=1/2 mode (uses M=3 only when both draft margins >= 4.0, up to 5.65 tok/s on code)
+./e2b_cli gemma-4-E2B_q4_0-it.gguf \
+  --head-cache head_q6_8.bin \
+  --q4-cache q4_panels_v3.bin \
+  --assistant gemma-4-E2B-assistant.safetensors \
+  --assistant-cache assistant_clusters.bin \
+  --draft-k 2 --draft-min-gap 4.0 --threads 4 --kv fp16 --ctx 1024 --warm \
+  --prompt "Write a short C function to compute a moving average over an array of floats." --max-tokens 64
 ```
 
 ## Project Layout
 
 - [PLAN.md](PLAN.md) — Architecture design, exact Gemma 4 E2B math spec, memory budgets, and M0–M4 milestones
 - [docs/decode-speed.md](docs/decode-speed.md) — Decode bottleneck analysis, layout trade-offs, and speculative break-even model
-- [docs/benchmark-report.md](docs/benchmark-report.md) — Full UNO Q hardware measurements, accuracy gates, and soak logs
+- [docs/optimization-review.md](docs/optimization-review.md) — Review analysis of Q4 reduction, dynamic `k=1/2`, and Assistant Top-8 headroom
+- [docs/benchmark-report.md](docs/benchmark-report.md) — Full UNO Q hardware measurements, `v3` FFN split, accuracy gates, and soak logs
 - `src/e2b/` — GGUF reader (`model_view.*`), BPE tokenizer (`text.*`), KV session (`session.*`), forward & verify engine (`forward.*`), MTP assistant (`assistant.*`), C API (`c_api.*`)
 - `src/kernels/{scalar,neon}/` — Exact scalar dequantizers & Cortex-A53 NEON kernels
 - `src/cpu/thread_pool.hpp` — Persistent zero-allocation worker pool with main-thread participation

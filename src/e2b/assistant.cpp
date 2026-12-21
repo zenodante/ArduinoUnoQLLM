@@ -76,6 +76,10 @@ static void matvec_bf16_f32(const uint16_t *__restrict__ W, int rows, int k,
             float32x4_t a2 = vdupq_n_f32(0.0f);
             float32x4_t a3 = vdupq_n_f32(0.0f);
             for (int j = 0; j < k; j += 8) {
+                __builtin_prefetch(p0 + j + 64, 0, 0);
+                __builtin_prefetch(p1 + j + 64, 0, 0);
+                __builtin_prefetch(p2 + j + 64, 0, 0);
+                __builtin_prefetch(p3 + j + 64, 0, 0);
                 float32x4_t xl = vld1q_f32(x + j);
                 float32x4_t xh = vld1q_f32(x + j + 4);
                 uint16x8_t w0 = vld1q_u16(p0 + j);
@@ -130,6 +134,10 @@ static void ffn_gate_up_gelu_bf16(const uint16_t *__restrict__ Wg,
                 float32x4_t a2 = vdupq_n_f32(0.0f);
                 float32x4_t a3 = vdupq_n_f32(0.0f);
                 for (int j = 0; j < k; j += 8) {
+                    __builtin_prefetch(p0 + j + 64, 0, 0);
+                    __builtin_prefetch(p1 + j + 64, 0, 0);
+                    __builtin_prefetch(p2 + j + 64, 0, 0);
+                    __builtin_prefetch(p3 + j + 64, 0, 0);
                     float32x4_t xl = vld1q_f32(x + j);
                     float32x4_t xh = vld1q_f32(x + j + 4);
                     uint16x8_t w0 = vld1q_u16(p0 + j);
@@ -577,18 +585,51 @@ void AssistantModel::load(const std::string &safetensors_path,
     init_ms_ = std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
 }
 
-int32_t AssistantModel::draft_one_step(const ModelView &target_model,
-                                       const Session &sess,
-                                       int32_t tok_id,
-                                       const float *hidden_1536,
-                                       int kv_len,
-                                       int abs_pos,
-                                       float *next_hidden_1536,
-                                       ThreadPool &pool) const {
+uint64_t AssistantModel::warm_weights() const {
+    if (!loaded_) return 0;
+    auto touch = [](const void *ptr, size_t bytes) -> uint64_t {
+        if (!ptr || bytes == 0) return 0;
+        const uint8_t *p = static_cast<const uint8_t *>(ptr);
+        madvise(const_cast<uint8_t *>(p), bytes, MADV_WILLNEED);
+        uint64_t acc = 0;
+        for (size_t off = 0; off < bytes; off += 4096) acc += p[off];
+        return acc;
+    };
+    uint64_t acc = 0;
+    acc += touch(pre_proj_, size_t(256) * 3072 * 2);
+    acc += touch(post_proj_, size_t(1536) * 256 * 2);
+    acc += touch(centroids_, size_t(2048) * 256 * 2);
+    for (int i = 0; i < 4; ++i) {
+        const LayerBF16 &L = layers_[size_t(i)];
+        const size_t qdim = size_t(4 * L.head_dim);
+        acc += touch(L.q_proj, qdim * 256 * 2);
+        acc += touch(L.o_proj, 256 * qdim * 2);
+        acc += touch(L.gate_proj, size_t(2048) * 256 * 2);
+        acc += touch(L.up_proj, size_t(2048) * 256 * 2);
+        acc += touch(L.down_proj, size_t(256) * 2048 * 2);
+    }
+    if (cl_mmap_base_ && cl_mmap_bytes_ > 0) {
+        acc += touch(cl_mmap_base_, cl_mmap_bytes_);
+    }
+    return acc;
+}
+
+void AssistantModel::project_post(const float *h256, float *out_1536, ThreadPool &pool) const {
+    matvec_bf16_f32(post_proj_, 1536, 256, h256, out_1536, pool);
+}
+
+int AssistantModel::draft_step_top8(const ModelView &target_model,
+                                    const Session &sess,
+                                    int32_t tok_id,
+                                    const float *hidden_1536,
+                                    int kv_len,
+                                    int abs_pos,
+                                    DraftCand out_top8[8],
+                                    float *out_post_1536,
+                                    ThreadPool &pool) const {
     constexpr float kSqrt1536 = 39.191835884530846f;
     constexpr float kEps = 1e-6f;
 
-    // 1. Concatenate [target_scaled_word_embedding(tok_id), hidden_1536] -> [3072]
     alignas(16) float cat[3072];
     scalar::dequant_q6_k_row(target_model.token_embd->row_ptr(size_t(tok_id)), cat, 1536);
     float32x4_t vscale = vdupq_n_f32(kSqrt1536);
@@ -597,11 +638,9 @@ int32_t AssistantModel::draft_one_step(const ModelView &target_model,
     }
     std::memcpy(cat + 1536, hidden_1536, 1536 * sizeof(float));
 
-    // 2. Pre-projection: [256, 3072] @ cat -> x[256]
     alignas(16) float x[256];
     matvec_bf16_f32(pre_proj_, 256, 3072, cat, x, pool);
 
-    // 3. 4 Gemma4 decoder layers reusing target Layer 13 (sliding) and Layer 14 (global) KV
     alignas(16) float h[256];
     alignas(16) float q[4 * 512];
     alignas(16) float ao[4 * 512];
@@ -621,7 +660,6 @@ int32_t AssistantModel::draft_one_step(const ModelView &target_model,
         const float *rc = L.is_global ? rc_glo : rc_loc;
         const float *rs = L.is_global ? rs_glo : rs_loc;
 
-        // Attention
         neon::rms_norm_f32(x, N.in_norm.data(), h, 256, kEps);
         matvec_bf16_f32(L.q_proj, 4 * D, 256, h, q, pool);
         for (int hh = 0; hh < 4; ++hh) {
@@ -634,7 +672,6 @@ int32_t AssistantModel::draft_one_step(const ModelView &target_model,
         neon::rms_norm_f32(tmp256, N.post_attn_norm.data(), tmp256, 256, kEps);
         neon::residual_add_f32(x, tmp256, 256);
 
-        // FFN (fused gate+up+GELU)
         neon::rms_norm_f32(x, N.pre_ff_norm.data(), h, 256, kEps);
         ffn_gate_up_gelu_bf16(L.gate_proj, L.up_proj, 2048, 256, h, ff_act, pool);
         matvec_bf16_f32(L.down_proj, 256, 2048, ff_act, tmp256, pool);
@@ -642,15 +679,8 @@ int32_t AssistantModel::draft_one_step(const ModelView &target_model,
         neon::residual_add_scale_f32(x, tmp256, L.layer_scalar, 256);
     }
 
-    // 4. Final RMSNorm -> [256]
     neon::rms_norm_f32(x, final_norm_f32_.data(), h, 256, kEps);
 
-    // 5. Optional post_projection for multi-step draft feedback
-    if (next_hidden_1536) {
-        matvec_bf16_f32(post_proj_, 1536, 256, h, next_hidden_1536, pool);
-    }
-
-    // 6. Clustered LM head: centroids [2048, 256] -> top-32 clusters -> 4096 rows
     alignas(16) float cent_logits[2048];
     matvec_bf16_f32(centroids_, 2048, 256, h, cent_logits, pool);
 
@@ -659,18 +689,20 @@ int32_t AssistantModel::draft_one_step(const ModelView &target_model,
     std::nth_element(cidx.begin(), cidx.begin() + 32, cidx.end(),
                      [&](int a, int b) { return cent_logits[a] > cent_logits[b]; });
 
-    struct alignas(64) LocalBest {
-        float val = -std::numeric_limits<float>::infinity();
-        int32_t id = 0;
+    struct alignas(64) LocalTop8 {
+        DraftCand top[8];
     };
     const int nt = pool.num_threads();
-    std::vector<LocalBest> locals(static_cast<size_t>(nt));
+    std::vector<LocalTop8> locals(static_cast<size_t>(nt));
+    for (int t = 0; t < nt; ++t) {
+        for (int j = 0; j < 8; ++j) locals[size_t(t)].top[j] = {0, -std::numeric_limits<float>::infinity()};
+    }
 
     pool.parallel_for([&](int tid, int n_t) {
         const int ci0 = 32 * tid / n_t;
         const int ci1 = 32 * (tid + 1) / n_t;
-        float best_v = -std::numeric_limits<float>::infinity();
-        int32_t best_id = 0;
+        DraftCand *ltop = locals[size_t(tid)].top;
+        float thresh = -std::numeric_limits<float>::infinity();
 
         for (int ci = ci0; ci < ci1; ++ci) {
             const int cl = cidx[size_t(ci)];
@@ -706,24 +738,243 @@ int32_t AssistantModel::draft_one_step(const ModelView &target_model,
                 float vals[4];
                 vst1q_f32(vals, vpaddq_f32(vpaddq_f32(a0, a1), vpaddq_f32(a2, a3)));
                 for (int t = 0; t < 4; ++t) {
-                    if (vals[t] > best_v) {
-                        best_v = vals[t];
-                        best_id = int32_t(ids_cl[r + t]);
+                    if (vals[t] > thresh) {
+                        int pos = 7;
+                        while (pos > 0 && vals[t] > ltop[pos - 1].score) {
+                            ltop[pos] = ltop[pos - 1];
+                            --pos;
+                        }
+                        ltop[pos] = {int32_t(ids_cl[r + t]), vals[t]};
+                        thresh = ltop[7].score;
                     }
                 }
             }
         }
-        locals[size_t(tid)].val = best_v;
-        locals[size_t(tid)].id = best_id;
     });
 
-    float bv = locals[0].val;
-    int32_t bid = locals[0].id;
-    for (int t = 1; t < nt; ++t) {
-        if (locals[size_t(t)].val > bv) {
-            bv = locals[size_t(t)].val;
-            bid = locals[size_t(t)].id;
+    for (int j = 0; j < 8; ++j) out_top8[j] = {0, -std::numeric_limits<float>::infinity()};
+    for (int t = 0; t < nt; ++t) {
+        for (int j = 0; j < 8; ++j) {
+            const DraftCand &c = locals[size_t(t)].top[j];
+            if (c.score > out_top8[7].score) {
+                int pos = 7;
+                while (pos > 0 && c.score > out_top8[pos - 1].score) {
+                    out_top8[pos] = out_top8[pos - 1];
+                    --pos;
+                }
+                out_top8[pos] = c;
+            }
         }
+    }
+
+    if (out_post_1536) {
+        matvec_bf16_f32(post_proj_, 1536, 256, h, out_post_1536, pool);
+    }
+    return 8;
+}
+
+static int32_t lookup_suffix_ng3(const std::vector<int32_t> &history, int32_t last_tok) {
+    const int n = int(history.size());
+    if (n + 1 < 3) return -1;
+    auto at = [&](int idx) -> int32_t {
+        return (idx == n) ? last_tok : history[size_t(idx)];
+    };
+    const int max_ng = std::min(8, n);
+    for (int ng = max_ng; ng >= 3; --ng) {
+        for (int i = n - 1; i >= ng - 1; --i) {
+            bool ok = true;
+            for (int j = 0; j < ng; ++j) {
+                if (at(i - j) != at(n - j)) { ok = false; break; }
+            }
+            if (ok && i + 1 <= n) {
+                int32_t cand = at(i + 1);
+                if (cand != 1 && cand != 106 && cand != 50) return cand;
+            }
+        }
+    }
+    return -1;
+}
+
+int32_t AssistantModel::draft_one_step(const ModelView &target_model,
+                                       const Session &sess,
+                                       int32_t tok_id,
+                                       const float *hidden_1536,
+                                       int kv_len,
+                                       int abs_pos,
+                                       float *next_hidden_1536,
+                                       float min_gap,
+                                       float &margin,
+                                       ThreadPool &pool,
+                                       const std::vector<int32_t> *history) const {
+    constexpr float kSqrt1536 = 39.191835884530846f;
+    constexpr float kEps = 1e-6f;
+
+    alignas(16) float cat[3072];
+    scalar::dequant_q6_k_row(target_model.token_embd->row_ptr(size_t(tok_id)), cat, 1536);
+    float32x4_t vscale = vdupq_n_f32(kSqrt1536);
+    for (int i = 0; i < 1536; i += 4) {
+        vst1q_f32(cat + i, vmulq_f32(vld1q_f32(cat + i), vscale));
+    }
+    std::memcpy(cat + 1536, hidden_1536, 1536 * sizeof(float));
+
+    alignas(16) float x[256];
+    matvec_bf16_f32(pre_proj_, 256, 3072, cat, x, pool);
+
+    alignas(16) float h[256];
+    alignas(16) float q[4 * 512];
+    alignas(16) float ao[4 * 512];
+    alignas(16) float ff_act[2048];
+    alignas(16) float tmp256[256];
+
+    const float *rc_loc = sess.rope_local_cos(abs_pos);
+    const float *rs_loc = sess.rope_local_sin(abs_pos);
+    const float *rc_glo = sess.rope_global_cos(abs_pos);
+    const float *rs_glo = sess.rope_global_sin(abs_pos);
+
+    for (int i = 0; i < 4; ++i) {
+        const LayerBF16 &L = layers_[size_t(i)];
+        const LayerNormsF32 &N = layer_norms_[size_t(i)];
+        const int D = L.head_dim;
+        const int rot_pairs = L.is_global ? 64 : 128;
+        const float *rc = L.is_global ? rc_glo : rc_loc;
+        const float *rs = L.is_global ? rs_glo : rs_loc;
+
+        neon::rms_norm_f32(x, N.in_norm.data(), h, 256, kEps);
+        matvec_bf16_f32(L.q_proj, 4 * D, 256, h, q, pool);
+        for (int hh = 0; hh < 4; ++hh) {
+            float *qh = q + size_t(hh) * size_t(D);
+            neon::rms_norm_f32(qh, N.q_norm.data(), qh, D, kEps);
+            neon::apply_rope_head(qh, D, rot_pairs, rc, rs);
+        }
+        assistant_attention_4heads(sess, L.is_global ? 14 : 13, L.is_global, D, kv_len, q, ao, pool);
+        matvec_bf16_f32(L.o_proj, 256, 4 * D, ao, tmp256, pool);
+        neon::rms_norm_f32(tmp256, N.post_attn_norm.data(), tmp256, 256, kEps);
+        neon::residual_add_f32(x, tmp256, 256);
+
+        neon::rms_norm_f32(x, N.pre_ff_norm.data(), h, 256, kEps);
+        ffn_gate_up_gelu_bf16(L.gate_proj, L.up_proj, 2048, 256, h, ff_act, pool);
+        matvec_bf16_f32(L.down_proj, 256, 2048, ff_act, tmp256, pool);
+        neon::rms_norm_f32(tmp256, N.post_ff_norm.data(), tmp256, 256, kEps);
+        neon::residual_add_scale_f32(x, tmp256, L.layer_scalar, 256);
+    }
+
+    neon::rms_norm_f32(x, final_norm_f32_.data(), h, 256, kEps);
+
+    alignas(16) float cent_logits[2048];
+    matvec_bf16_f32(centroids_, 2048, 256, h, cent_logits, pool);
+
+    std::array<int, 2048> cidx;
+    for (int c = 0; c < 2048; ++c) cidx[size_t(c)] = c;
+    std::nth_element(cidx.begin(), cidx.begin() + 32, cidx.end(),
+                     [&](int a, int b) { return cent_logits[a] > cent_logits[b]; });
+
+    struct alignas(64) LocalTop8 {
+        DraftCand top[8];
+    };
+    const int nt = pool.num_threads();
+    std::vector<LocalTop8> locals(static_cast<size_t>(nt));
+    for (int t = 0; t < nt; ++t) {
+        for (int j = 0; j < 8; ++j) locals[size_t(t)].top[j] = {0, -std::numeric_limits<float>::infinity()};
+    }
+
+    pool.parallel_for([&](int tid, int n_t) {
+        const int ci0 = 32 * tid / n_t;
+        const int ci1 = 32 * (tid + 1) / n_t;
+        DraftCand *ltop = locals[size_t(tid)].top;
+        float thresh = -std::numeric_limits<float>::infinity();
+
+        for (int ci = ci0; ci < ci1; ++ci) {
+            const int cl = cidx[size_t(ci)];
+            const size_t row_base = size_t(cl) * 128;
+            const uint16_t *emb_cl = cl_emb_ptr_ + row_base * 256;
+            const uint32_t *ids_cl = cl_ids_ptr_ + row_base;
+
+            for (int r = 0; r < 128; r += 4) {
+                const uint16_t *p0 = emb_cl + size_t(r + 0) * 256;
+                const uint16_t *p1 = emb_cl + size_t(r + 1) * 256;
+                const uint16_t *p2 = emb_cl + size_t(r + 2) * 256;
+                const uint16_t *p3 = emb_cl + size_t(r + 3) * 256;
+                if (r + 4 < 128) {
+                    __builtin_prefetch(emb_cl + size_t(r + 4) * 256, 0, 0);
+                    __builtin_prefetch(emb_cl + size_t(r + 5) * 256, 0, 0);
+                    __builtin_prefetch(emb_cl + size_t(r + 6) * 256, 0, 0);
+                    __builtin_prefetch(emb_cl + size_t(r + 7) * 256, 0, 0);
+                }
+                float32x4_t a0 = vdupq_n_f32(0.0f);
+                float32x4_t a1 = vdupq_n_f32(0.0f);
+                float32x4_t a2 = vdupq_n_f32(0.0f);
+                float32x4_t a3 = vdupq_n_f32(0.0f);
+                for (int j = 0; j < 256; j += 8) {
+                    float32x4_t xl = vld1q_f32(h + j);
+                    float32x4_t xh = vld1q_f32(h + j + 4);
+                    uint16x8_t w0 = vld1q_u16(p0 + j);
+                    uint16x8_t w1 = vld1q_u16(p1 + j);
+                    uint16x8_t w2 = vld1q_u16(p2 + j);
+                    uint16x8_t w3 = vld1q_u16(p3 + j);
+                    a0 = vfmaq_f32(a0, bf16x4_to_f32(vget_low_u16(w0)), xl);
+                    a1 = vfmaq_f32(a1, bf16x4_to_f32(vget_low_u16(w1)), xl);
+                    a2 = vfmaq_f32(a2, bf16x4_to_f32(vget_low_u16(w2)), xl);
+                    a3 = vfmaq_f32(a3, bf16x4_to_f32(vget_low_u16(w3)), xl);
+                    a0 = vfmaq_f32(a0, bf16x4_to_f32(vget_high_u16(w0)), xh);
+                    a1 = vfmaq_f32(a1, bf16x4_to_f32(vget_high_u16(w1)), xh);
+                    a2 = vfmaq_f32(a2, bf16x4_to_f32(vget_high_u16(w2)), xh);
+                    a3 = vfmaq_f32(a3, bf16x4_to_f32(vget_high_u16(w3)), xh);
+                }
+                float vals[4];
+                vst1q_f32(vals, vpaddq_f32(vpaddq_f32(a0, a1), vpaddq_f32(a2, a3)));
+                for (int t = 0; t < 4; ++t) {
+                    if (vals[t] > thresh) {
+                        int pos = 7;
+                        while (pos > 0 && vals[t] > ltop[pos - 1].score) {
+                            ltop[pos] = ltop[pos - 1];
+                            --pos;
+                        }
+                        ltop[pos] = {int32_t(ids_cl[r + t]), vals[t]};
+                        thresh = ltop[7].score;
+                    }
+                }
+            }
+        }
+    });
+
+    DraftCand top8[8];
+    for (int j = 0; j < 8; ++j) top8[j] = {0, -std::numeric_limits<float>::infinity()};
+    for (int t = 0; t < nt; ++t) {
+        for (int j = 0; j < 8; ++j) {
+            const DraftCand &c = locals[size_t(t)].top[j];
+            if (c.score > top8[7].score) {
+                int pos = 7;
+                while (pos > 0 && c.score > top8[pos - 1].score) {
+                    top8[pos] = top8[pos - 1];
+                    --pos;
+                }
+                top8[pos] = c;
+            }
+        }
+    }
+
+    margin = top8[0].score - top8[1].score;
+    int32_t bid = top8[0].id;
+
+    // Zero-hurt hybrid LookupDraft rescue: when assistant is uncertain (margin < 3.0)
+    // and an exact >=3-token suffix match exists in history, prefer the lookup candidate
+    // if it appears in Top-8 (or when margin < 1.5 even outside Top-8 for exact copy spans).
+    if (history && margin < 3.0f) {
+        int32_t lk = lookup_suffix_ng3(*history, tok_id);
+        if (lk >= 0) {
+            bool in_top8 = false;
+            for (int j = 0; j < 8; ++j) {
+                if (top8[j].id == lk) { in_top8 = true; break; }
+            }
+            if (in_top8 || margin < 1.5f) {
+                bid = lk;
+            }
+        }
+    }
+
+    // Only project feedback if we will actually run the second draft step.
+    if (next_hidden_1536 && (min_gap <= 0.0f || margin >= min_gap)) {
+        matvec_bf16_f32(post_proj_, 1536, 256, h, next_hidden_1536, pool);
     }
     return bid;
 }
@@ -735,7 +986,10 @@ int AssistantModel::draft_tokens(const ModelView &target_model,
                                  int kv_len,
                                  int k,
                                  int32_t *out_draft,
-                                 ThreadPool &pool) const {
+                                 ThreadPool &pool,
+                                 float min_gap,
+                                 const std::vector<int32_t> *history) const {
+    if (k > 2) k = 2;
     if (!loaded_ || k <= 0 || kv_len <= 0 || kv_len >= sess.max_context()) return 0;
     alignas(16) float hid_buf[1536];
     const float *cur_hid = target_x_norm;
@@ -744,11 +998,16 @@ int AssistantModel::draft_tokens(const ModelView &target_model,
 
     for (int step = 0; step < k; ++step) {
         float *next_hid = (step + 1 < k) ? hid_buf : nullptr;
+        float margin = 0.0f;
+        const int abs_pos = std::min(kv_len + step, sess.max_context() - 1);
         int32_t pred = draft_one_step(target_model, sess, cur_tok, cur_hid,
-                                      kv_len, kv_len, next_hid, pool);
-        // Stop drafting if assistant predicts a stop token (let target verify up to here)
+                                      kv_len, abs_pos, next_hid, min_gap, margin, pool,
+                                      step == 0 ? history : nullptr);
+        // Always verify the first proposal. Use width 3 only for two confident drafts (when min_gap > 0).
+        const bool stop = pred == 1 || pred == 106 || pred == 50;
+        if (step > 0 && ((min_gap > 0.0f && margin < min_gap) || stop)) break;
         out_draft[produced++] = pred;
-        if (pred == 1 || pred == 106 || pred == 50) break;
+        if (stop || (min_gap > 0.0f && !(margin >= min_gap))) break;
         cur_tok = pred;
         cur_hid = hid_buf;
     }
