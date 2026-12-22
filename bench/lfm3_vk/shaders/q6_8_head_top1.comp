@@ -1,0 +1,141 @@
+#version 450
+// G3 100%-Coalesced PackedQ6_8 Tied LM Head (1096 B = 274 uint32 per 4 rows x 256 elems).
+// Unit-stride memory mapping on PackedQ6_8:
+//   w[8][4][32] = words [18..273] = four contiguous 64-uint32 (256B) bursts per 256-elem panel:
+//     gp = 0..3 (2 groups of 4 rows x 8 uint32 = 64 uint32): W[pbase + 18u + gp*64u + lid]!!
+//   where j = lid & 7 (0..7), r = (lid >> 3) & 3 (0..3), g2 = lid >> 5 (0..1).
+//   Each thread computes 1 uint32 (4 int8 weights) x 4 int8 A8 activations -> exact same integer dot!
+// Dispatch: (slice_groups / groups_per_wg, 1, 1), local_size_x = 64.
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, binding = 0) readonly buffer Weights {
+    uint W[];
+};
+layout(std430, binding = 1) readonly buffer ActA8 {
+    uint A[]; // BlockA8[M, K/32], 10 uint32 per block
+};
+layout(std430, binding = 2) writeonly buffer OutPartialVal {
+    float p_val[];
+};
+layout(std430, binding = 3) writeonly buffer OutPartialId {
+    uint p_id[];
+};
+layout(std430, binding = 4) writeonly buffer OutLogits {
+    float logits[];
+};
+
+layout(push_constant) uniform Push {
+    uint slice_groups;   // e.g. 4000 (16000 rows = 35.07 MB < 128 MiB)
+    uint row_offset;     // global token ID offset
+    uint K;              // 2048
+    uint M;              // 1..4
+    uint groups_per_wg;  // e.g. 16
+    uint wg_offset;
+    uint total_wgs;
+    uint write_logits;
+} pc;
+
+shared float s_red[4][16];
+
+int dot4_s8_s8(uint w_bytes, uint a_bytes) {
+    int w0 = bitfieldExtract(int(w_bytes), 0, 8);
+    int w1 = bitfieldExtract(int(w_bytes), 8, 8);
+    int w2 = bitfieldExtract(int(w_bytes), 16, 8);
+    int w3 = bitfieldExtract(int(w_bytes), 24, 8);
+    int a0 = bitfieldExtract(int(a_bytes), 0, 8);
+    int a1 = bitfieldExtract(int(a_bytes), 8, 8);
+    int a2 = bitfieldExtract(int(a_bytes), 16, 8);
+    int a3 = bitfieldExtract(int(a_bytes), 24, 8);
+    return w0 * a0 + w1 * a1 + w2 * a2 + w3 * a3;
+}
+
+void main() {
+    uint wg  = gl_WorkGroupID.x;
+    uint lid = gl_LocalInvocationID.x; // 0..63
+
+    uint j   = lid & 7u;         // 0..7 (j<4 -> sub-block 0, j>=4 -> sub-block 1)
+    uint r   = (lid >> 3) & 3u;  // 0..3 (row within 4-row group)
+    uint g2  = lid >> 5;         // 0..1 (within pair of grp)
+    uint k16 = (g2 << 3) | j;    // 0..15 reduction lane per row r
+
+    uint nb   = pc.K >> 5;       // 64
+    uint n256 = pc.K >> 8;       // 8
+
+    float best_v[4];
+    uint  best_i[4];
+    for (uint m = 0u; m < 4u; ++m) {
+        best_v[m] = -3.402823466e+38;
+        best_i[m] = 0xFFFFFFFFu;
+    }
+
+    uint g_start = wg * pc.groups_per_wg;
+    uint g_end   = min(pc.slice_groups, g_start + pc.groups_per_wg);
+
+    for (uint g = g_start; g < g_end; ++g) {
+        float acc0 = 0.0, acc1 = 0.0, acc2 = 0.0, acc3 = 0.0;
+
+        for (uint i256 = 0u; i256 < n256; ++i256) {
+            uint pbase = (g * n256 + i256) * 274u;
+            vec2 dp = unpackHalf2x16(W[pbase + (r >> 1)]);
+            float d = ((r & 1u) == 0u) ? dp.x : dp.y;
+
+            for (uint gp = 0u; gp < 4u; ++gp) {
+                uint grp = gp * 2u + g2; // 0..7
+                // 100% unit-stride coalesced 256B load!
+                uint w = W[pbase + 18u + gp * 64u + lid];
+                uint sc_word = W[pbase + 2u + grp * 2u + (r >> 1)];
+                int sc_shift = int((r & 1u) * 16u + (j >= 4u ? 8u : 0u));
+                float sc = d * float(bitfieldExtract(int(sc_word), sc_shift, 8));
+
+                uint blk = i256 * 8u + grp;
+                uint ab0 = (0u * nb + blk) * 10u;
+                acc0 += float(dot4_s8_s8(w, A[ab0 + j])) * (sc * uintBitsToFloat(A[ab0 + 8u]));
+                if (pc.M > 1u) {
+                    uint ab1 = (1u * nb + blk) * 10u;
+                    acc1 += float(dot4_s8_s8(w, A[ab1 + j])) * (sc * uintBitsToFloat(A[ab1 + 8u]));
+                }
+                if (pc.M > 2u) {
+                    uint ab2 = (2u * nb + blk) * 10u;
+                    acc2 += float(dot4_s8_s8(w, A[ab2 + j])) * (sc * uintBitsToFloat(A[ab2 + 8u]));
+                }
+                if (pc.M > 3u) {
+                    uint ab3 = (3u * nb + blk) * 10u;
+                    acc3 += float(dot4_s8_s8(w, A[ab3 + j])) * (sc * uintBitsToFloat(A[ab3 + 8u]));
+                }
+            }
+        }
+
+        // Reduce 16 lanes per row r for each active m
+        for (uint m = 0u; m < pc.M; ++m) {
+            s_red[r][k16] = (m == 0u) ? acc0 : ((m == 1u) ? acc1 : ((m == 2u) ? acc2 : acc3));
+            barrier();
+            for (uint s = 8u; s > 0u; s >>= 1u) {
+                if (k16 < s) s_red[r][k16] += s_red[r][k16 + s];
+                barrier();
+            }
+            if (lid == 0u) {
+                for (uint rr = 0u; rr < 4u; ++rr) {
+                    float v = s_red[rr][0];
+                    uint local_row = g * 4u + rr;
+                    uint tok_id = pc.row_offset + local_row;
+                    if (pc.write_logits != 0u) {
+                        logits[m * (pc.slice_groups * 4u) + local_row] = v;
+                    }
+                    if (v > best_v[m] || (v == best_v[m] && tok_id < best_i[m])) {
+                        best_v[m] = v;
+                        best_i[m] = tok_id;
+                    }
+                }
+            }
+            barrier();
+        }
+    }
+
+    if (lid == 0u) {
+        for (uint m = 0u; m < pc.M; ++m) {
+            uint out_slot = m * pc.total_wgs + pc.wg_offset + wg;
+            p_val[out_slot] = best_v[m];
+            p_id[out_slot]  = best_i[m];
+        }
+    }
+}

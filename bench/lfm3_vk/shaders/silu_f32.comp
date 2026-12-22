@@ -1,0 +1,19 @@
+#version 450
+// G2: Ultra-lightweight FP32 SiLU(gate) * up -> mid_f32 (0.1 ms, paired with split q4_fp16_matvec).
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, binding = 0) readonly buffer InG { float G[]; };
+layout(std430, binding = 1) readonly buffer InU { float U[]; };
+layout(std430, binding = 2) writeonly buffer OutM { float M[]; };
+
+layout(push_constant) uniform Push { uint total; } pc;
+
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    if (i < pc.total) {
+        float g = G[i];
+        float e = exp(max(-abs(g), -87.33654475));
+        float sig = (g >= 0.0) ? (1.0 / (1.0 + e)) : (e / (1.0 + e));
+        M[i] = (g * sig) * U[i];
+    }
+}

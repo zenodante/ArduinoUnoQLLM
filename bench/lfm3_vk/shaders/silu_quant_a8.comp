@@ -1,0 +1,87 @@
+#version 450
+// G1/G2: SiLU(gate) * up followed immediately by BlockA8 quantization (32-element blocks).
+// Matches quant::neon::neon_silu_mul + quantize_a8_neon.
+// Dispatch: (FFN_DIM / 32, M, 1), local_size_x = 32.
+layout(local_size_x = 32, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, binding = 0) readonly buffer InGate {
+    float gate[];
+};
+layout(std430, binding = 1) readonly buffer InUp {
+    float up[];
+};
+layout(std430, binding = 2) writeonly buffer OutF32 {
+    float out_act[];   // optional debug dump when write_f32 != 0
+};
+layout(std430, binding = 3) writeonly buffer OutA8 {
+    uint out_a8[];
+};
+
+layout(push_constant) uniform Push {
+    uint K;          // 7680
+    uint M;          // 1..16
+    uint write_f32;  // 0 = skip FP32 writeback, 1 = write SiLU*Up FP32 for G1 check
+} pc;
+
+shared float s_abs[32];
+shared int   s_q[32];
+shared int   s_sum[32];
+
+float silu_mul(float g, float u) {
+    float neg_abs = -abs(g);
+    float e = exp(max(neg_abs, -87.33654475));
+    float sig = (g >= 0.0) ? (1.0 / (1.0 + e)) : (e / (1.0 + e));
+    return (g * sig) * u;
+}
+
+void main() {
+    uint blk = gl_WorkGroupID.x;
+    uint row = gl_WorkGroupID.y;
+    uint lid = gl_LocalInvocationID.x;
+
+    uint nb = pc.K >> 5;
+    uint idx = row * pc.K + blk * 32u + lid;
+    float v = silu_mul(gate[idx], up[idx]);
+    if (pc.write_f32 != 0u) {
+        out_act[idx] = v;
+    }
+
+    s_abs[lid] = abs(v);
+    barrier();
+    for (uint s = 16u; s > 0u; s >>= 1u) {
+        if (lid < s) s_abs[lid] = max(s_abs[lid], s_abs[lid + s]);
+        barrier();
+    }
+
+    float amax = s_abs[0];
+    uint dst_base = (row * nb + blk) * 10u;
+    if (amax == 0.0) {
+        if (lid < 10u) out_a8[dst_base + lid] = 0u;
+        return;
+    }
+
+    float scale = amax / 127.0;
+    float inv   = 127.0 / amax;
+    int qv = clamp(int(roundEven(v * inv)), -127, 127);
+
+    s_q[lid] = qv;
+    s_sum[lid] = qv;
+    barrier();
+    for (uint s = 16u; s > 0u; s >>= 1u) {
+        if (lid < s) s_sum[lid] += s_sum[lid + s];
+        barrier();
+    }
+
+    if (lid < 8u) {
+        uint j = lid * 4u;
+        uint b0 = uint(s_q[j + 0u]) & 0xFFu;
+        uint b1 = uint(s_q[j + 1u]) & 0xFFu;
+        uint b2 = uint(s_q[j + 2u]) & 0xFFu;
+        uint b3 = uint(s_q[j + 3u]) & 0xFFu;
+        out_a8[dst_base + lid] = b0 | (b1 << 8u) | (b2 << 16u) | (b3 << 24u);
+    } else if (lid == 8u) {
+        out_a8[dst_base + 8u] = floatBitsToUint(scale);
+    } else if (lid == 9u) {
+        out_a8[dst_base + 9u] = uint(s_sum[0] * 8);
+    }
+}

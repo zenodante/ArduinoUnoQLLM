@@ -1,0 +1,147 @@
+#version 450
+// G3: Direct Raw GGUF Q6_K Tied LM Head (210 B per 256 elems, 215.04 MB total).
+// Sliced into 2 slices of 64,000 rows = 107.52 MB (< 128 MiB maxStorageBufferRange).
+// Uses raw FP32 input x[M, K] directly (no A8 quantization error!).
+// Note: 210 B is NOT a multiple of 4 (210 = 105 uint16), so 2 blocks = 420 B = 105 uint32!
+// Since K=2048 = 8 blocks, every row is 8 * 210 = 1680 B = 420 uint32 (exact multiple of 4!).
+//
+// Dispatch: (slice_rows / rows_per_wg, 1, 1), local_size_x = 64 (8 blocks x 8 sub-groups of 32).
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, binding = 0) readonly buffer WeightsRaw {
+    uint W[]; // raw Q6_K bytes of slice packed as uint32
+};
+layout(std430, binding = 1) readonly buffer InF32 {
+    float X[]; // [M, K]
+};
+layout(std430, binding = 2) writeonly buffer OutPartialVal {
+    float p_val[];
+};
+layout(std430, binding = 3) writeonly buffer OutPartialId {
+    uint p_id[];
+};
+layout(std430, binding = 4) writeonly buffer OutLogits {
+    float logits[];
+};
+
+layout(push_constant) uniform Push {
+    uint slice_rows;   // 64000
+    uint row_offset;   // 0 or 64000
+    uint K;            // 2048
+    uint M;            // 1..4
+    uint rows_per_wg;  // e.g. 64
+    uint wg_offset;
+    uint total_wgs;
+    uint write_logits;
+} pc;
+
+shared float s_red[64][4];
+
+uint read_u8(uint byte_off) {
+    uint w = W[byte_off >> 2];
+    return (w >> ((byte_off & 3u) * 8u)) & 0xFFu;
+}
+
+int read_s8(uint byte_off) {
+    uint w = W[byte_off >> 2];
+    return bitfieldExtract(int(w), int((byte_off & 3u) * 8u), 8);
+}
+
+float read_f16(uint byte_off) {
+    uint lo = read_u8(byte_off);
+    uint hi = read_u8(byte_off + 1u);
+    return unpackHalf2x16(lo | (hi << 8u)).x;
+}
+
+// Exact Q6_K code for block starting at byte_base, element j in [0..255]:
+// Same math as q6_code_raw in src/kernels/neon/q4_0_common.hpp:
+//   half = j >> 7 (0 or 1), l = j & 127, q = l >> 5 (0..3), r = l & 31
+//   ql_byte = byte_base + half*64 + (q&1)*32 + r; low4 = (q>=2) ? (ql>>4) : (ql&0xF)
+//   qh_byte = byte_base + 128 + half*32 + r; hi2 = (qh >> (q*2)) & 3
+//   code = int(low4 | (hi2 << 4)) - 32
+int q6_code(uint bbase, uint j) {
+    uint half_i = j >> 7;
+    uint l      = j & 127u;
+    uint q      = l >> 5;
+    uint r      = l & 31u;
+    uint ql     = read_u8(bbase + half_i * 64u + (q & 1u) * 32u + r);
+    uint lo4    = (q >= 2u) ? (ql >> 4u) : (ql & 0xFu);
+    uint qh     = read_u8(bbase + 128u + half_i * 32u + r);
+    uint hi2    = (qh >> (q * 2u)) & 3u;
+    return int(lo4 | (hi2 << 4u)) - 32;
+}
+
+void main() {
+    uint wg  = gl_WorkGroupID.x;
+    uint lid = gl_LocalInvocationID.x; // 0..63
+
+    uint i256 = lid >> 3; // 0..7
+    uint grp  = lid & 7u; // 0..7 (32 elements per thread)
+    uint row_bytes = (pc.K >> 8) * 210u; // 1680 B for K=2048
+
+    float best_v[4];
+    uint  best_i[4];
+    for (uint m = 0u; m < 4u; ++m) {
+        best_v[m] = -3.402823466e+38;
+        best_i[m] = 0xFFFFFFFFu;
+    }
+
+    uint r_start = wg * pc.rows_per_wg;
+    uint r_end   = min(pc.slice_rows, r_start + pc.rows_per_wg);
+
+    // Preload 32 FP32 inputs for m=0..M-1? For M=1..4 that's 32*4 = 128 regs -> too many!
+    // Read X from L1/L2 cache on demand per sub-element (X is only 8 KiB * M = 8..32 KiB!).
+    uint k_base = i256 * 256u + grp * 32u;
+
+    for (uint row = r_start; row < r_end; ++row) {
+        uint bbase = row * row_bytes + i256 * 210u;
+        float d = read_f16(bbase + 208u);
+        float sc0 = d * float(read_s8(bbase + 192u + grp * 2u + 0u));
+        float sc1 = d * float(read_s8(bbase + 192u + grp * 2u + 1u));
+
+        float acc[4];
+        acc[0] = 0.0; acc[1] = 0.0; acc[2] = 0.0; acc[3] = 0.0;
+
+        for (uint l = 0u; l < 16u; ++l) {
+            float w = sc0 * float(q6_code(bbase, grp * 32u + l));
+            for (uint m = 0u; m < pc.M; ++m) {
+                acc[m] += w * X[m * pc.K + k_base + l];
+            }
+        }
+        for (uint l = 16u; l < 32u; ++l) {
+            float w = sc1 * float(q6_code(bbase, grp * 32u + l));
+            for (uint m = 0u; m < pc.M; ++m) {
+                acc[m] += w * X[m * pc.K + k_base + l];
+            }
+        }
+
+        for (uint m = 0u; m < pc.M; ++m) s_red[lid][m] = acc[m];
+        barrier();
+
+        for (uint s = 32u; s > 0u; s >>= 1u) {
+            if (lid < s) {
+                for (uint m = 0u; m < pc.M; ++m) s_red[lid][m] += s_red[lid + s][m];
+            }
+            barrier();
+        }
+
+        if (lid < pc.M) {
+            float v = s_red[0][lid];
+            uint tok_id = pc.row_offset + row;
+            if (pc.write_logits != 0u) {
+                logits[lid * pc.slice_rows + row] = v;
+            }
+            if (v > best_v[lid] || (v == best_v[lid] && tok_id < best_i[lid])) {
+                best_v[lid] = v;
+                best_i[lid] = tok_id;
+            }
+        }
+        barrier();
+    }
+
+    if (lid < pc.M) {
+        uint out_slot = lid * pc.total_wgs + pc.wg_offset + wg;
+        p_val[out_slot] = best_v[lid];
+        p_id[out_slot]  = best_i[lid];
+    }
+}

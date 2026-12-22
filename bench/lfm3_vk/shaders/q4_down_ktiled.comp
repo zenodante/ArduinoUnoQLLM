@@ -1,0 +1,139 @@
+#version 450
+// G1/G2: K-tiled Q4Super8 Down projection ([2048, 7680]).
+// Matches pack_q4_super8_ktiled_raw(rows=2048, k=7680, row_strip=64, k_tile=1536):
+//   panel_idx = ((strip * n_ktiles + kt) * groups_per_strip + g_in_strip) * sp_per_ktile + s
+// Dispatch: (rows/4, 1, (M + 3)/4), local_size_x = 64.
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, binding = 0) readonly buffer Weights {
+    uint W[];
+};
+layout(std430, binding = 1) readonly buffer ActA8 {
+    uint A[];
+};
+layout(std430, binding = 2) writeonly buffer OutF32 {
+    float Y[];
+};
+
+layout(push_constant) uniform Push {
+    uint rows;        // 2048
+    uint K;           // 7680
+    uint M;           // 1..16
+    uint row_strip;   // 64
+    uint k_tile;      // 1536
+} pc;
+
+shared float s_red[64][16];
+
+int dot4_u4_s8(uint w_nibbles, uint a_bytes) {
+    int a0 = bitfieldExtract(int(a_bytes), 0, 8);
+    int a1 = bitfieldExtract(int(a_bytes), 8, 8);
+    int a2 = bitfieldExtract(int(a_bytes), 16, 8);
+    int a3 = bitfieldExtract(int(a_bytes), 24, 8);
+    int w0 = int(w_nibbles & 0xFu);
+    int w1 = int((w_nibbles >> 8u) & 0xFu);
+    int w2 = int((w_nibbles >> 16u) & 0xFu);
+    int w3 = int((w_nibbles >> 24u) & 0xFu);
+    return w0 * a0 + w1 * a1 + w2 * a2 + w3 * a3;
+}
+
+void main() {
+    uint g_global = gl_WorkGroupID.x;        // 0 .. rows/4 - 1
+    uint m_base   = gl_WorkGroupID.z * 4u;
+    uint lid      = gl_LocalInvocationID.x;  // 0 .. 63
+
+    uint m_cnt = min(4u, pc.M - m_base);
+    uint nb    = pc.K >> 5;                  // 240 for K=7680
+
+    uint groups_per_strip = pc.row_strip >> 2; // 16
+    uint n_ktiles         = pc.K / pc.k_tile;  // 5
+    uint sp_per_ktile     = pc.k_tile >> 8;    // 6
+
+    uint strip      = g_global / groups_per_strip;
+    uint g_in_strip = g_global % groups_per_strip;
+
+    vec4 acc0 = vec4(0.0);
+    vec4 acc1 = vec4(0.0);
+    vec4 acc2 = vec4(0.0);
+    vec4 acc3 = vec4(0.0);
+
+    for (uint blk = lid; blk < nb; blk += 64u) {
+        uint sp_global = blk >> 3;
+        uint b         = blk & 7u;
+        uint kt        = sp_global / sp_per_ktile;
+        uint s         = sp_global % sp_per_ktile;
+        uint panel_idx = ((strip * n_ktiles + kt) * groups_per_strip + g_in_strip) * sp_per_ktile + s;
+        uint pbase     = panel_idx * 144u;
+
+        vec2 d01 = unpackHalf2x16(W[pbase + b * 2u + 0u]);
+        vec2 d23 = unpackHalf2x16(W[pbase + b * 2u + 1u]);
+        vec4 dw  = vec4(d01.x, d01.y, d23.x, d23.y);
+
+        uint wbase = pbase + 16u + b * 16u;
+        uvec4 wr0 = uvec4(W[wbase + 0u],  W[wbase + 1u],  W[wbase + 2u],  W[wbase + 3u]);
+        uvec4 wr1 = uvec4(W[wbase + 4u],  W[wbase + 5u],  W[wbase + 6u],  W[wbase + 7u]);
+        uvec4 wr2 = uvec4(W[wbase + 8u],  W[wbase + 9u],  W[wbase + 10u], W[wbase + 11u]);
+        uvec4 wr3 = uvec4(W[wbase + 12u], W[wbase + 13u], W[wbase + 14u], W[wbase + 15u]);
+
+        uvec4 wr0_hi = wr0 >> 4u;
+        uvec4 wr1_hi = wr1 >> 4u;
+        uvec4 wr2_hi = wr2 >> 4u;
+        uvec4 wr3_hi = wr3 >> 4u;
+
+        for (uint mi = 0u; mi < m_cnt; ++mi) {
+            uint abase = ((m_base + mi) * nb + blk) * 10u;
+            uint a0 = A[abase + 0u];
+            uint a1 = A[abase + 1u];
+            uint a2 = A[abase + 2u];
+            uint a3 = A[abase + 3u];
+            uint a4 = A[abase + 4u];
+            uint a5 = A[abase + 5u];
+            uint a6 = A[abase + 6u];
+            uint a7 = A[abase + 7u];
+            float da = uintBitsToFloat(A[abase + 8u]);
+            int sum8 = int(A[abase + 9u]);
+
+            int s0 = dot4_u4_s8(wr0.x, a0) + dot4_u4_s8(wr0.y, a1) + dot4_u4_s8(wr0.z, a2) + dot4_u4_s8(wr0.w, a3)
+                   + dot4_u4_s8(wr0_hi.x, a4) + dot4_u4_s8(wr0_hi.y, a5) + dot4_u4_s8(wr0_hi.z, a6) + dot4_u4_s8(wr0_hi.w, a7)
+                   - sum8;
+            int s1 = dot4_u4_s8(wr1.x, a0) + dot4_u4_s8(wr1.y, a1) + dot4_u4_s8(wr1.z, a2) + dot4_u4_s8(wr1.w, a3)
+                   + dot4_u4_s8(wr1_hi.x, a4) + dot4_u4_s8(wr1_hi.y, a5) + dot4_u4_s8(wr1_hi.z, a6) + dot4_u4_s8(wr1_hi.w, a7)
+                   - sum8;
+            int s2 = dot4_u4_s8(wr2.x, a0) + dot4_u4_s8(wr2.y, a1) + dot4_u4_s8(wr2.z, a2) + dot4_u4_s8(wr2.w, a3)
+                   + dot4_u4_s8(wr2_hi.x, a4) + dot4_u4_s8(wr2_hi.y, a5) + dot4_u4_s8(wr2_hi.z, a6) + dot4_u4_s8(wr2_hi.w, a7)
+                   - sum8;
+            int s3 = dot4_u4_s8(wr3.x, a0) + dot4_u4_s8(wr3.y, a1) + dot4_u4_s8(wr3.z, a2) + dot4_u4_s8(wr3.w, a3)
+                   + dot4_u4_s8(wr3_hi.x, a4) + dot4_u4_s8(wr3_hi.y, a5) + dot4_u4_s8(wr3_hi.z, a6) + dot4_u4_s8(wr3_hi.w, a7)
+                   - sum8;
+
+            vec4 sc = dw * da;
+            vec4 term = vec4(float(s0), float(s1), float(s2), float(s3)) * sc;
+            if (mi == 0u) acc0 += term;
+            else if (mi == 1u) acc1 += term;
+            else if (mi == 2u) acc2 += term;
+            else acc3 += term;
+        }
+    }
+
+    s_red[lid][0]  = acc0.x; s_red[lid][1]  = acc0.y; s_red[lid][2]  = acc0.z; s_red[lid][3]  = acc0.w;
+    s_red[lid][4]  = acc1.x; s_red[lid][5]  = acc1.y; s_red[lid][6]  = acc1.z; s_red[lid][7]  = acc1.w;
+    s_red[lid][8]  = acc2.x; s_red[lid][9]  = acc2.y; s_red[lid][10] = acc2.z; s_red[lid][11] = acc2.w;
+    s_red[lid][12] = acc3.x; s_red[lid][13] = acc3.y; s_red[lid][14] = acc3.z; s_red[lid][15] = acc3.w;
+    barrier();
+
+    uint nslots = m_cnt * 4u;
+    for (uint s = 32u; s > 0u; s >>= 1u) {
+        if (lid < s) {
+            for (uint k = 0u; k < nslots; ++k) {
+                s_red[lid][k] += s_red[lid + s][k];
+            }
+        }
+        barrier();
+    }
+
+    if (lid < nslots) {
+        uint mi = lid >> 2;
+        uint r  = lid & 3u;
+        Y[(m_base + mi) * pc.rows + g_global * 4u + r] = s_red[0][lid];
+    }
+}

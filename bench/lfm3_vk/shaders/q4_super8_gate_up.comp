@@ -1,0 +1,162 @@
+#version 450
+// G1/G2: Modular Q4Super8 Gate+Up projection (interleaved Gate/Up 4-row panels).
+// Layout: PackedQ4Super8 = 576 B = 144 uint32:
+//   words [0..15]   = uint16 d[8][4] (2 uint32 per block b=0..7: d01, d23)
+//   words [16..143] = uint8 w[8][4][16] (16 uint32 per block b: 4 uint32 per row r=0..3)
+// Interleaved order: group g in [0..rows/4):
+//   Gate panels: index (g*2 + 0) * n_sp + s   (s in 0..n_sp-1)
+//   Up   panels: index (g*2 + 1) * n_sp + s
+//
+// Each workgroup processes 1 4-row group (Gate or Up, selected by gl_WorkGroupID.y: 0=Gate, 1=Up)
+// across up to 4 input rows (m_tile = 1..4 starting at m_base = gl_WorkGroupID.z * 4).
+// 64 threads cover all 64 blocks of K=2048 (1 block of 32 elems per thread).
+// Weight nibbles are unpacked ONCE per thread and reused across all m in [0..m_cnt).
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, binding = 0) readonly buffer Weights {
+    uint W[];
+};
+layout(std430, binding = 1) readonly buffer ActA8 {
+    uint A[];
+};
+layout(std430, binding = 2) writeonly buffer OutGate {
+    float out_gate[];
+};
+layout(std430, binding = 3) writeonly buffer OutUp {
+    float out_up[];
+};
+// Optional debug buffer for G1 integer dot check on row 0 (disabled when debug_idot == 0)
+layout(std430, binding = 4) writeonly buffer DebugIdot {
+    int dbg_idot[];
+};
+
+layout(push_constant) uniform Push {
+    uint rows;        // 7680
+    uint K;           // 2048
+    uint M;           // 1..16
+    uint debug_idot;  // 0 = normal, 1 = dump first 4 rows x 64 blocks integer dots (Gate)
+} pc;
+
+shared float s_red[64][16]; // 64 threads * (4 M_tile * 4 rows) = 4096 B
+
+int dot4_u4_s8(uint w_nibbles, uint a_bytes) {
+    int a0 = bitfieldExtract(int(a_bytes), 0, 8);
+    int a1 = bitfieldExtract(int(a_bytes), 8, 8);
+    int a2 = bitfieldExtract(int(a_bytes), 16, 8);
+    int a3 = bitfieldExtract(int(a_bytes), 24, 8);
+    int w0 = int(w_nibbles & 0xFu);
+    int w1 = int((w_nibbles >> 8u) & 0xFu);
+    int w2 = int((w_nibbles >> 16u) & 0xFu);
+    int w3 = int((w_nibbles >> 24u) & 0xFu);
+    return w0 * a0 + w1 * a1 + w2 * a2 + w3 * a3;
+}
+
+void main() {
+    uint g      = gl_WorkGroupID.x;          // 0 .. rows/4 - 1
+    uint is_up  = gl_WorkGroupID.y;          // 0 = Gate, 1 = Up
+    uint m_base = gl_WorkGroupID.z * 4u;     // tile of up to 4 input rows
+    uint lid    = gl_LocalInvocationID.x;    // 0 .. 63
+
+    uint m_cnt = min(4u, pc.M - m_base);
+    uint nb    = pc.K >> 5;                  // 64 for K=2048
+    uint n_sp  = pc.K >> 8;                  // 8  for K=2048
+
+    uint panel_row_base = (g * 2u + is_up) * n_sp;
+
+    vec4 acc0 = vec4(0.0);
+    vec4 acc1 = vec4(0.0);
+    vec4 acc2 = vec4(0.0);
+    vec4 acc3 = vec4(0.0);
+
+    for (uint blk = lid; blk < nb; blk += 64u) {
+        uint sp = blk >> 3;
+        uint b  = blk & 7u;
+        uint pbase = (panel_row_base + sp) * 144u;
+
+        // FP16 scales for the 4 output rows in this block
+        vec2 d01 = unpackHalf2x16(W[pbase + b * 2u + 0u]);
+        vec2 d23 = unpackHalf2x16(W[pbase + b * 2u + 1u]);
+        vec4 dw  = vec4(d01.x, d01.y, d23.x, d23.y);
+
+        // Load 4 rows x 4 uint32 = 64 B of packed Q4 nibbles ONCE
+        uint wbase = pbase + 16u + b * 16u;
+        uvec4 wr0 = uvec4(W[wbase + 0u],  W[wbase + 1u],  W[wbase + 2u],  W[wbase + 3u]);
+        uvec4 wr1 = uvec4(W[wbase + 4u],  W[wbase + 5u],  W[wbase + 6u],  W[wbase + 7u]);
+        uvec4 wr2 = uvec4(W[wbase + 8u],  W[wbase + 9u],  W[wbase + 10u], W[wbase + 11u]);
+        uvec4 wr3 = uvec4(W[wbase + 12u], W[wbase + 13u], W[wbase + 14u], W[wbase + 15u]);
+
+        uvec4 wr0_hi = wr0 >> 4u;
+        uvec4 wr1_hi = wr1 >> 4u;
+        uvec4 wr2_hi = wr2 >> 4u;
+        uvec4 wr3_hi = wr3 >> 4u;
+
+        for (uint mi = 0u; mi < m_cnt; ++mi) {
+            uint abase = ((m_base + mi) * nb + blk) * 10u;
+            uint a0 = A[abase + 0u];
+            uint a1 = A[abase + 1u];
+            uint a2 = A[abase + 2u];
+            uint a3 = A[abase + 3u];
+            uint a4 = A[abase + 4u];
+            uint a5 = A[abase + 5u];
+            uint a6 = A[abase + 6u];
+            uint a7 = A[abase + 7u];
+            float da = uintBitsToFloat(A[abase + 8u]);
+            int sum8 = int(A[abase + 9u]);
+
+            int s0 = dot4_u4_s8(wr0.x, a0) + dot4_u4_s8(wr0.y, a1) + dot4_u4_s8(wr0.z, a2) + dot4_u4_s8(wr0.w, a3)
+                   + dot4_u4_s8(wr0_hi.x, a4) + dot4_u4_s8(wr0_hi.y, a5) + dot4_u4_s8(wr0_hi.z, a6) + dot4_u4_s8(wr0_hi.w, a7)
+                   - sum8;
+            int s1 = dot4_u4_s8(wr1.x, a0) + dot4_u4_s8(wr1.y, a1) + dot4_u4_s8(wr1.z, a2) + dot4_u4_s8(wr1.w, a3)
+                   + dot4_u4_s8(wr1_hi.x, a4) + dot4_u4_s8(wr1_hi.y, a5) + dot4_u4_s8(wr1_hi.z, a6) + dot4_u4_s8(wr1_hi.w, a7)
+                   - sum8;
+            int s2 = dot4_u4_s8(wr2.x, a0) + dot4_u4_s8(wr2.y, a1) + dot4_u4_s8(wr2.z, a2) + dot4_u4_s8(wr2.w, a3)
+                   + dot4_u4_s8(wr2_hi.x, a4) + dot4_u4_s8(wr2_hi.y, a5) + dot4_u4_s8(wr2_hi.z, a6) + dot4_u4_s8(wr2_hi.w, a7)
+                   - sum8;
+            int s3 = dot4_u4_s8(wr3.x, a0) + dot4_u4_s8(wr3.y, a1) + dot4_u4_s8(wr3.z, a2) + dot4_u4_s8(wr3.w, a3)
+                   + dot4_u4_s8(wr3_hi.x, a4) + dot4_u4_s8(wr3_hi.y, a5) + dot4_u4_s8(wr3_hi.z, a6) + dot4_u4_s8(wr3_hi.w, a7)
+                   - sum8;
+
+            if (pc.debug_idot != 0u && g == 0u && is_up == 0u && m_base == 0u && mi == 0u) {
+                dbg_idot[0u * nb + blk] = s0;
+                dbg_idot[1u * nb + blk] = s1;
+                dbg_idot[2u * nb + blk] = s2;
+                dbg_idot[3u * nb + blk] = s3;
+            }
+
+            vec4 sc = dw * da;
+            vec4 term = vec4(float(s0), float(s1), float(s2), float(s3)) * sc;
+            if (mi == 0u) acc0 += term;
+            else if (mi == 1u) acc1 += term;
+            else if (mi == 2u) acc2 += term;
+            else acc3 += term;
+        }
+    }
+
+    s_red[lid][0]  = acc0.x; s_red[lid][1]  = acc0.y; s_red[lid][2]  = acc0.z; s_red[lid][3]  = acc0.w;
+    s_red[lid][4]  = acc1.x; s_red[lid][5]  = acc1.y; s_red[lid][6]  = acc1.z; s_red[lid][7]  = acc1.w;
+    s_red[lid][8]  = acc2.x; s_red[lid][9]  = acc2.y; s_red[lid][10] = acc2.z; s_red[lid][11] = acc2.w;
+    s_red[lid][12] = acc3.x; s_red[lid][13] = acc3.y; s_red[lid][14] = acc3.z; s_red[lid][15] = acc3.w;
+    barrier();
+
+    // Reduce across 64 threads for active slots (4 * m_cnt)
+    uint nslots = m_cnt * 4u;
+    for (uint s = 32u; s > 0u; s >>= 1u) {
+        if (lid < s) {
+            for (uint k = 0u; k < nslots; ++k) {
+                s_red[lid][k] += s_red[lid + s][k];
+            }
+        }
+        barrier();
+    }
+
+    if (lid < nslots) {
+        uint mi = lid >> 2;
+        uint r  = lid & 3u;
+        uint out_idx = (m_base + mi) * pc.rows + g * 4u + r;
+        if (is_up == 0u) {
+            out_gate[out_idx] = s_red[0][lid];
+        } else {
+            out_up[out_idx] = s_red[0][lid];
+        }
+    }
+}

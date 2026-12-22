@@ -1,0 +1,35 @@
+#version 450
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+// G0/G2: Pure FP16 MAD throughput ceiling + FP16 Q4Super8 matvec test on Adreno 702
+// (exploiting Adreno a6xx_gen1_low 2x FP16 ALU rate and halved reg_size_vec4=48 register file!).
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, binding = 0) readonly buffer InBuf {
+    uint src[];
+};
+layout(std430, binding = 1) writeonly buffer OutBuf {
+    uint dst[];
+};
+
+layout(push_constant) uniform Push {
+    uint mode;   // 0 = pure FP16 MAD ceiling (4x f16vec4 ILP)
+    uint iters;
+} pc;
+
+void main() {
+    uint gid = gl_GlobalInvocationID.x;
+    f16vec4 a = f16vec4(1.001hf, 1.002hf, 0.999hf, 0.998hf);
+    f16vec4 b = f16vec4(0.999hf, 0.998hf, 1.001hf, 1.002hf);
+    f16vec4 c0 = f16vec4(float16_t(gid & 63u) * 0.001hf);
+    f16vec4 c1 = c0 + f16vec4(0.1hf);
+    f16vec4 c2 = c0 + f16vec4(0.2hf);
+    f16vec4 c3 = c0 + f16vec4(0.3hf);
+    for (uint i = 0u; i < pc.iters; ++i) {
+        c0 = a * c0 + b; c1 = a * c1 + b; c2 = a * c2 + b; c3 = a * c3 + b;
+        c0 = b * c0 + a; c1 = b * c1 + a; c2 = b * c2 + a; c3 = b * c3 + a;
+    }
+    f16vec4 s = c0 + c1 + c2 + c3;
+    if (gid < 1024u) {
+        dst[gid] = floatBitsToUint(float(s.x) + float(s.y) + float(s.z) + float(s.w));
+    }
+}

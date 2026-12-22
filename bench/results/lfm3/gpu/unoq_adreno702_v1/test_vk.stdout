@@ -1,0 +1,6 @@
+[PASS] 1. Missing Vulkan loader fails gracefully -> pure CPU fallback (dlopen(libvulkan) failed: /nonexistent/libvulkan_missing.so.99: cannot open shared object file: No such file or directory)
+[PASS] 2. Super8/BlockA8/PackedQ6_8 uint32 shader bit-layout & integer dot exact (0 diff)
+[PASS] 3. Oversize storage buffer binding rejected cleanly (> 134217728 B)
+[PASS] 4. Corrupt SPIR-V shader rejected cleanly without crash
+[PASS] 5. Live GPU (Turnip Adreno (TM) 702) RW + sentinel verification exact
+ALL_LFM3_VK_TESTS_PASS

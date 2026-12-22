@@ -1,0 +1,2 @@
+[G3] LM Head raw_q6k M=1: CPU(q6_8)= 32.96 ms | GPU(raw_f32)=2212.82 ms (p50=2214.11, ts=2192.57) | drop=-6614.0% top1_vs_a8_diff=0 [Gate >=15%: FAIL]
+[G3] LM Head raw_q6k M=2: CPU(q6_8)= 55.14 ms | GPU(raw_f32)=5575.74 ms (p50=5577.02, ts=5552.73) | drop=-10011.1% top1_vs_a8_diff=0 [Gate >=15%: FAIL]

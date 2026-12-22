@@ -1,0 +1,78 @@
+#version 450
+// G1/G2: Dynamic per-32-element symmetric A8 quantization matching quant::neon::quantize_a8_neon.
+// Input:  FP32 x[M, K] (K multiple of 32)
+// Output: BlockA8[M, K/32], each BlockA8 = 40 B = 10 uint32:
+//         words [0..7] = 32 signed int8 packed LE
+//         word  [8]    = floatBitsToUint(scale)
+//         word  [9]    = uint(sum8) where sum8 = 8 * sum(q[0..31])
+// Dispatch: (K / 32, M, 1), local_size_x = 32.
+layout(local_size_x = 32, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, binding = 0) readonly buffer InF32 {
+    float x[];
+};
+layout(std430, binding = 1) writeonly buffer OutA8 {
+    uint out_a8[];
+};
+
+layout(push_constant) uniform Push {
+    uint K;
+    uint M;
+} pc;
+
+shared float s_abs[32];
+shared int   s_q[32];
+shared int   s_sum[32];
+
+void main() {
+    uint blk = gl_WorkGroupID.x;
+    uint row = gl_WorkGroupID.y;
+    uint lid = gl_LocalInvocationID.x;
+
+    uint nb = pc.K >> 5;
+    float v = x[row * pc.K + blk * 32u + lid];
+    s_abs[lid] = abs(v);
+    barrier();
+
+    for (uint s = 16u; s > 0u; s >>= 1u) {
+        if (lid < s) s_abs[lid] = max(s_abs[lid], s_abs[lid + s]);
+        barrier();
+    }
+
+    float amax = s_abs[0];
+    uint dst_base = (row * nb + blk) * 10u;
+
+    if (amax == 0.0) {
+        if (lid < 10u) {
+            out_a8[dst_base + lid] = 0u;
+        }
+        return;
+    }
+
+    float scale = amax / 127.0;
+    float inv   = 127.0 / amax;
+    int qv = int(roundEven(v * inv));
+    qv = clamp(qv, -127, 127);
+
+    s_q[lid] = qv;
+    s_sum[lid] = qv;
+    barrier();
+
+    for (uint s = 16u; s > 0u; s >>= 1u) {
+        if (lid < s) s_sum[lid] += s_sum[lid + s];
+        barrier();
+    }
+
+    if (lid < 8u) {
+        uint idx = lid * 4u;
+        uint b0 = uint(s_q[idx + 0u]) & 0xFFu;
+        uint b1 = uint(s_q[idx + 1u]) & 0xFFu;
+        uint b2 = uint(s_q[idx + 2u]) & 0xFFu;
+        uint b3 = uint(s_q[idx + 3u]) & 0xFFu;
+        out_a8[dst_base + lid] = b0 | (b1 << 8u) | (b2 << 16u) | (b3 << 24u);
+    } else if (lid == 8u) {
+        out_a8[dst_base + 8u] = floatBitsToUint(scale);
+    } else if (lid == 9u) {
+        out_a8[dst_base + 9u] = uint(s_sum[0] * 8);
+    }
+}

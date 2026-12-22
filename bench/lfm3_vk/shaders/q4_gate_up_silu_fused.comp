@@ -1,0 +1,145 @@
+#version 450
+// G2: Fused Q4Super8 Gate + Up + SiLU + BlockA8 quantization (low-register 1-row-per-WG-Y).
+// Each workgroup processes 1 output BlockA8 (32 hidden channels = 8 consecutive 4-row groups)
+// for 1 input row (gl_WorkGroupID.y = m), keeping register count small to avoid GPU spill/hangcheck.
+// Dispatch: (rows/32, M, 1) = (240, M, 1), local_size_x = 64.
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, binding = 0) readonly buffer Weights {
+    uint W[];
+};
+layout(std430, binding = 1) readonly buffer ActA8 {
+    uint A[];
+};
+layout(std430, binding = 2) writeonly buffer OutA8 {
+    uint out_a8[];
+};
+
+layout(push_constant) uniform Push {
+    uint rows;   // 7680
+    uint K;      // 2048
+    uint M;      // 1..16
+} pc;
+
+shared float s_red[64][8]; // 64 * 8 * 4 = 2048 B
+shared float s_vals[32];
+shared int   s_q[32];
+
+int dot4_u4_s8(uint w_nibbles, uint a_bytes) {
+    int a0 = bitfieldExtract(int(a_bytes), 0, 8);
+    int a1 = bitfieldExtract(int(a_bytes), 8, 8);
+    int a2 = bitfieldExtract(int(a_bytes), 16, 8);
+    int a3 = bitfieldExtract(int(a_bytes), 24, 8);
+    int w0 = int(w_nibbles & 0xFu);
+    int w1 = int((w_nibbles >> 8u) & 0xFu);
+    int w2 = int((w_nibbles >> 16u) & 0xFu);
+    int w3 = int((w_nibbles >> 24u) & 0xFu);
+    return w0 * a0 + w1 * a1 + w2 * a2 + w3 * a3;
+}
+
+float silu_mul(float g, float u) {
+    float neg_abs = -abs(g);
+    float e = exp(max(neg_abs, -87.33654475));
+    float sig = (g >= 0.0) ? (1.0 / (1.0 + e)) : (e / (1.0 + e));
+    return (g * sig) * u;
+}
+
+void main() {
+    uint out_blk = gl_WorkGroupID.x;         // 0 .. rows/32 - 1 (0..239)
+    uint m       = gl_WorkGroupID.y;         // 0 .. M - 1
+    uint lid     = gl_LocalInvocationID.x;   // 0 .. 63
+
+    uint nb_in  = pc.K >> 5;                 // 64
+    uint n_sp   = pc.K >> 8;                 // 8
+    uint nb_out = pc.rows >> 5;              // 240
+
+    uint abase = (m * nb_in + lid) * 10u;
+    uint a_lo0 = A[abase + 0u];
+    uint a_lo1 = A[abase + 1u];
+    uint a_lo2 = A[abase + 2u];
+    uint a_lo3 = A[abase + 3u];
+    uint a_hi0 = A[abase + 4u];
+    uint a_hi1 = A[abase + 5u];
+    uint a_hi2 = A[abase + 6u];
+    uint a_hi3 = A[abase + 7u];
+    float a_da = uintBitsToFloat(A[abase + 8u]);
+    int a_sum8 = int(A[abase + 9u]);
+
+    uint sp = lid >> 3;
+    uint b  = lid & 7u;
+
+    for (uint sub = 0u; sub < 8u; ++sub) {
+        uint g = out_blk * 8u + sub;
+
+        for (uint is_up = 0u; is_up < 2u; ++is_up) {
+            uint pbase = ((g * 2u + is_up) * n_sp + sp) * 144u;
+            vec2 d01 = unpackHalf2x16(W[pbase + b * 2u + 0u]);
+            vec2 d23 = unpackHalf2x16(W[pbase + b * 2u + 1u]);
+            vec4 sc  = vec4(d01.x, d01.y, d23.x, d23.y) * a_da;
+
+            uint wbase = pbase + 16u + b * 16u;
+            for (uint r = 0u; r < 4u; ++r) {
+                uint w0 = W[wbase + r * 4u + 0u];
+                uint w1 = W[wbase + r * 4u + 1u];
+                uint w2 = W[wbase + r * 4u + 2u];
+                uint w3 = W[wbase + r * 4u + 3u];
+                int s = dot4_u4_s8(w0, a_lo0) + dot4_u4_s8(w1, a_lo1) + dot4_u4_s8(w2, a_lo2) + dot4_u4_s8(w3, a_lo3)
+                      + dot4_u4_s8(w0 >> 4u, a_hi0) + dot4_u4_s8(w1 >> 4u, a_hi1) + dot4_u4_s8(w2 >> 4u, a_hi2) + dot4_u4_s8(w3 >> 4u, a_hi3)
+                      - a_sum8;
+                s_red[lid][is_up * 4u + r] = float(s) * sc[r];
+            }
+        }
+        barrier();
+
+        for (uint s = 32u; s > 0u; s >>= 1u) {
+            if (lid < s) {
+                for (uint k = 0u; k < 8u; ++k) {
+                    s_red[lid][k] += s_red[lid + s][k];
+                }
+            }
+            barrier();
+        }
+
+        if (lid < 4u) {
+            s_vals[sub * 4u + lid] = silu_mul(s_red[0][lid], s_red[0][4u + lid]);
+        }
+        barrier();
+    }
+
+    if (lid < 32u) s_red[lid][0] = abs(s_vals[lid]);
+    barrier();
+    for (uint s = 16u; s > 0u; s >>= 1u) {
+        if (lid < s) s_red[lid][0] = max(s_red[lid][0], s_red[lid + s][0]);
+        barrier();
+    }
+    float amax = s_red[0][0];
+    uint dst_base = (m * nb_out + out_blk) * 10u;
+    if (amax == 0.0) {
+        if (lid < 10u) out_a8[dst_base + lid] = 0u;
+        return;
+    }
+    float scale = amax / 127.0;
+    float inv   = 127.0 / amax;
+    if (lid < 32u) {
+        int qv = clamp(int(roundEven(s_vals[lid] * inv)), -127, 127);
+        s_q[lid] = qv;
+        s_red[lid][1] = float(qv);
+    }
+    barrier();
+    for (uint s = 16u; s > 0u; s >>= 1u) {
+        if (lid < s) s_red[lid][1] += s_red[lid + s][1];
+        barrier();
+    }
+    if (lid < 8u) {
+        uint j = lid * 4u;
+        uint b0 = uint(s_q[j + 0u]) & 0xFFu;
+        uint b1 = uint(s_q[j + 1u]) & 0xFFu;
+        uint b2 = uint(s_q[j + 2u]) & 0xFFu;
+        uint b3 = uint(s_q[j + 3u]) & 0xFFu;
+        out_a8[dst_base + lid] = b0 | (b1 << 8u) | (b2 << 16u) | (b3 << 24u);
+    } else if (lid == 8u) {
+        out_a8[dst_base + 8u] = floatBitsToUint(scale);
+    } else if (lid == 9u) {
+        out_a8[dst_base + 9u] = uint(int(s_red[0][1]) * 8);
+    }
+}

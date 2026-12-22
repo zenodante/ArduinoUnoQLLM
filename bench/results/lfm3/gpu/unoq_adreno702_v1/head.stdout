@@ -1,0 +1,8 @@
+[G3] LM Head q6_8 M=1: CPU mean= 34.24 ms (p50= 34.13) | GPU mean=677.45 ms (p50=678.21, ts=666.77) | drop=-1878.8% diffs=0 [Gate >=15%: FAIL]
+[G3] LM Head q6_8 M=2: CPU mean= 59.15 ms (p50= 55.61) | GPU mean=1139.09 ms (p50=1138.08, ts=1126.81) | drop=-1825.7% diffs=0 [Gate >=15%: FAIL]
+[G3] LM Head q6_8 M=3: CPU mean= 66.76 ms (p50= 66.79) | GPU mean=1637.38 ms (p50=1639.66, ts=1622.64) | drop=-2352.7% diffs=0 [Gate >=15%: FAIL]
+[G3] LM Head q6_8 M=4: CPU mean= 93.38 ms (p50= 82.89) | GPU mean=2094.13 ms (p50=2094.04, ts=2079.61) | drop=-2142.7% diffs=0 [Gate >=15%: FAIL]
+[G3] LM Head raw_q6k M=1: CPU(q6_8)= 32.23 ms | GPU(raw_f32)=  0.10 ms (p50=  0.10, ts= -1.00) | drop=+99.7% top1_vs_a8_diff=0
+[G3] LM Head raw_q6k M=2: CPU(q6_8)= 50.59 ms | GPU(raw_f32)=  0.12 ms (p50=  0.12, ts= -1.00) | drop=+99.8% top1_vs_a8_diff=0
+[G3] LM Head raw_q6k M=3: CPU(q6_8)= 65.70 ms | GPU(raw_f32)=  0.13 ms (p50=  0.13, ts= -1.00) | drop=+99.8% top1_vs_a8_diff=0
+[G3] LM Head raw_q6k M=4: CPU(q6_8)= 82.59 ms | GPU(raw_f32)=  0.19 ms (p50=  0.17, ts= -1.00) | drop=+99.8% top1_vs_a8_diff=0

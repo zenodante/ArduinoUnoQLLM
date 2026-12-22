@@ -251,6 +251,7 @@ curl -fL -C - -o LFM3-1.7B-QAD-Q4_0.gguf \
 - [docs/benchmark-report.md](docs/benchmark-report.md) — Gemma 4 E2B UNO Q hardware measurements, `v3` FFN split, accuracy gates, and soak logs
 - [docs/minicpm5-benchmark-report.md](docs/minicpm5-benchmark-report.md) — MiniCPM5-2B UNO Q hardware measurements, Cortex-A53 Q4_K/Q6_K tuning, 1K–32K KV sweep, and head-to-head comparison with Gemma 4 E2B
 - [docs/lfm3-v2-plan.md](docs/lfm3-v2-plan.md) — LFM3 state checks, fixed-prefix verification benchmarks and next optimization steps
+- [docs/lfm3-gpu-validation-plan.md](docs/lfm3-gpu-validation-plan.md) — Proposed Adreno 702 Vulkan experiments, CPU comparisons and criteria for optional GPU acceleration
 - [docs/lfm3-benchmark-report.md](docs/lfm3-benchmark-report.md) — LFM3-1.7B host & UNO Q hardware measurements (**7.05–7.26 tok/s** single-step, **8.63 tok/s** copy-task lookup), P0 state fixes, Cortex-A53 `BlockA8Pair` pipelined NEON kernel, `M=2..4` & `P=2048` benchmarks, and verification matrix
 - `src/e2b/` — Gemma 4 E2B engine (`model_view.*`, `text.*`, `session.*`, `forward.*`, `assistant.*`, `vision.*`, `c_api.*`)
 - `src/minicpm5/` — MiniCPM5-2B engine (`model_view.*`, `text.*`, `session.*`, `forward.*`, `c_api.*`)

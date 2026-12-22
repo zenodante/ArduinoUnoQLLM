@@ -1,0 +1,21 @@
+[G2] Packing & uploading 1 FFN layer(s) (25.31 MiB total)...
+[G2] Ready in 116.2 ms (CPU cached + GPU device-local weights)
+
+[G2] === M= 1 (1 layers rotated, n=10) ===
+  CPU NEON (4T)  : mean= 6.143 ms  p50= 7.055  p95= 8.105  (24L=147.44 ms)
+  GPU FP16-Split : mean=312.503 ms  p50=311.590  p95=320.454  gpu_ts=309.901  (24L=7500.07 ms, vs_fp32_rel=3.36e-03)
+  Speedup (GPU vs CPU): 0.02x  [Gate <=2.6 ms: FAIL]
+
+[G2] === M= 2 (1 layers rotated, n=10) ===
+  CPU NEON (4T)  : mean= 8.448 ms  p50= 8.864  p95=14.146  (24L=202.74 ms)
+  GPU FP16-Split : mean=601.664 ms  p50=599.889  p95=608.963  gpu_ts=599.427  (24L=14439.94 ms, vs_fp32_rel=2.93e-03)
+  Speedup (GPU vs CPU): 0.01x  [Gate <=3.3 ms: FAIL]
+
+[G2] === M= 4 (1 layers rotated, n=10) ===
+  CPU NEON (4T)  : mean=16.227 ms  p50=16.623  p95=28.233  (24L=389.46 ms)
+  GPU FP16-Split : mean=1189.622 ms  p50=1185.035  p95=1209.295  gpu_ts=1186.991  (24L=28550.93 ms, vs_fp32_rel=3.02e-03)
+  Speedup (GPU vs CPU): 0.01x  [Gate <=7.0 ms: FAIL]
+
+[G2] === M= 8 (1 layers rotated, n=10) ===
+  CPU NEON (4T)  : mean=20.322 ms  p50=20.316  p95=20.728  (24L=487.72 ms)
+  GPU FP16-Split : FAILED (VK_ERROR_DEVICE_LOST / DRM hangcheck timeout)

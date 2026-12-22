@@ -1,0 +1,109 @@
+#version 450
+// G2 128-bit Coalesced uvec4 FP32-MAD K-tiled Q4Super8 Down projection ([2048, 7680]).
+// 32 consecutive threads load 32 consecutive uvec4 = 512 B per super-panel; 64 threads handle 2 super-panels/iter!
+// Factored math: (dot(u4, x) - 8.0 * sum(x)) * dw.
+// Dispatch: (rows / 4, (M + 3) / 4, 1) = (512, M_tiles, 1), local_size_x = 64.
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, binding = 0) readonly buffer WeightsV4 {
+    uvec4 W4[];
+};
+layout(std430, binding = 1) readonly buffer InF32V4 {
+    vec4 X4[]; // [M, K/4]
+};
+layout(std430, binding = 2) writeonly buffer OutF32 {
+    float Y[]; // [M, rows]
+};
+
+layout(push_constant) uniform Push {
+    uint rows;       // 2048
+    uint K;          // 7680
+    uint M;          // 1..16
+    uint row_strip;  // 64
+    uint k_tile;     // 1536
+} pc;
+
+shared float s_r[4][16];
+
+float load_scale(uint p_v4, uint b, uint r) {
+    uvec4 dv = W4[p_v4 + (b >> 1)];
+    uint pair_idx = (b & 1u) * 2u + (r >> 1);
+    uint u = (pair_idx == 0u) ? dv.x : ((pair_idx == 1u) ? dv.y : ((pair_idx == 2u) ? dv.z : dv.w));
+    vec2 f = unpackHalf2x16(u);
+    return ((r & 1u) == 0u) ? f.x : f.y;
+}
+
+float dot32_u4_f32(uvec4 w, vec4 x0, vec4 x1, vec4 x2, vec4 x3, vec4 x4, vec4 x5, vec4 x6, vec4 x7) {
+    float s = 0.0;
+    s += dot(vec4(float(w.x & 0xFu), float((w.x >> 8u) & 0xFu), float((w.x >> 16u) & 0xFu), float((w.x >> 24u) & 0xFu)), x0);
+    s += dot(vec4(float((w.x >> 4u) & 0xFu), float((w.x >> 12u) & 0xFu), float((w.x >> 20u) & 0xFu), float((w.x >> 28u) & 0xFu)), x4);
+    s += dot(vec4(float(w.y & 0xFu), float((w.y >> 8u) & 0xFu), float((w.y >> 16u) & 0xFu), float((w.y >> 24u) & 0xFu)), x1);
+    s += dot(vec4(float((w.y >> 4u) & 0xFu), float((w.y >> 12u) & 0xFu), float((w.y >> 20u) & 0xFu), float((w.y >> 28u) & 0xFu)), x5);
+    s += dot(vec4(float(w.z & 0xFu), float((w.z >> 8u) & 0xFu), float((w.z >> 16u) & 0xFu), float((w.z >> 24u) & 0xFu)), x2);
+    s += dot(vec4(float((w.z >> 4u) & 0xFu), float((w.z >> 12u) & 0xFu), float((w.z >> 20u) & 0xFu), float((w.z >> 28u) & 0xFu)), x6);
+    s += dot(vec4(float(w.w & 0xFu), float((w.w >> 8u) & 0xFu), float((w.w >> 16u) & 0xFu), float((w.w >> 24u) & 0xFu)), x3);
+    s += dot(vec4(float((w.w >> 4u) & 0xFu), float((w.w >> 12u) & 0xFu), float((w.w >> 20u) & 0xFu), float((w.w >> 28u) & 0xFu)), x7);
+    return s;
+}
+
+void main() {
+    uint g_global = gl_WorkGroupID.x;        // 0 .. 511
+    uint m_base   = gl_WorkGroupID.y * 4u;
+    uint lid      = gl_LocalInvocationID.x;  // 0 .. 63
+
+    uint m_cnt            = min(4u, pc.M - m_base);
+    uint sub_sp           = lid >> 5;        // 0 or 1
+    uint lane32           = lid & 31u;       // 0 .. 31
+    uint b                = lane32 >> 2;     // 0 .. 7
+    uint r                = lane32 & 3u;     // 0 .. 3
+    uint k16              = (sub_sp << 3) | b;
+    uint stride_v4        = pc.K >> 2;       // 1920
+    uint groups_per_strip = pc.row_strip >> 2; // 16
+    uint n_ktiles         = pc.K / pc.k_tile;  // 5
+    uint sp_per_ktile     = pc.k_tile >> 8;    // 6 (even!)
+
+    uint strip      = g_global / groups_per_strip;
+    uint g_in_strip = g_global % groups_per_strip;
+
+    float a0 = 0.0, a1 = 0.0, a2 = 0.0, a3 = 0.0;
+
+    for (uint kt = 0u; kt < n_ktiles; ++kt) {
+        uint panel_base = ((strip * n_ktiles + kt) * groups_per_strip + g_in_strip) * sp_per_ktile;
+        uint sp_off = kt * sp_per_ktile;
+        for (uint s0 = 0u; s0 < sp_per_ktile; s0 += 2u) {
+            uint s = s0 + sub_sp;
+            uint p_v4 = (panel_base + s) * 36u;
+            uint sp_global = sp_off + s;
+
+            uvec4 wd = W4[p_v4 + 4u + lane32];
+            float dw = load_scale(p_v4, b, r);
+            uint xb0 = m_base * stride_v4 + (sp_global * 8u + b) * 8u;
+
+            for (uint mi = 0u; mi < m_cnt; ++mi) {
+                uint xb = xb0 + mi * stride_v4;
+                vec4 x0 = X4[xb + 0u]; vec4 x1 = X4[xb + 1u]; vec4 x2 = X4[xb + 2u]; vec4 x3 = X4[xb + 3u];
+                vec4 x4 = X4[xb + 4u]; vec4 x5 = X4[xb + 5u]; vec4 x6 = X4[xb + 6u]; vec4 x7 = X4[xb + 7u];
+                vec4 sxv = (x0 + x1) + (x2 + x3) + (x4 + x5) + (x6 + x7);
+                float bias8 = 8.0 * (sxv.x + sxv.y + sxv.z + sxv.w);
+                float v = (dot32_u4_f32(wd, x0, x1, x2, x3, x4, x5, x6, x7) - bias8) * dw;
+                if (mi == 0u)      a0 += v;
+                else if (mi == 1u) a1 += v;
+                else if (mi == 2u) a2 += v;
+                else               a3 += v;
+            }
+        }
+    }
+
+    for (uint mi = 0u; mi < m_cnt; ++mi) {
+        s_r[r][k16] = (mi == 0u) ? a0 : ((mi == 1u) ? a1 : ((mi == 2u) ? a2 : a3));
+        barrier();
+        for (uint s = 8u; s > 0u; s >>= 1u) {
+            if (k16 < s) s_r[r][k16] += s_r[r][k16 + s];
+            barrier();
+        }
+        if (k16 == 0u) {
+            Y[(m_base + mi) * pc.rows + g_global * 4u + r] = s_r[r][0];
+        }
+        barrier();
+    }
+}

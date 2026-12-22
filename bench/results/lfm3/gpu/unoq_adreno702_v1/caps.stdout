@@ -1,0 +1,29 @@
+=== Vulkan Device Capabilities ===
+loader_available : true
+hardware_gpu     : true
+  GPU0: Turnip Adreno (TM) 702 [INTEGRATED_GPU, vendor=0x5143, dev=0x07000200, api=1.0.354]
+  GPU1: llvmpipe (LLVM 19.1.7, 128 bits) [CPU, vendor=0x10005, dev=0x00000000, api=1.4.354]
+selected_device  : Turnip Adreno (TM) 702 (INTEGRATED_GPU)
+vendor/device    : 0x5143 / 0x7000200
+api_version      : instance=1.4.309 device=1.0.354
+driver_version   : 109056006
+compute_queue    : family=0 timestamp_bits=48 period_ns=52.0833
+limits           : maxStorageBufferRange=134217728 (128 MiB) maxSharedMem=16384 maxWGInv=512 maxWGSize=(512,512,64) maxPush=256 nonCoherentAtom=64
+optional_exts    : 16bit_storage=1 fp16_int8=1 int_dot=1
+  heap[0]: 1833.84 MiB flags=0x1
+  memType[0]: heap=0 flags=0x7
+  memType[1]: heap=0 flags=0xb
+  memType[2]: heap=0 flags=0x11
+[G0] 100x RW+Sentinel verify: PASS (fails=0) host_p50=0.083 ms gpu_p50=0.029 ms (in_coherent=1 out_cached=1)
+[G0] empty_submit      : host mean=0.067 p50=0.065 p95=0.077 ms | gpu p50=0.000 ms
+[G0] min_noop_dispatch : host mean=0.072 p50=0.070 p95=0.100 ms | gpu p50=0.003 ms
+[G0] io_8KiB_M1        : host mean=0.092 p50=0.085 p95=0.136 ms | gpu p50=0.016 ms
+[G0] io_32KiB_M4       : host mean=0.120 p50=0.115 p95=0.142 ms | gpu p50=0.044 ms
+[G0] BW 64MiB CPU(4T) solo : p50=8.49 GB/s (mean=8.35)
+[G0] BW 64MiB GPU solo     : host_p50=2.13 GB/s | gpu_ts_p50=2.20 GB/s (cksum=0xf8000000)
+[G0] BW 64MiB SIMULTANEOUS : CPU=7.63 GB/s + GPU=2.16 GB/s (total=9.79 GB/s)
+[G0] Pure FP32 MAD ceiling (4x ILP): p50=484.80 ms -> 8.86 GFLOPS (4.295 GFLOPs)
+[G0] Pure FP16 MAD ceiling (4x ILP): p50=245.90 ms -> 17.47 GFLOPS (4.295 GFLOPs)
+[G0] BW 64MiB GPU 4x-unroll (mt0): host=4.28 GB/s | gpu_ts=4.53 GB/s
+[G0] BW 64MiB GPU 4x-unroll (mt1): host=4.44 GB/s | gpu_ts=4.70 GB/s
+[G0] PASS

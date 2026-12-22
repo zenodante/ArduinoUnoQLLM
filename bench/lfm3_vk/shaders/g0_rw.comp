@@ -1,0 +1,104 @@
+#version 450
+// G0: Device read/write verification + streaming DRAM bandwidth microbenchmark.
+// Vulkan 1.0 portable (32-bit uint storage buffers, no extensions).
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, binding = 0) readonly buffer InBuf {
+    uint src[];
+};
+layout(std430, binding = 1) writeonly buffer OutBuf {
+    uint dst[];
+};
+layout(std430, binding = 2) readonly buffer InVec4 {
+    uvec4 src4[];
+};
+
+layout(push_constant) uniform Push {
+    uint mode;      // 0 = transform verify
+                    // 1 = streaming uint read + XOR checksum
+                    // 2 = minimal noop touch
+                    // 3 = coalesced uvec4 streaming read + checksum
+    uint count;     // number of uint32 (mode 0/1) or uvec4 (mode 3)
+    uint offset;
+    uint iters;
+} pc;
+
+shared uint s_xor[64];
+
+void main() {
+    uint gid = gl_GlobalInvocationID.x;
+    uint lid = gl_LocalInvocationID.x;
+    uint wg  = gl_WorkGroupID.x;
+
+    if (pc.mode == 2u) {
+        if (gid == 0u) {
+            dst[pc.offset] = src[pc.offset] + 1u;
+        }
+        return;
+    }
+
+    if (pc.mode == 0u) {
+        if (gid < pc.count) {
+            uint idx = pc.offset + gid;
+            dst[idx] = (src[idx] ^ 0xA5A55A5Au) + gid * 2654435761u;
+        }
+        return;
+    }
+
+    uint total_threads = gl_NumWorkGroups.x * 64u;
+    uint acc = 0u;
+    if (pc.mode == 4u) {
+        // Pure FP32 MAD peak throughput test (regular a*c+b -> native 1-cycle mad.f32, 4x ILP)
+        vec4 a = vec4(1.0001, 1.0002, 1.0003, 1.0004);
+        vec4 b = vec4(0.9999, 0.9998, 0.9997, 0.9996);
+        vec4 c0 = vec4(float(gid & 255u) * 1e-4);
+        vec4 c1 = c0 + 0.1;
+        vec4 c2 = c0 + 0.2;
+        vec4 c3 = c0 + 0.3;
+        for (uint i = 0u; i < pc.iters; ++i) {
+            c0 = a * c0 + b; c1 = a * c1 + b; c2 = a * c2 + b; c3 = a * c3 + b;
+            c0 = b * c0 + a; c1 = b * c1 + a; c2 = b * c2 + a; c3 = b * c3 + a;
+        }
+        vec4 s = c0 + c1 + c2 + c3;
+        acc = floatBitsToUint(s.x + s.y + s.z + s.w);
+    } else if (pc.mode == 5u) {
+        // 4x unrolled coalesced uvec4 streaming read (max memory-level parallelism!)
+        uint stride = total_threads;
+        for (uint rep = 0u; rep < pc.iters; ++rep) {
+            for (uint i = gid; i + 3u * stride < pc.count; i += 4u * stride) {
+                uvec4 v0 = src4[i];
+                uvec4 v1 = src4[i + stride];
+                uvec4 v2 = src4[i + 2u * stride];
+                uvec4 v3 = src4[i + 3u * stride];
+                uvec4 s = (v0 ^ v1) + (v2 ^ v3);
+                acc ^= (s.x + s.y) ^ (s.z + s.w);
+            }
+        }
+    } else if (pc.mode == 3u) {
+        for (uint rep = 0u; rep < pc.iters; ++rep) {
+            for (uint i = gid; i < pc.count; i += total_threads) {
+                uvec4 v = src4[i];
+                acc ^= (v.x + v.y) ^ (v.z + v.w);
+            }
+        }
+    } else {
+        for (uint rep = 0u; rep < pc.iters; ++rep) {
+            for (uint i = gid * 4u; i + 3u < pc.count; i += total_threads * 4u) {
+                uint v0 = src[i + 0u];
+                uint v1 = src[i + 1u];
+                uint v2 = src[i + 2u];
+                uint v3 = src[i + 3u];
+                acc ^= (v0 + v1) ^ (v2 + v3);
+            }
+        }
+    }
+    s_xor[lid] = acc;
+    barrier();
+    for (uint s = 32u; s > 0u; s >>= 1u) {
+        if (lid < s) s_xor[lid] ^= s_xor[lid + s];
+        barrier();
+    }
+    if (lid == 0u) {
+        dst[wg] = s_xor[0];
+    }
+}

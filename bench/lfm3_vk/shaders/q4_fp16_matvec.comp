@@ -1,0 +1,123 @@
+#version 450
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+// G2 Ultra-lean FP16-ALU Q4Super8 Matvec (works for Gate, Up, and K-tiled Down!).
+// Uses half-precision (f16vec4) nibbles & activations inside the K-loop (2x ALU rate, HALF register file
+// on Adreno 702's halved reg_size_vec4=48!), with FP32 outer block accumulation!
+// 100% unit-stride 128-bit uvec4 coalesced weight reads: 32 threads load 32 contiguous uvec4 = 512 B!
+// Each WG processes 4 output rows (r=0..3) across M_tile <= 4 input rows.
+//   mode 0: Gate+Up interleaved (is_up = gl_WorkGroupID.z in 0..1), writes Gate/Up or fused SiLU
+//   mode 1: K-tiled Down (row_strip, k_tile)
+// Dispatch: (rows/4, (M + 3)/4, mode==0 ? 2 : 1), local_size_x = 64.
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, binding = 0) readonly buffer WeightsV4 {
+    uvec4 W4[];
+};
+layout(std430, binding = 1) readonly buffer InF32V4 {
+    vec4 X4[]; // [M, K/4]
+};
+layout(std430, binding = 2) writeonly buffer OutF32 {
+    float Y[]; // [M, rows] (or Gate when is_up=0)
+};
+layout(std430, binding = 3) writeonly buffer OutF32Up {
+    float Y_up[]; // [M, rows] (used when mode==0 && is_up==1)
+};
+
+layout(push_constant) uniform Push {
+    uint rows;       // 7680 (mode 0) or 2048 (mode 1)
+    uint K;          // 2048 (mode 0) or 7680 (mode 1)
+    uint M;          // 1..16
+    uint mode;       // 0 = Gate/Up interleaved, 1 = K-tiled Down
+    uint row_strip;  // 64
+    uint k_tile;     // 1536
+} pc;
+
+shared float s_r[4][16];
+
+float16_t load_scale_f16(uint p_v4, uint b, uint r) {
+    uvec4 dv = W4[p_v4 + (b >> 1)];
+    uint pair_idx = (b & 1u) * 2u + (r >> 1);
+    uint u = (pair_idx == 0u) ? dv.x : ((pair_idx == 1u) ? dv.y : ((pair_idx == 2u) ? dv.z : dv.w));
+    vec2 f = unpackHalf2x16(u);
+    return float16_t(((r & 1u) == 0u) ? f.x : f.y);
+}
+
+float16_t dot8_u4_f16(uint w, f16vec4 xl, f16vec4 xh) {
+    f16vec4 wl = f16vec4(float16_t(w & 0xFu), float16_t((w >> 8u) & 0xFu),
+                         float16_t((w >> 16u) & 0xFu), float16_t((w >> 24u) & 0xFu));
+    f16vec4 wh = f16vec4(float16_t((w >> 4u) & 0xFu), float16_t((w >> 12u) & 0xFu),
+                         float16_t((w >> 20u) & 0xFu), float16_t((w >> 28u) & 0xFu));
+    return dot(wl, xl) + dot(wh, xh);
+}
+
+void main() {
+    uint g      = gl_WorkGroupID.x;
+    uint m_base = gl_WorkGroupID.y * 4u;
+    uint is_up  = gl_WorkGroupID.z; // 0 or 1 (mode 0), 0 (mode 1)
+    uint lid    = gl_LocalInvocationID.x;
+
+    uint m_cnt     = min(4u, pc.M - m_base);
+    uint sub_sp    = lid >> 5;          // 0 or 1
+    uint lane32    = lid & 31u;         // 0..31
+    uint b         = lane32 >> 2;       // 0..7
+    uint r         = lane32 & 3u;       // 0..3
+    uint k16       = (sub_sp << 3) | b; // 0..15
+    uint stride_v4 = pc.K >> 2;
+    uint n_sp      = pc.K >> 8;
+
+    float a0 = 0.0, a1 = 0.0, a2 = 0.0, a3 = 0.0;
+
+    uint groups_per_strip = pc.row_strip >> 2;
+    uint n_ktiles         = (pc.mode == 1u) ? (pc.K / pc.k_tile) : 1u;
+    uint sp_per_ktile     = (pc.mode == 1u) ? (pc.k_tile >> 8) : n_sp;
+    uint strip            = (pc.mode == 1u) ? (g / groups_per_strip) : 0u;
+    uint g_in_strip       = (pc.mode == 1u) ? (g % groups_per_strip) : 0u;
+    uint gu_base          = (g * 2u + is_up) * n_sp;
+
+    for (uint kt = 0u; kt < n_ktiles; ++kt) {
+        uint dn_base = ((strip * n_ktiles + kt) * groups_per_strip + g_in_strip) * sp_per_ktile;
+        uint sp_off = kt * sp_per_ktile;
+        for (uint s0 = 0u; s0 < sp_per_ktile; s0 += 2u) {
+            uint s = s0 + sub_sp;
+            uint panel_idx = (pc.mode == 0u) ? (gu_base + s) : (dn_base + s);
+            uint p_v4 = panel_idx * 36u;
+            uint sp_global = sp_off + s;
+
+            uvec4 w = W4[p_v4 + 4u + lane32];
+            float16_t dw = load_scale_f16(p_v4, b, r);
+            uint xb0 = m_base * stride_v4 + (sp_global * 8u + b) * 8u;
+
+            for (uint mi = 0u; mi < m_cnt; ++mi) {
+                uint xb = xb0 + mi * stride_v4;
+                f16vec4 x0 = f16vec4(X4[xb + 0u]); f16vec4 x4 = f16vec4(X4[xb + 4u]);
+                f16vec4 x1 = f16vec4(X4[xb + 1u]); f16vec4 x5 = f16vec4(X4[xb + 5u]);
+                f16vec4 x2 = f16vec4(X4[xb + 2u]); f16vec4 x6 = f16vec4(X4[xb + 6u]);
+                f16vec4 x3 = f16vec4(X4[xb + 3u]); f16vec4 x7 = f16vec4(X4[xb + 7u]);
+                f16vec4 sxv = (x0 + x1) + (x2 + x3) + (x4 + x5) + (x6 + x7);
+                float16_t bias8 = float16_t(8.0hf) * (sxv.x + sxv.y + sxv.z + sxv.w);
+                float16_t sdot = dot8_u4_f16(w.x, x0, x4) + dot8_u4_f16(w.y, x1, x5)
+                               + dot8_u4_f16(w.z, x2, x6) + dot8_u4_f16(w.w, x3, x7);
+                float v = float(sdot - bias8) * float(dw);
+                if (mi == 0u)      a0 += v;
+                else if (mi == 1u) a1 += v;
+                else if (mi == 2u) a2 += v;
+                else               a3 += v;
+            }
+        }
+    }
+
+    for (uint mi = 0u; mi < m_cnt; ++mi) {
+        s_r[r][k16] = (mi == 0u) ? a0 : ((mi == 1u) ? a1 : ((mi == 2u) ? a2 : a3));
+        barrier();
+        for (uint s = 8u; s > 0u; s >>= 1u) {
+            if (k16 < s) s_r[r][k16] += s_r[r][k16 + s];
+            barrier();
+        }
+        if (k16 == 0u) {
+            uint idx = (m_base + mi) * pc.rows + g * 4u + r;
+            if (pc.mode == 0u && is_up == 1u) Y_up[idx] = s_r[r][0];
+            else                              Y[idx]    = s_r[r][0];
+        }
+        barrier();
+    }
+}

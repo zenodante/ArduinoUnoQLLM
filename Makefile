@@ -174,5 +174,39 @@ test-lfm3: $(BUILD_HOST)/lfm3_inspect $(BUILD_HOST)/test_lfm3 $(BUILD_HOST)/test
 		$(BUILD_HOST)/test_lfm3_c_api "$(MODEL)"; \
 	fi
 
+# Optional isolated Vulkan Compute validation probe (Debian glibc dynamic aarch64; never mixes with static musl!)
+BUILD_VK ?= build/vk
+VK_STAGE ?= /tmp/lfm3_vk_stage
+VK_INC ?= $(shell if [ -d /opt/homebrew/include/vulkan ]; then echo /opt/homebrew/include; else echo /usr/include; fi)
+VK_TARGET_CXX ?= $(ZIG) c++ -target aarch64-linux-gnu.2.36 -mcpu=cortex_a53
+VK_TARGET_CXXFLAGS := -std=c++17 -O3 -Wall -Wextra -I. -Isrc -I$(VK_INC) -pthread -fno-fast-math -ffp-contract=off
+VK_SHADERS := $(wildcard bench/lfm3_vk/shaders/*.comp)
+VK_SRCS := bench/lfm3_vk/runtime.cpp
+VK_LFM3_SRCS := src/lfm3/model_view.cpp src/lfm3/text.cpp src/lfm3/session.cpp src/kernels/neon/lfm3_kernels.cpp
+
+.PHONY: lfm3-vk-shaders lfm3-vk-probe test-vk-host
+
+lfm3-vk-shaders: bench/lfm3_vk/shaders_spv.hpp
+
+bench/lfm3_vk/shaders_spv.hpp: $(VK_SHADERS) bench/lfm3_vk/compile_shaders.py
+	python3 bench/lfm3_vk/compile_shaders.py
+
+$(BUILD_VK):
+	mkdir -p $(BUILD_VK)
+
+lfm3-vk-probe: $(BUILD_VK)/lfm3_vk_probe $(BUILD_VK)/test_vk
+
+$(BUILD_VK)/lfm3_vk_probe: bench/lfm3_vk_probe.cpp $(VK_SRCS) $(VK_LFM3_SRCS) bench/lfm3_vk/runtime.hpp bench/lfm3_vk/shaders_spv.hpp $(LFM3_HDRS) | $(BUILD_VK)
+	mkdir -p $(VK_STAGE) && $(VK_TARGET_CXX) $(VK_TARGET_CXXFLAGS) bench/lfm3_vk_probe.cpp $(VK_SRCS) $(VK_LFM3_SRCS) -ldl -o $(VK_STAGE)/lfm3_vk_probe && cp $(VK_STAGE)/lfm3_vk_probe $@
+
+$(BUILD_VK)/test_vk: tests/lfm3/test_vk.cpp $(VK_SRCS) bench/lfm3_vk/runtime.hpp bench/lfm3_vk/shaders_spv.hpp | $(BUILD_VK)
+	mkdir -p $(VK_STAGE) && $(VK_TARGET_CXX) $(VK_TARGET_CXXFLAGS) tests/lfm3/test_vk.cpp $(VK_SRCS) -ldl -o $(VK_STAGE)/test_vk && cp $(VK_STAGE)/test_vk $@
+
+$(BUILD_HOST)/test_vk: tests/lfm3/test_vk.cpp $(VK_SRCS) bench/lfm3_vk/runtime.hpp bench/lfm3_vk/shaders_spv.hpp | $(BUILD_HOST)
+	$(HOST_CXX) -std=c++17 -O3 -Wall -Wextra -I. -Isrc -I$(VK_INC) -pthread $(REF_FLAGS) tests/lfm3/test_vk.cpp $(VK_SRCS) -ldl -o $@
+
+test-vk-host: $(BUILD_HOST)/test_vk
+	$(BUILD_HOST)/test_vk
+
 clean:
 	rm -rf build

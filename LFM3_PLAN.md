@@ -1,6 +1,8 @@
 # LFM3-1.7B 专用 CPU 推理引擎实施与优化计划
 
-目标平台为 Arduino UNO Q 4 GB，四核 Cortex-A53，64 位 Linux。使用独立的 C++17 / Armv8-A NEON 实现，直接读取 Liquid AI 官方 GGUF。板上只使用 CPU。Python、NumPy 和官方模型代码仅用于主机参考与测试。
+目标平台为 Arduino UNO Q 4 GB，四核 Cortex-A53，64 位 Linux。使用独立的 C++17 / Armv8-A NEON 实现，直接读取 Liquid AI 官方 GGUF。主线保持纯 CPU。Python、NumPy 和官方模型代码仅用于主机参考与测试。
+
+**下一项独立实验**　按 [Adreno 702 GPU 验证实施计划](docs/lfm3-gpu-validation-plan.md)先验证 Vulkan 计算正确性，再测真实 Q4 FFN。优先检查四位置验证和八行预填充，分别决定是否接入。实验尚未上板，现有 CPU 构建与默认配置保持不变。
 
 **先做 QAD-Q4_0 单会话文本引擎。** 以普通短对话热态贪心 **6 token/s** 为第一阶段目标，争取 **7 token/s**。8 token/s 是单步探索目标。10 token/s 需要用多位置验证、实际接受长度和整轮耗时证明。长上下文另测首字延迟、解码速度和峰值内存。
 

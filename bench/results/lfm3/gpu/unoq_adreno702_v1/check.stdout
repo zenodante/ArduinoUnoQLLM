@@ -1,0 +1,24 @@
+[G1] L00 exact integer dot (4 rows x 64 blks, same A8): PASS (vk=0, diffs=0)
+[G1] L00 M=1 FastFMA split: GateUpSiLU=152.77 ms, Down=99.39 ms
+[G1] L00 M= 1: A8_qdiff=0 | Gate=1.56e-07 SiLU=2.02e-07 | A8_mod=3.21e-07 A8_fus=3.21e-07 | FastFMA(rel=3.92e-07 max=4.77e-07 gpu=253.15ms) | PASS
+[G1] L00 M= 2: A8_qdiff=0 | Gate=1.56e-07 SiLU=2.02e-07 | A8_mod=3.21e-07 A8_fus=3.21e-07 | FastFMA(rel=3.92e-07 max=4.77e-07 gpu=459.03ms) | PASS
+[G1] L00 M= 3: A8_qdiff=0 | Gate=1.48e-07 SiLU=2.14e-07 | A8_mod=1.84e-04 A8_fus=1.84e-04 | FastFMA(rel=4.68e-07 max=2.29e-05 gpu=668.42ms) | PASS
+[G1] L00 M= 4: A8_qdiff=0 | Gate=1.49e-07 SiLU=2.15e-07 | A8_mod=1.65e-04 A8_fus=1.65e-04 | FastFMA(rel=4.93e-07 max=2.29e-05 gpu=877.97ms) | PASS
+[G1] L00 M= 8: A8_qdiff=0 | Gate=0.00e+00 SiLU=0.00e+00 | A8_mod=0.00e+00 A8_fus=0.00e+00 | FastFMA(rel=4.94e-07 max=2.29e-05 gpu=1760.25ms) | PASS
+[G1] L12 exact integer dot (4 rows x 64 blks, same A8): PASS (vk=0, diffs=0)
+[G1] L12 M= 1: A8_qdiff=0 | Gate=1.63e-07 SiLU=1.84e-07 | A8_mod=3.37e-07 A8_fus=3.37e-07 | FastFMA(rel=5.58e-07 max=1.19e-07 gpu=248.85ms) | PASS
+[G1] L12 M= 2: A8_qdiff=0 | Gate=1.63e-07 SiLU=1.84e-07 | A8_mod=3.37e-07 A8_fus=3.37e-07 | FastFMA(rel=5.58e-07 max=1.19e-07 gpu=468.89ms) | PASS
+[G1] L12 M= 3: A8_qdiff=0 | Gate=1.45e-07 SiLU=2.05e-07 | A8_mod=3.31e-07 A8_fus=3.31e-07 | FastFMA(rel=5.18e-07 max=2.29e-05 gpu=665.85ms) | PASS
+[G1] L12 M= 4: A8_qdiff=0 | Gate=1.46e-07 SiLU=2.10e-07 | A8_mod=3.30e-07 A8_fus=3.30e-07 | FastFMA(rel=5.30e-07 max=2.29e-05 gpu=878.33ms) | PASS
+[G1] L12 M= 8: A8_qdiff=0 | Gate=0.00e+00 SiLU=0.00e+00 | A8_mod=0.00e+00 A8_fus=0.00e+00 | FastFMA(rel=5.31e-07 max=2.29e-05 gpu=1765.83ms) | PASS
+[G1] L23 exact integer dot (4 rows x 64 blks, same A8): PASS (vk=0, diffs=0)
+[G1] L23 M= 1: A8_qdiff=0 | Gate=1.49e-07 SiLU=8.67e-08 | A8_mod=1.99e-07 A8_fus=1.99e-07 | FastFMA(rel=5.77e-07 max=8.94e-07 gpu=248.76ms) | PASS
+[G1] L23 M= 2: A8_qdiff=0 | Gate=1.49e-07 SiLU=8.67e-08 | A8_mod=1.99e-07 A8_fus=1.99e-07 | FastFMA(rel=5.77e-07 max=8.94e-07 gpu=459.40ms) | PASS
+[G1] L23 M= 3: A8_qdiff=0 | Gate=1.51e-07 SiLU=2.19e-07 | A8_mod=3.41e-07 A8_fus=3.41e-07 | FastFMA(rel=4.50e-07 max=6.10e-05 gpu=669.95ms) | PASS
+[G1] L23 M= 4: A8_qdiff=0 | Gate=1.50e-07 SiLU=2.20e-07 | A8_mod=3.40e-07 A8_fus=3.40e-07 | FastFMA(rel=4.63e-07 max=6.10e-05 gpu=877.28ms) | PASS
+[G1] L23 M= 8: A8_qdiff=0 | Gate=0.00e+00 SiLU=0.00e+00 | A8_mod=0.00e+00 A8_fus=0.00e+00 | FastFMA(rel=4.63e-07 max=6.10e-05 gpu=1752.81ms) | PASS
+[G1] LM Head q6_8 row=0: cpu_id=11253 gpu_id=11253 (top1=EXACT) logits rel_l2=1.49e-07 max_abs=9.54e-07
+[G1] LM Head q6_8 row=1: cpu_id=0 gpu_id=0 (top1=EXACT) logits rel_l2=0.00e+00 max_abs=0.00e+00
+[G1] LM Head q6_8 row=2: cpu_id=958 gpu_id=958 (top1=EXACT) logits rel_l2=1.89e-07 max_abs=6.20e-06
+[G1] LM Head q6_8 row=3: cpu_id=15546 gpu_id=15546 (top1=EXACT) logits rel_l2=1.90e-07 max_abs=4.77e-06
+[G1] PASS (fails=0)
