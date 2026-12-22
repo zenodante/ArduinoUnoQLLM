@@ -1,0 +1,36 @@
+=== 1. V3 4T fixed bench (default) ===
+BENCH_FIXED P=128 D=32 threads=4 pin=0 kv=auto:fp16
+  TTFT: 32828.6 ms (prefill 3.90 tok/s)
+  Decode M=1: 352.72 ms/tok (2.835 tok/s)
+  Breakdown/tok (ms): embed=0.01 attn_proj=60.84 attn_core=16.19 ffn_gu=145.22 down_q4k=36.68 down_q6k=50.56 lm_head=42.75
+  Verify M=2: 614.86 ms/call (1.74x of M=1, 307.43 ms/tok if all accepted)
+  Verify M=3: 845.18 ms/call (2.40x of M=1, 281.73 ms/tok if all accepted)
+  Verify M=4: 1098.32 ms/call (3.11x of M=1, 274.58 ms/tok if all accepted)
+  Memory: kv=84.00 MiB rss=1614.1 MiB temp=55.6 C
+=== 2. V3 4T fixed bench (--pin) ===
+BENCH_FIXED P=128 D=32 threads=4 pin=1 kv=auto:fp16
+  TTFT: 26889.2 ms (prefill 4.76 tok/s)
+  Decode M=1: 291.25 ms/tok (3.433 tok/s)
+  Breakdown/tok (ms): embed=0.01 attn_proj=50.30 attn_core=14.07 ffn_gu=124.87 down_q4k=30.45 down_q6k=39.25 lm_head=31.83
+  Verify M=2: 522.75 ms/call (1.79x of M=1, 261.38 ms/tok if all accepted)
+  Verify M=3: 709.07 ms/call (2.43x of M=1, 236.36 ms/tok if all accepted)
+  Verify M=4: 888.20 ms/call (3.05x of M=1, 222.05 ms/tok if all accepted)
+  Memory: kv=84.00 MiB rss=1614.1 MiB temp=63.8 C
+=== 3. V3 3T fixed bench ===
+BENCH_FIXED P=128 D=32 threads=3 pin=0 kv=auto:fp16
+  TTFT: 36339.7 ms (prefill 3.52 tok/s)
+  Decode M=1: 379.30 ms/tok (2.636 tok/s)
+  Breakdown/tok (ms): embed=0.01 attn_proj=58.95 attn_core=24.32 ffn_gu=167.22 down_q4k=38.62 down_q6k=48.97 lm_head=40.69
+  Verify M=2: 679.35 ms/call (1.79x of M=1, 339.68 ms/tok if all accepted)
+  Verify M=3: 913.80 ms/call (2.41x of M=1, 304.60 ms/tok if all accepted)
+  Verify M=4: 1152.27 ms/call (3.04x of M=1, 288.07 ms/tok if all accepted)
+  Memory: kv=84.00 MiB rss=1614.1 MiB temp=60.7 C
+=== 4. V3 2T fixed bench ===
+BENCH_FIXED P=128 D=32 threads=2 pin=0 kv=auto:fp16
+  TTFT: 50875.0 ms (prefill 2.52 tok/s)
+  Decode M=1: 546.12 ms/tok (1.831 tok/s)
+  Breakdown/tok (ms): embed=0.01 attn_proj=72.05 attn_core=21.17 ffn_gu=261.88 down_q4k=57.15 down_q6k=71.82 lm_head=61.46
+  Verify M=2: 943.08 ms/call (1.73x of M=1, 471.54 ms/tok if all accepted)
+  Verify M=3: 1234.09 ms/call (2.26x of M=1, 411.36 ms/tok if all accepted)
+  Verify M=4: 1575.40 ms/call (2.88x of M=1, 393.85 ms/tok if all accepted)
+  Memory: kv=84.00 MiB rss=1614.1 MiB temp=56.6 C

@@ -1,0 +1,72 @@
+=== 0. On-board minicpm5_inspect ===
+Loaded MiniCPM5 GGUF: /var/tmp/minicpm5/MiniCPM5-2B-Q4_K_M.gguf
+  file_size=1561318368 B, data_offset=5145568 B, tensors=381 (Q4_K=253, Q6_K=43, F32=85)
+  arch=llama layers=42 dim=2048 ffn=6144 heads=16/2 head_dim=128 vocab=130560 rope_base=5e+06 eps=1e-06
+  bos=0 eos=1 im_end=130073 payload=1484.08 MiB, fingerprint=0x16e6a1db6f4d71d4
+  check token_embd.weight[0] (Q4_K, K=2048): dot=0.357811 abs_err=2.594326e-07
+  check token_embd.weight[130559] (Q4_K, K=2048): dot=-0.000432 abs_err=4.422301e-12
+  check output.weight[0] (Q6_K, K=2048): dot=-0.006366 abs_err=1.779836e-08
+  check output.weight[130559] (Q6_K, K=2048): dot=-0.028138 abs_err=2.023629e-08
+  check blk.0.attn_q.weight[0] (Q4_K, K=2048): dot=0.166788 abs_err=2.391276e-07
+  check blk.0.attn_v.weight[0] (Q6_K, K=2048): dot=-0.032159 abs_err=1.154336e-08
+  check blk.0.ffn_down.weight[0] (Q6_K, K=6144): dot=0.127311 abs_err=2.474462e-08
+  check blk.5.attn_q.weight[0] (Q4_K, K=2048): dot=-0.191111 abs_err=1.251250e-07
+  check blk.5.attn_v.weight[0] (Q4_K, K=2048): dot=0.004133 abs_err=2.065912e-07
+  check blk.5.ffn_down.weight[0] (Q4_K, K=6144): dot=-0.073654 abs_err=3.860106e-07
+  check blk.20.attn_q.weight[0] (Q4_K, K=2048): dot=0.167920 abs_err=1.073423e-07
+  check blk.20.attn_v.weight[0] (Q4_K, K=2048): dot=0.337002 abs_err=7.762984e-08
+  check blk.20.ffn_down.weight[0] (Q4_K, K=6144): dot=-0.066345 abs_err=1.261508e-06
+  check blk.41.attn_q.weight[0] (Q4_K, K=2048): dot=-0.414480 abs_err=7.642004e-08
+  check blk.41.attn_v.weight[0] (Q6_K, K=2048): dot=1.253949 abs_err=3.822182e-08
+  check blk.41.ffn_down.weight[0] (Q6_K, K=6144): dot=0.798707 abs_err=1.971822e-08
+MINICPM5_INSPECT_PASS
+=== 1. Build sidecar caches & 4T fixed bench (default sched) ===
+BENCH_FIXED P=128 D=32 threads=4 pin=0 kv=auto:fp16
+  TTFT: 34235.2 ms (prefill 3.74 tok/s)
+  Decode M=1: 297.31 ms/tok (3.363 tok/s)
+  Breakdown/tok (ms): embed=0.01 attn_proj=47.40 attn_core=13.90 ffn_gu=134.41 down_q4k=30.05 down_q6k=38.97 lm_head=32.10
+  Verify M=2: 464.97 ms/call (1.56x of M=1, 232.48 ms/tok if all accepted)
+  Verify M=3: 887.34 ms/call (2.98x of M=1, 295.78 ms/tok if all accepted)
+  Verify M=4: 1132.68 ms/call (3.81x of M=1, 283.17 ms/tok if all accepted)
+  Memory: kv=84.00 MiB rss=1596.5 MiB temp=62.3 C
+=== 2. 4T fixed bench (--pin) ===
+BENCH_FIXED P=128 D=32 threads=4 pin=1 kv=auto:fp16
+  TTFT: 32928.7 ms (prefill 3.89 tok/s)
+  Decode M=1: 296.01 ms/tok (3.378 tok/s)
+  Breakdown/tok (ms): embed=0.01 attn_proj=48.25 attn_core=13.78 ffn_gu=131.64 down_q4k=30.42 down_q6k=38.61 lm_head=32.85
+  Verify M=2: 506.43 ms/call (1.71x of M=1, 253.21 ms/tok if all accepted)
+  Verify M=3: 872.69 ms/call (2.95x of M=1, 290.90 ms/tok if all accepted)
+  Verify M=4: 1116.14 ms/call (3.77x of M=1, 279.03 ms/tok if all accepted)
+  Memory: kv=84.00 MiB rss=1614.1 MiB temp=63.8 C
+=== 3. 3T fixed bench ===
+BENCH_FIXED P=128 D=32 threads=3 pin=0 kv=auto:fp16
+  TTFT: 42087.9 ms (prefill 3.04 tok/s)
+  Decode M=1: 390.08 ms/tok (2.564 tok/s)
+  Breakdown/tok (ms): embed=0.01 attn_proj=58.53 attn_core=24.10 ffn_gu=178.42 down_q4k=39.33 down_q6k=48.52 lm_head=40.67
+  Verify M=2: 682.44 ms/call (1.75x of M=1, 341.22 ms/tok if all accepted)
+  Verify M=3: 1169.74 ms/call (3.00x of M=1, 389.91 ms/tok if all accepted)
+  Verify M=4: 1485.31 ms/call (3.81x of M=1, 371.33 ms/tok if all accepted)
+  Memory: kv=84.00 MiB rss=1614.1 MiB temp=59.1 C
+=== 4. 2T fixed bench ===
+BENCH_FIXED P=128 D=32 threads=2 pin=0 kv=auto:fp16
+  TTFT: 59188.5 ms (prefill 2.16 tok/s)
+  Decode M=1: 562.61 ms/tok (1.777 tok/s)
+  Breakdown/tok (ms): embed=0.01 attn_proj=72.35 attn_core=21.22 ffn_gu=277.02 down_q4k=58.62 down_q6k=72.85 lm_head=59.99
+  Verify M=2: 940.96 ms/call (1.67x of M=1, 470.48 ms/tok if all accepted)
+  Verify M=3: 1617.30 ms/call (2.87x of M=1, 539.10 ms/tok if all accepted)
+  Verify M=4: 2074.14 ms/call (3.69x of M=1, 518.54 ms/tok if all accepted)
+  Memory: kv=84.00 MiB rss=1614.1 MiB temp=53.1 C
+=== 5. 1T fixed bench ===
+BENCH_FIXED P=128 D=32 threads=1 pin=0 kv=auto:fp16
+  TTFT: 116431.6 ms (prefill 1.10 tok/s)
+  Decode M=1: 1198.24 ms/tok (0.835 tok/s)
+  Breakdown/tok (ms): embed=0.01 attn_proj=132.43 attn_core=42.30 ffn_gu=592.56 down_q4k=123.01 down_q6k=159.19 lm_head=147.96
+  Verify M=2: 1820.60 ms/call (1.52x of M=1, 910.30 ms/tok if all accepted)
+  Verify M=3: 3162.97 ms/call (2.64x of M=1, 1054.32 ms/tok if all accepted)
+  Verify M=4: 4066.28 ms/call (3.39x of M=1, 1016.57 ms/tok if all accepted)
+  Memory: kv=84.00 MiB rss=1614.0 MiB temp=45.9 C
+total 3.0G
+-rw-r--r-- 1 arduino arduino 275M Dec 22 02:13 head_q6k8.bin
+-rwx------ 1 arduino arduino 1.5G Dec 22 02:12 MiniCPM5-2B-Q4_K_M.gguf
+-rw-r--r-- 1 arduino arduino 941M Dec 22 02:13 q4k_panels.bin
+-rw-r--r-- 1 arduino arduino 284M Dec 22 02:13 q6k_panels.bin

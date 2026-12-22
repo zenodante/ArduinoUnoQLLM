@@ -1,10 +1,15 @@
-# ArduinoUnoQLLM — Dedicated Gemma 4 E2B CPU Inference Engine for Arduino UNO Q (4 GB)
+# ArduinoUnoQLLM — Dedicated CPU LLM Inference Engine for Arduino UNO Q (4 GB)
 
-A standalone, zero-dependency C++17 / Armv8-A NEON inference engine built specifically for **Google Gemma 4 E2B IT QAT Q4_0** on **Arduino UNO Q** (Qualcomm QRB2210, 4× Cortex-A53 @ 2.016 GHz, 4 GB LPDDR4X, 64-bit Debian).
+A standalone, zero-dependency C++17 / Armv8-A NEON inference suite built specifically for **Arduino UNO Q** (Qualcomm QRB2210, 4× Cortex-A53 @ 2.016 GHz, 4 GB LPDDR4X, 64-bit Debian), supporting two first-class native engines:
 
-No `llama.cpp`, no `ggml`, no Python runtime, no GPU/NPU/cloud — pure C++17 + hand-tuned Armv8-A NEON reading Google's official GGUF and optional MTP Assistant safetensors directly.
+1. **Google Gemma 4 E2B IT QAT Q4_0** (`e2b_cli`, `libe2b.a`) — multimodal vision + MTP Assistant speculative decoding + 32K hybrid KV cache.
+2. **OpenBMB MiniCPM5-2B-Q4_K_M** (`minicpm5_cli`, `libminicpm5.a`) — compact 1.45 GiB GGUF, 42-layer mixed `Q4_K`/`Q6_K` NEON engine, 130K Chinese/English BPE, optional `--thinking`, prompt-lookup speculative decode, Flash KV cache, and up to 32K `Q8_0` KV cache.
+
+No `llama.cpp`, no `ggml`, no Python runtime, no GPU/NPU/cloud — pure C++17 + hand-tuned Armv8-A NEON reading official GGUF weights directly.
 
 ## Headline Benchmarks on Arduino UNO Q (4 GB)
+
+### Google Gemma 4 E2B IT QAT Q4_0 (`e2b_cli`)
 
 Measured on real UNO Q hardware (4 threads, FP16 KV cache, `C=1024`, pinned official `gemma-4-E2B_q4_0-it.gguf`):
 
@@ -27,6 +32,22 @@ Measured on real UNO Q hardware (4 threads, FP16 KV cache, `C=1024`, pinned offi
   - L14 prefill pruning vs full forward (`len = 1..513`): `0.000e+00` bit-exact diff, **5.12×** faster at 512 tokens.
   - `e2b_eval` quality gate (180 mixed ZH/EN positions vs exact `NeonFP32 + FP32 KV`): `NeonFP32 + Q8_0 KV` **`dPPL = +0.438%`, `100.00%` (180/180)** top-1; `NeonA8 + FP16 KV` `dPPL = +1.429%`, `100.00%` (180/180) top-1; `NeonA8 + Q8_0 KV` **`dPPL = +1.310%`, `99.44%` (179/180)** top-1.
   - Assistant MTP (`draft_k=1/2`) & prompt-lookup greedy outputs are **100% token-for-token identical** (SHA-256 verified) to single-step decoding under both `--kv fp16` and `--kv q8`.
+
+### OpenBMB MiniCPM5-2B-Q4_K_M (`minicpm5_cli`)
+
+Measured on real UNO Q hardware (`--threads 4 --pin --warm`, pinned official `MiniCPM5-2B-Q4_K_M.gguf`, `1.45 GiB`):
+
+| Workload | Decode Speed | Notes / Latency |
+|---|---:|---|
+| Single-step decode (fixed 128+32, `4T --pin`) | **3.433 tok/s** | `291.25 ms/tok` (`lm_head` **9.06 GB/s**), `1,614 MiB` RSS |
+| Real prompts (`thinking=off`) · ZH / EN / CODE / JSON | **3.466 / 3.415 / 3.508 / 3.437 tok/s** | ZH `6.8 chars/s` (`~1.92 chars/tok`), EN `18.2 chars/s` |
+| Thinking mode (`--thinking`, 64 tok) | **3.552 tok/s** | Explicit chain-of-thought reasoning (`17*23 = 391`) |
+| Prompt-lookup speculative (`--spec-lookup 2`, zero extra weights) | **4.312 tok/s** (**+21.2%**) | `100%` accept on repetitive text, bit-exact greedy output |
+| Prefill (`128` tok, `M=2` Cortex-A53 batched) | **4.76 tok/s** | `26.89 s` (`+50%` faster vs `M=4` stack-spilled path) |
+| **Flash KV Cache (`CPM5KV01`, 79-tok sys+user prompt)** | **5.0 ms warm TTFT** | `16.30 s → 5.0 ms` (**3,260×** TTFT speedup), bit-exact |
+| **Long-context KV (`4K` / `8K` / `16K` / `32K` `Q8_0`)** | **1.610 / 1.099 / 0.603 / 0.357 tok/s** | `4K Q8_0` **+35.4% faster** & `-43.7%` RAM vs FP16; `32K` = `2.29 GiB` RSS |
+
+- **Accuracy**: 42-layer FP32 scalar vs independent Python/NumPy reference `max rel_l2 = 8.468e-6` (`last_logits = 7.564e-6`); bias-cancelled `NeonA8 + FP16 KV` `layer0_q_rope rel_l2 = 2.834e-3` (`cos = 0.999996`), `last_logits cos = 0.999173` with exact Top-1 match; `M=1/2/3/4` & Flash KV 100% bit-exact. Full breakdown & Gemma 4 E2B comparison in [docs/minicpm5-benchmark-report.md](docs/minicpm5-benchmark-report.md).
 
 ## Key Engineering Techniques
 
@@ -62,9 +83,11 @@ Measured on real UNO Q hardware (4 threads, FP16 KV cache, `C=1024`, pinned offi
 Requires `clang++` (host) and `zig` 0.13.0 (for static `aarch64-linux-musl -mcpu=cortex_a53` cross-compilation; override `ZIG=/path/to/zig` if needed):
 
 ```sh
-make all          # builds build/host/* and build/a53/*
+make all          # builds Gemma 4 E2B build/host/* and build/a53/*
+make minicpm5     # builds MiniCPM5-2B build/host/* and build/a53/*
 # Or individually:
 make a53          # build/a53/{e2b_cli,e2b_inspect,mem_bw,libe2b.a}
+make minicpm5-a53 # build/a53/{minicpm5_cli,minicpm5_inspect,libminicpm5.a}
 ```
 
 ### 2. Download Official Weights
@@ -81,6 +104,10 @@ curl -fL -C - -o gemma-4-E2B-assistant.safetensors \
 # Optional official multimodal projector (vision encoder, 941 MiB GGUF; only ~290 MiB vision pages are mmap'd)
 curl -fL -C - -o gemma-4-E2B-it-mmproj.gguf \
   "https://huggingface.co/google/gemma-4-E2B-it-qat-q4_0-gguf/resolve/main/gemma-4-E2B-it-mmproj.gguf"
+
+# OpenBMB MiniCPM5-2B Q4_K_M GGUF (1.45 GiB)
+curl -fL -C - -o MiniCPM5-2B-Q4_K_M.gguf \
+  "https://huggingface.co/openbmb/MiniCPM5-2B-GGUF/resolve/main/MiniCPM5-2B-Q4_K_M.gguf"
 ```
 
 ### 3. Run on Arduino UNO Q
@@ -157,17 +184,32 @@ curl -fL -C - -o gemma-4-E2B-it-mmproj.gguf \
   --assistant gemma-4-E2B-assistant.safetensors --assistant-cache assistant_clusters.bin \
   --threads 4 --ctx 2048 --warm --kv-load photo.kv --image photo.png --vision-tokens 140 \
   --prompt "What text is written at the bottom of the image?" --max-tokens 64
+
+# MiniCPM5-2B on Arduino UNO Q (first run builds mmap sidecar caches; subsequent startups < 1 ms)
+./minicpm5_cli --model MiniCPM5-2B-Q4_K_M.gguf \
+  --q4k-cache q4k_panels.bin --q6k-cache q6k_panels.bin --head-cache head_q6k8.bin \
+  --threads 4 --pin --warm \
+  --prompt "请用中文简洁介绍一下 Arduino UNO Q 这块开发板的特点。" --max-tokens 64
+
+# MiniCPM5-2B with Flash KV cache + thinking mode or prompt-lookup speculative decode
+./minicpm5_cli --model MiniCPM5-2B-Q4_K_M.gguf \
+  --q4k-cache q4k_panels.bin --q6k-cache q6k_panels.bin --head-cache head_q6k8.bin \
+  --threads 4 --pin --warm --kv-cache minicpm5_prompt.kv --spec-lookup 2 \
+  --prompt "Write a concise C function to compute CRC32." --max-tokens 64
 ```
 
 ## Project Layout
 
 - [PLAN.md](PLAN.md) — Architecture design, exact Gemma 4 E2B math spec, memory budgets, and M0–M4 milestones
+- [MINICPM5_PLAN.md](MINICPM5_PLAN.md) — Architecture design, exact MiniCPM5-2B math spec, Q4_K/Q6_K layout plan, and milestones
 - [docs/decode-speed.md](docs/decode-speed.md) — Decode bottleneck analysis, layout trade-offs, and speculative break-even model
 - [docs/optimization-review.md](docs/optimization-review.md) — Review analysis of Q4 reduction, dynamic `k=1/2`, and Assistant Top-8 headroom
-- [docs/benchmark-report.md](docs/benchmark-report.md) — Full UNO Q hardware measurements, `v3` FFN split, accuracy gates, and soak logs
-- `src/e2b/` — GGUF reader (`model_view.*`), BPE tokenizer (`text.*`), KV session (`session.*`), forward & verify engine (`forward.*`), MTP assistant (`assistant.*`), C API (`c_api.*`)
-- `src/kernels/{scalar,neon}/` — Exact scalar dequantizers & Cortex-A53 NEON kernels
+- [docs/benchmark-report.md](docs/benchmark-report.md) — Gemma 4 E2B UNO Q hardware measurements, `v3` FFN split, accuracy gates, and soak logs
+- [docs/minicpm5-benchmark-report.md](docs/minicpm5-benchmark-report.md) — MiniCPM5-2B UNO Q hardware measurements, Cortex-A53 Q4_K/Q6_K tuning, 1K–32K KV sweep, and head-to-head comparison with Gemma 4 E2B
+- `src/e2b/` — Gemma 4 E2B engine (`model_view.*`, `text.*`, `session.*`, `forward.*`, `assistant.*`, `vision.*`, `c_api.*`)
+- `src/minicpm5/` — MiniCPM5-2B engine (`model_view.*`, `text.*`, `session.*`, `forward.*`, `c_api.*`)
+- `src/kernels/{scalar,neon}/` — Exact scalar dequantizers (`dequant.hpp`, `minicpm5_quant.hpp`) & Cortex-A53 NEON kernels (`neon_kernels.*`, `minicpm5_kernels.*`)
 - `src/cpu/thread_pool.hpp` — Persistent zero-allocation worker pool with main-thread participation
-- `app/` — `e2b_cli.cpp`, `e2b_inspect.cpp`, `e2b_eval.cpp`
-- `bench/` — `mem_bw.cpp`, `e2b_probe.cpp`, `compare.py`, and UNO Q `results/`
-- `tests/` — Independent Python/NumPy references (`ref_gemma4_e2b.py`, `ref_assistant.py`) and pure C11 API test (`test_c_api.c`)
+- `app/` — `e2b_cli.cpp`, `e2b_inspect.cpp`, `e2b_eval.cpp`, `minicpm5_cli.cpp`, `minicpm5_inspect.cpp`
+- `bench/` — `mem_bw.cpp`, `e2b_probe.cpp`, `compare.py`, and UNO Q `results/` (including `results/minicpm5/`)
+- `tests/` — Independent Python/NumPy references (`ref_gemma4_e2b.py`, `ref_assistant.py`, `minicpm5/ref_minicpm5.py`) and pure C11 API tests (`test_c_api.c`, `minicpm5/test_c_api.c`)

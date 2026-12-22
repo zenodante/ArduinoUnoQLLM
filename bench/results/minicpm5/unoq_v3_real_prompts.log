@@ -1,0 +1,64 @@
+=== 1. Real Prompt ZH (64 tok, thinking=off) ===
+[init] model_open=336.7 ms pack=0.7 ms warm=200.9 ms rss=1519.8 MiB
+Arduino UNO Q 是一款基于 Arduino UNO 开发板的改进版本，具有以下特点：
+1. 更快的处理速度：UNO Q 采用了更新的处理器，能够处理更多任务。
+2. 更强的性能：UNO Q 具有更高的性能，能够处理更复杂的项目。
+3.[stats] prompt=28 (restored=0) gen=64 tok (123 chars) | TTFT=6387.4 ms | decode=3.466 tok/s (6.8 chars/s) | kv=auto:fp16 (84.00 MiB) | rss=1614.5 MiB | temp=67.6 C
+
+=== 2. Real Prompt EN (64 tok, thinking=off) ===
+[init] model_open=280.2 ms pack=0.6 ms warm=193.8 ms rss=1519.8 MiB
+Here are three short bullet points explaining the value of edge AI on low-power ARM boards:
+
+*   **Reduced Power Consumption:** Running AI models directly on ARM processors allows for significant energy savings compared to cloud-based solutions, making devices like wearables and IoT sensors more sustainable.
+*   **Lower Latency:** By[stats] prompt=30 (restored=0) gen=64 tok (335 chars) | TTFT=6459.6 ms | decode=3.415 tok/s (18.2 chars/s) | kv=auto:fp16 (84.00 MiB) | rss=1614.7 MiB | temp=69.2 C
+
+=== 3. Real Prompt CODE (64 tok, thinking=off) ===
+[init] model_open=280.2 ms pack=0.6 ms warm=194.1 ms rss=1519.8 MiB
+```c
+#include <stdint.h>
+
+static const uint32_t crc_table[256] = {
+    0x00000000, 0x77073096, 0xEE0E6124, 0x990651B2,
+    0x01FF840F, 0[stats] prompt=23 (restored=0) gen=64 tok (136 chars) | TTFT=4877.9 ms | decode=3.508 tok/s (7.6 chars/s) | kv=auto:fp16 (84.00 MiB) | rss=1613.9 MiB | temp=71.1 C
+
+=== 4. Real Prompt JSON (64 tok, thinking=off) ===
+[init] model_open=281.9 ms pack=0.6 ms warm=195.2 ms rss=1519.8 MiB
+```json
+{"id": "temp_sensor_001", "unit": "C", "min_c": -10, "max_c": 45, "status": "active"}
+```[stats] prompt=37 (restored=0) gen=40 tok (97 chars) | TTFT=7759.2 ms | decode=3.437 tok/s (8.5 chars/s) | kv=auto:fp16 (84.00 MiB) | rss=1613.9 MiB | temp=71.4 C
+
+=== 5. Thinking Mode Check (64 tok, --thinking) ===
+[init] model_open=281.0 ms pack=0.6 ms warm=194.7 ms rss=1519.8 MiB
+We need to compute 17 * 23. Let's do multiplication: 17 * 23 = 17 * (20 + 3) = 17*20 + 17*3 = 340 + 51 = 391. Or directly: 17*23 = (10+7)*23[stats] prompt=19 (restored=0) gen=64 tok (140 chars) | TTFT=4227.2 ms | decode=3.552 tok/s (7.9 chars/s) | kv=auto:fp16 (84.00 MiB) | rss=1613.1 MiB | temp=73.3 C
+
+=== 6. Prompt-Lookup Speculative Decode (0 vs 2 vs 3) ===
+--- spec-lookup 0 ---
+[init] model_open=281.7 ms pack=0.6 ms warm=194.3 ms rss=1519.8 MiB
+Arduino UNO Q Cortex-A53 MiniCPM5-2B NEON engine.
+Arduino UNO Q Cortex-A53 MiniCPM5-2B NEON engine.
+Arduino UNO Q Cortex-A[stats] prompt=40 (restored=0) gen=48 tok (122 chars) | TTFT=8340.2 ms | decode=3.559 tok/s (9.2 chars/s) | kv=auto:fp16 (84.00 MiB) | rss=1613.1 MiB | temp=73.9 C
+
+--- spec-lookup 2 ---
+[init] model_open=281.3 ms pack=0.6 ms warm=193.9 ms rss=1519.8 MiB
+Arduino UNO Q Cortex-A53 MiniCPM5-2B NEON engine.
+Arduino UNO Q Cortex-A53 MiniCPM5-2B NEON engine.
+Arduino UNO Q Cortex-A[stats] prompt=40 (restored=0) gen=48 tok (122 chars) | TTFT=8496.7 ms | decode=4.312 tok/s (11.2 chars/s) | kv=auto:fp16 (84.00 MiB) | rss=1613.1 MiB | temp=70.7 C | spec=27/27 (100.0%)
+
+--- spec-lookup 3 ---
+[init] model_open=283.1 ms pack=0.6 ms warm=194.2 ms rss=1519.8 MiB
+Arduino UNO Q Cortex-A53 MiniCPM5-2B NEON engine.
+Arduino UNO Q Cortex-A53 MiniCPM5-2B NEON engine.
+Arduino UNO Q Cortex-A[stats] prompt=40 (restored=0) gen=48 tok (122 chars) | TTFT=8297.1 ms | decode=4.290 tok/s (11.1 chars/s) | kv=auto:fp16 (84.00 MiB) | rss=1613.1 MiB | temp=71.1 C | spec=30/31 (96.8%)
+
+=== 7. Flash KV Cache Cold vs Warm ===
+--- cold ---
+[init] model_open=282.2 ms pack=0.8 ms warm=195.4 ms rss=1519.8 MiB
+[kv-load] MISS (not_found)
+An[kv-save] saved=79 tok (3.24 MiB) in 8.2 ms mode=fp16
+ Arduino UNO Q running on an ARM Cortex-A53 CPU with LPDDR4X RAM.[stats] prompt=79 (restored=0) gen=22 tok (67 chars) | TTFT=16298.3 ms | decode=3.295 tok/s (10.5 chars/s) | kv=auto:fp16 (84.00 MiB) | rss=1614.6 MiB | temp=72.6 C
+
+--- warm ---
+[init] model_open=301.6 ms pack=0.6 ms warm=193.9 ms rss=1519.8 MiB
+An[kv-load] HIT restored=79/79 exact=1 mode=fp16 load=5.0 ms
+ Arduino UNO Q running on an ARM Cortex-A53 CPU with LPDDR4X RAM.[stats] prompt=79 (restored=79) gen=22 tok (67 chars) | TTFT=5.0 ms | decode=3.358 tok/s (10.7 chars/s) | kv=auto:fp16 (84.00 MiB) | rss=1612.7 MiB | temp=73.6 C
+

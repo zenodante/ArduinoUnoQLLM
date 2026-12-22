@@ -1,0 +1,18 @@
+=== 1K FP16 ===
+[init] model_open=324.8 ms pack=0.6 ms warm=201.2 ms rss=1519.8 MiB
+BENCH_KV L=1024 D=12 kv=fp16 kv_mib=43.31 promote_ms=0.0 decode=2.114 tok/s (473.0 ms/tok, attn_core=94.06 ms/tok) rss=1571.1 MiB
+=== 4K FP16 ===
+[init] model_open=280.9 ms pack=0.6 ms warm=193.3 ms rss=1519.8 MiB
+BENCH_KV L=4096 D=12 kv=fp16 kv_mib=169.31 promote_ms=0.0 decode=1.189 tok/s (841.0 ms/tok, attn_core=333.96 ms/tok) rss=1698.6 MiB
+=== 4K Q8_0 ===
+[init] model_open=280.0 ms pack=0.7 ms warm=235.1 ms rss=1519.8 MiB
+BENCH_KV L=4096 D=12 kv=q8 kv_mib=95.24 promote_ms=0.0 decode=1.610 tok/s (621.1 ms/tok, attn_core=279.18 ms/tok) rss=1624.7 MiB
+=== 8K Q8_0 ===
+[init] model_open=279.0 ms pack=0.6 ms warm=235.9 ms rss=1519.8 MiB
+BENCH_KV L=8192 D=12 kv=q8 kv_mib=189.74 promote_ms=0.0 decode=1.099 tok/s (910.3 ms/tok, attn_core=542.02 ms/tok) rss=1719.1 MiB
+=== 16K Q8_0 ===
+[init] model_open=276.7 ms pack=0.6 ms warm=237.2 ms rss=1519.8 MiB
+BENCH_KV L=16384 D=8 kv=q8 kv_mib=378.74 promote_ms=0.0 decode=0.603 tok/s (1658.7 ms/tok, attn_core=1082.65 ms/tok) rss=1908.1 MiB
+=== 32K Q8_0 ===
+[init] model_open=292.6 ms pack=0.6 ms warm=254.8 ms rss=1519.8 MiB
+BENCH_KV L=32768 D=8 kv=q8 kv_mib=756.74 promote_ms=0.0 decode=0.357 tok/s (2802.4 ms/tok, attn_core=2161.57 ms/tok) rss=2286.0 MiB
