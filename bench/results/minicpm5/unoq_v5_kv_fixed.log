@@ -1,0 +1,13 @@
+=== V5 Final 4K & 32K (Contiguous Scores + 4-wide NEON exp + Shared-KV) ===
+[init] model_open=308.8 ms pack=1.1 ms warm=327.9 ms rss=1520.6 MiB
+BENCH_KV L=4096 D=4 kv=fp16 kv_mib=168.82 promote_ms=0.0 decode=2.352 tok/s (425.2 ms/tok, attn_core=203.91 ms/tok) rss=1698.8 MiB
+  KV_VERIFY M=2: 864.3 ms/call (attn_core=541.61 ms/call, 2.03x of M=1, 2.314 tok/s max)
+  KV_VERIFY M=4: 1797.1 ms/call (attn_core=1127.70 ms/call, 4.23x of M=1, 2.226 tok/s max)
+[init] model_open=285.6 ms pack=1.1 ms warm=322.3 ms rss=1520.6 MiB
+BENCH_KV L=4096 D=4 kv=q8 kv_mib=94.96 promote_ms=0.0 decode=2.550 tok/s (392.2 ms/tok, attn_core=196.01 ms/tok) rss=1625.3 MiB
+  KV_VERIFY M=2: 716.0 ms/call (attn_core=395.70 ms/call, 1.83x of M=1, 2.793 tok/s max)
+  KV_VERIFY M=4: 1413.5 ms/call (attn_core=826.74 ms/call, 3.60x of M=1, 2.830 tok/s max)
+[init] model_open=284.9 ms pack=0.6 ms warm=322.5 ms rss=1520.6 MiB
+BENCH_KV L=32768 D=4 kv=q8 kv_mib=761.35 promote_ms=0.0 decode=0.548 tok/s (1825.2 ms/tok, attn_core=1583.46 ms/tok) rss=2291.6 MiB
+  KV_VERIFY M=2: 3489.1 ms/call (attn_core=3092.45 ms/call, 1.91x of M=1, 0.573 tok/s max)
+  KV_VERIFY M=4: 7006.7 ms/call (attn_core=6332.70 ms/call, 3.84x of M=1, 0.571 tok/s max)

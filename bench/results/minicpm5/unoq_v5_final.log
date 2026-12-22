@@ -1,0 +1,81 @@
+=== 1. V5 Final --bench-verify 128,20 ===
+[init] model_open=310.9 ms pack=0.6 ms warm=328.3 ms rss=1520.7 MiB
+BENCH_VERIFY P=128 iters=20 threads=4 pin=1(ok=4) chunk=16 q6c=0/0 kv=auto:fp16 prefill=17405.3 ms (7.35 tok/s)
+  M=1: mean=207.73 med=201.15 ms (4.971 tok/s, 1.00x) p95=254.67 max=280.43 ms | attn_proj=33.72 attn_core=7.95 ffn_gu=79.28 down_q4k=20.55 down_q6k=33.94 lm_head=31.77
+    M=1 slowest(280.43 ms): attn_proj=50.25 attn_core=21.83 ffn_gu=99.21 down_q4k=26.88 down_q6k=50.54 lm_head=31.22
+  M=2: mean=330.66 med=318.56 ms (6.278 tok/s, 1.58x) p95=387.75 max=400.89 ms | attn_proj=49.63 attn_core=14.13 ffn_gu=116.52 down_q4k=38.42 down_q6k=60.87 lm_head=50.22
+  M=3: mean=479.13 med=459.02 ms (6.536 tok/s, 2.28x) p95=594.43 max=600.93 ms | attn_proj=84.73 attn_core=21.65 ffn_gu=180.26 down_q4k=57.43 down_q6k=72.62 lm_head=61.12
+  M=4: mean=603.32 med=575.29 ms (6.953 tok/s, 2.86x) p95=715.97 max=720.02 ms | attn_proj=108.86 attn_core=28.64 ffn_gu=222.18 down_q4k=66.31 down_q6k=93.61 lm_head=81.91
+  Sys: freq=2016 MHz temp=64.8 C rss=1615.4 MiB faults=+155 min/+0 maj csw=+1455 vol/+5232 invol
+=== 2. V5 Final Continuous 128-step --bench-fixed 128,128 ===
+[init] model_open=285.8 ms pack=0.8 ms warm=321.9 ms rss=1520.6 MiB
+BENCH_FIXED P=128 D=128 threads=4 pin=1 kv=auto:fp16
+  TTFT: 16968.9 ms (prefill 7.54 tok/s)
+  Decode M=1: 213.59 ms/tok (4.682 tok/s)
+  Breakdown/tok (ms): embed=2.07 attn_proj=34.05 attn_core=10.72 ffn_gu=80.25 down_q4k=21.02 down_q6k=33.25 lm_head=31.73
+  Verify M=2: 358.08 ms/call (1.68x of M=1, 179.04 ms/tok if all accepted)
+  Verify M=3: 555.73 ms/call (2.60x of M=1, 185.24 ms/tok if all accepted)
+  Verify M=4: 728.91 ms/call (3.41x of M=1, 182.23 ms/tok if all accepted)
+  Memory: kv=84.00 MiB rss=1617.8 MiB temp=68.2 C
+=== 3. Real Prompt ZH (64 tok) ===
+[init] model_open=284.1 ms pack=0.6 ms warm=322.3 ms rss=1520.6 MiB
+Arduino UNO Q 是一款基于 Arduino UNO 开发板的改进版本，具有以下特点：
+
+1. **高性能**：相比于原版 UNO，UNO Q 具有更高的性能和更稳定的运行。
+2. **改进的接口**：提供了更稳定的 USB 接口和更好的 I/O
+[stats] prompt=28 (restored=0) gen=64 tok (128 chars) | TTFT=3750.2 ms | decode=4.701 tok/s (9.6 chars/s) | kv=auto:fp16 (84.00 MiB) | rss=1615.8 MiB | temp=72.9 C
+=== 4. Real Prompt EN (64 tok) ===
+[init] model_open=283.1 ms pack=0.6 ms warm=321.5 ms rss=1520.6 MiB
+Here are three short bullet points explaining the value of edge AI on low-power ARM boards:
+
+*   **Reduced Power Consumption:** Running AI models directly on ARM processors allows for significant energy savings compared to cloud-based solutions, making devices like wearables and IoT sensors more sustainable.
+*   **Lower Latency:** By
+[stats] prompt=30 (restored=0) gen=64 tok (335 chars) | TTFT=4014.6 ms | decode=4.721 tok/s (25.1 chars/s) | kv=auto:fp16 (84.00 MiB) | rss=1616.1 MiB | temp=73.6 C
+=== 5. Real Prompt CODE (64 tok) ===
+[init] model_open=284.3 ms pack=1.0 ms warm=322.0 ms rss=1520.6 MiB
+```c
+#include <stdint.h>
+
+static const uint32_t crc_table[256] = {
+    0x00000000, 0x77073096, 0xEE0E6124, 0x990651B2,
+    0x01FF840F, 0
+[stats] prompt=23 (restored=0) gen=64 tok (136 chars) | TTFT=3144.0 ms | decode=4.791 tok/s (10.3 chars/s) | kv=auto:fp16 (84.00 MiB) | rss=1615.2 MiB | temp=75.2 C
+=== 6. Real Prompt JSON (64 tok) ===
+[init] model_open=285.4 ms pack=0.6 ms warm=322.0 ms rss=1520.7 MiB
+```json
+{"id": "temp_sensor_001", "unit": "C", "min_c": -10, "max_c": 45, "status": "active"}
+```
+[stats] prompt=37 (restored=0) gen=40 tok (97 chars) | TTFT=5124.2 ms | decode=4.681 tok/s (11.6 chars/s) | kv=auto:fp16 (84.00 MiB) | rss=1615.1 MiB | temp=75.8 C
+=== 7. Spec-lookup 0 vs 2 vs 3 (repetitive) ===
+[init] model_open=284.5 ms pack=0.7 ms warm=322.1 ms rss=1520.6 MiB
+Arduino UNO Q Cortex-A53 MiniCPM5-2B NEON engine.
+Arduino UNO Q Cortex-A53 MiniCPM5-2B NEON engine.
+Arduino UNO Q Cortex-A
+[stats] prompt=40 (restored=0) gen=48 tok (122 chars) | TTFT=5261.9 ms | decode=4.811 tok/s (12.5 chars/s) | kv=auto:fp16 (84.00 MiB) | rss=1614.4 MiB | temp=76.4 C
+[init] model_open=282.8 ms pack=0.6 ms warm=321.8 ms rss=1520.7 MiB
+Arduino UNO Q Cortex-A53 MiniCPM5-2B NEON engine.
+Arduino UNO Q Cortex-A53 MiniCPM5-2B NEON engine.
+Arduino UNO Q Cortex-A
+[stats] prompt=40 (restored=0) gen=48 tok (122 chars) | TTFT=5322.3 ms | decode=6.171 tok/s (16.0 chars/s) | kv=auto:fp16 (84.00 MiB) | rss=1614.4 MiB | temp=74.8 C | spec=26/26 (100.0%)
+[init] model_open=289.1 ms pack=0.6 ms warm=322.1 ms rss=1520.6 MiB
+Arduino UNO Q Cortex-A53 MiniCPM5-2B NEON engine.
+Arduino UNO Q Cortex-A53 MiniCPM5-2B NEON engine.
+Arduino UNO Q Cortex-A
+[stats] prompt=40 (restored=0) gen=48 tok (122 chars) | TTFT=5243.4 ms | decode=6.099 tok/s (15.8 chars/s) | kv=auto:fp16 (84.00 MiB) | rss=1614.4 MiB | temp=73.6 C | spec=29/30 (96.7%)
+=== 8. Flash KV Cache Cold -> Exact -> Partial Prefix ===
+--- cold ---
+[init] model_open=287.2 ms pack=0.8 ms warm=321.6 ms rss=1520.7 MiB
+[kv-load] MISS (not_found)
+[kv-save] saved=73 tok (2.99 MiB) in 8.0 ms mode=fp16
+Arduino UNO Q with quad-core ARM Cortex-A53 CPU and 4 GB LPDDR4X RAM.
+[stats] prompt=73 (restored=0) gen=25 tok (69 chars) | TTFT=9684.1 ms | decode=4.467 tok/s (12.8 chars/s) | kv=auto:fp16 (84.00 MiB) | rss=1615.5 MiB | temp=72.0 C
+--- exact warm ---
+[init] model_open=286.8 ms pack=0.6 ms warm=321.2 ms rss=1520.6 MiB
+[kv-load] HIT restored=73/73 exact=1 mode=fp16 load=4.9 ms
+Arduino UNO Q with quad-core ARM Cortex-A53 CPU and 4 GB LPDDR4X RAM.
+[stats] prompt=73 (restored=73) gen=25 tok (69 chars) | TTFT=4.9 ms | decode=4.318 tok/s (12.4 chars/s) | kv=auto:fp16 (84.00 MiB) | rss=1614.1 MiB | temp=72.9 C
+--- partial prefix warm ---
+[init] model_open=283.1 ms pack=1.0 ms warm=322.0 ms rss=1520.7 MiB
+[kv-load] HIT restored=57/73 exact=0 mode=fp16 load=5.6 ms
+4 GB of LPDDR4X RAM.
+[stats] prompt=73 (restored=57) gen=10 tok (20 chars) | TTFT=2234.8 ms | decode=4.272 tok/s (9.5 chars/s) | kv=auto:fp16 (84.00 MiB) | rss=1613.7 MiB | temp=73.9 C

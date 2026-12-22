@@ -203,7 +203,7 @@ void Session::init(const ModelView &model, const SessionConfig &cfg) {
             rope_sin_[size_t(p) * 64 + size_t(j)] = float(std::sin(ang));
         }
     }
-    rope_cache_pos_ = {-1, -1, -1, -1};
+    rope_cache_pos_.fill(-1);
 
     x.resize(2048);
     h.resize(2048);
@@ -306,7 +306,7 @@ bool Session::ensure_kv_capacity(int needed_len, int valid_len) {
 }
 
 void Session::fill_rope(int abs_pos) const {
-    const size_t s = size_t(abs_pos & 3);
+    const size_t s = size_t(abs_pos & 31);
     if (rope_cache_pos_[s] == abs_pos) return;
     for (int j = 0; j < 64; ++j) {
         double ang = double(abs_pos) * inv_freq_[size_t(j)];
@@ -319,13 +319,13 @@ void Session::fill_rope(int abs_pos) const {
 const float *Session::rope_cos(int abs_pos) const {
     if (abs_pos < rope_table_len_) return &rope_cos_[size_t(abs_pos) * 64];
     fill_rope(abs_pos);
-    return rope_cos_cache_[size_t(abs_pos & 3)].data();
+    return rope_cos_cache_[size_t(abs_pos & 31)].data();
 }
 
 const float *Session::rope_sin(int abs_pos) const {
     if (abs_pos < rope_table_len_) return &rope_sin_[size_t(abs_pos) * 64];
     fill_rope(abs_pos);
-    return rope_sin_cache_[size_t(abs_pos & 3)].data();
+    return rope_sin_cache_[size_t(abs_pos & 31)].data();
 }
 
 void Session::write_kv(int layer, int abs_pos, const float *k_in, const float *v_in) {
@@ -556,10 +556,18 @@ KvCacheLoadResult Session::load_kv_cache(const ModelView &model,
         std::fclose(f); res.reason = "exceeds_max_context"; return res;
     }
 
+    // Never use a compressed prefix to emulate an earlier FP16 branch.
+    if (cfg_.kv_precision == KvPrecision::Auto && file_q8 &&
+        cfg_.kv_q8_threshold > 0 && restore_len <= cfg_.kv_q8_threshold) {
+        std::fclose(f);
+        res.reason = "auto_precision_miss";
+        return res;
+    }
     reset();
-    const int target_total = target_ids ? int(target_ids->size()) : restore_len;
-    if (cfg_.kv_precision == KvPrecision::Auto) {
-        if (file_q8 || target_total > kv_cap_) alloc_q8(cfg_.max_context);
+    if (cfg_.kv_precision == KvPrecision::Auto && !is_q8_) {
+        // Promote on the first committed suffix token beyond the threshold,
+        // not when the requested prompt first becomes known.
+        if (file_q8 || restore_len > kv_cap_) alloc_q8(cfg_.max_context);
     }
 
     const bool sess_fp32 = (cfg_.kv_precision == KvPrecision::FP32);

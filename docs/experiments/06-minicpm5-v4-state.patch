@@ -1,0 +1,64 @@
+--- a/src/minicpm5/forward.cpp
++++ b/src/minicpm5/forward.cpp
+@@ -852,6 +852,8 @@
+         throw std::runtime_error("Prefill exceeds max_context (" + std::to_string(start_pos + n) +
+                                  " > " + std::to_string(sess.max_context()) + ")");
+     }
++    // A KV-only append has no prediction for its new end position.
++    sess.clear_last_greedy_state();
+     const bool can_batch = (opts_.backend == Backend::NeonA8) && (!dumper || !dumper->enabled) &&
+                            packed_[0].q != nullptr && packed_[0].gate_up != nullptr &&
+                            (packed_[0].down_q4 != nullptr || packed_[0].down_q6 != nullptr);
+@@ -1010,8 +1012,16 @@
+         }
+     }
+ 
++    const double t_pf0 = now_ms();
++    // Rewinding a promoted session cannot recover FP16 rows. Recompute if
++    // any row below the threshold will be evaluated on the new branch.
++    if (sess.kv_precision() == KvPrecision::Auto && sess.is_q8() &&
++        sess.kv_q8_threshold() > 0 &&
++        (common < sess.kv_q8_threshold() ||
++         int(prompt_ids.size()) <= sess.kv_q8_threshold())) {
++        common = 0;
++    }
+     int32_t next_id = -1;
+-    const double t_pf0 = now_ms();
+     if (allow_reuse && common == int(prompt_ids.size()) && sess.pos() == common &&
+         samp.greedy && sess.has_last_state()) {
+         res.restored_tokens = common;
+@@ -1072,7 +1082,9 @@
+                 //   2) remaining context capacity
+                 //   3) safe_spec_max_m() so Auto FP16->Q8_0 never promotes prematurely on rejected drafts!
+                 int max_room = std::min(n_draft, rem_gen - 1);
+-                max_room = std::min(max_room, sess.max_context() - sess.pos() - 1);
++                // Match the single-step limit. Reserve room for next_id
++                // (not yet in KV) and the bonus output after a full match.
++                max_room = std::min(max_room, sess.max_context() - sess.pos() - 2);
+                 max_room = std::min(max_room, sess.safe_spec_max_m(max_room + 1) - 1);
+                 if (max_room > 0) {
+                     const int M = max_room + 1;
+--- a/src/minicpm5/session.cpp
++++ b/src/minicpm5/session.cpp
+@@ -556,10 +556,18 @@
+         std::fclose(f); res.reason = "exceeds_max_context"; return res;
+     }
+ 
++    // Never use a compressed prefix to emulate an earlier FP16 branch.
++    if (cfg_.kv_precision == KvPrecision::Auto && file_q8 &&
++        cfg_.kv_q8_threshold > 0 && restore_len <= cfg_.kv_q8_threshold) {
++        std::fclose(f);
++        res.reason = "auto_precision_miss";
++        return res;
++    }
+     reset();
+-    const int target_total = target_ids ? int(target_ids->size()) : restore_len;
+-    if (cfg_.kv_precision == KvPrecision::Auto) {
+-        if (file_q8 || target_total > kv_cap_) alloc_q8(cfg_.max_context);
++    if (cfg_.kv_precision == KvPrecision::Auto && !is_q8_) {
++        // Promote on the first committed suffix token beyond the threshold,
++        // not when the requested prompt first becomes known.
++        if (file_q8 || restore_len > kv_cap_) alloc_q8(cfg_.max_context);
+     }
+ 
+     const bool sess_fp32 = (cfg_.kv_precision == KvPrecision::FP32);

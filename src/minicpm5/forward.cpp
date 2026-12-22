@@ -185,19 +185,23 @@ void Engine::release_mmaps() {
         q4k_mmap_bytes_ = 0;
     }
     if (q6k_fd_ >= 0) {
-        const uint8_t *base = reinterpret_cast<const uint8_t *>(q6k_ptr_) - sizeof(SidecarHeader);
+        const void *p = q6kc_ptr_ ? static_cast<const void *>(q6kc_ptr_) : static_cast<const void *>(q6k_ptr_);
+        const uint8_t *base = reinterpret_cast<const uint8_t *>(p) - sizeof(SidecarHeader);
         ::munmap(const_cast<uint8_t *>(base), q6k_mmap_bytes_);
         ::close(q6k_fd_);
         q6k_fd_ = -1;
         q6k_ptr_ = nullptr;
+        q6kc_ptr_ = nullptr;
         q6k_mmap_bytes_ = 0;
     }
     if (head_fd_ >= 0) {
-        const uint8_t *base = reinterpret_cast<const uint8_t *>(head_ptr_) - sizeof(SidecarHeader);
+        const void *p = headc_ptr_ ? static_cast<const void *>(headc_ptr_) : static_cast<const void *>(head_ptr_);
+        const uint8_t *base = reinterpret_cast<const uint8_t *>(p) - sizeof(SidecarHeader);
         ::munmap(const_cast<uint8_t *>(base), head_mmap_bytes_);
         ::close(head_fd_);
         head_fd_ = -1;
         head_ptr_ = nullptr;
+        headc_ptr_ = nullptr;
         head_mmap_bytes_ = 0;
     }
 }
@@ -336,7 +340,7 @@ void Engine::prepare_packed_weights() {
         }
     }
 
-    // 2. Pack Q6_K layer weights (V and Down on the 21 Q6_K layers)
+    // 2. Pack Q6_K layer weights (V and Down on the 21 Q6_K layers): PackedQ6K8 or compact PackedQ6K6
     if (opts_.pack_q6k_panels) {
         size_t total_q6 = 0;
         for (int l = 0; l < kNumLayers; ++l) {
@@ -345,72 +349,139 @@ void Engine::prepare_packed_weights() {
             if (lw.ffn_down->type == GgufType::Q6_K) total_q6 += panels_for(lw.ffn_down);
         }
 
-        const bool mapped = !opts_.q6k_cache_path.empty() &&
-                            try_mmap_sidecar(opts_.q6k_cache_path, "CPM5Q6K1", fp, total_q6,
-                                             q6k_fd_, q6k_ptr_, q6k_mmap_bytes_);
-        if (!mapped) {
-            q6k_ram_.resize(total_q6);
+        if (opts_.compact_q6_down) {
+            const bool mapped = !opts_.q6k_cache_path.empty() &&
+                                try_mmap_sidecar(opts_.q6k_cache_path, "CPM5Q6C1", fp, total_q6,
+                                                 q6k_fd_, q6kc_ptr_, q6k_mmap_bytes_);
+            if (!mapped) {
+                q6kc_ram_.resize(total_q6);
+                size_t off = 0;
+                for (int l = 0; l < kNumLayers; ++l) {
+                    const auto &lw = model_->layers[size_t(l)];
+                    if (lw.attn_v->type == GgufType::Q6_K) {
+                        neon::pack_q6_k_6bit(*lw.attn_v, q6kc_ram_.data() + off, *pool_);
+                        off += panels_for(lw.attn_v);
+                    }
+                    if (lw.ffn_down->type == GgufType::Q6_K) {
+                        neon::pack_q6_k_6bit(*lw.ffn_down, q6kc_ram_.data() + off, *pool_);
+                        off += panels_for(lw.ffn_down);
+                    }
+                }
+                if (!opts_.q6k_cache_path.empty() &&
+                    save_sidecar_atomic(opts_.q6k_cache_path, "CPM5Q6C1", fp, q6kc_ram_.data(), total_q6)) {
+                    q6kc_ram_.clear();
+                    q6kc_ram_.shrink_to_fit();
+                    if (!try_mmap_sidecar(opts_.q6k_cache_path, "CPM5Q6C1", fp, total_q6,
+                                          q6k_fd_, q6kc_ptr_, q6k_mmap_bytes_)) {
+                        throw std::runtime_error("Failed to mmap newly written q6k6 cache: " + opts_.q6k_cache_path);
+                    }
+                } else {
+                    q6kc_ptr_ = q6kc_ram_.data();
+                }
+            }
             size_t off = 0;
             for (int l = 0; l < kNumLayers; ++l) {
                 const auto &lw = model_->layers[size_t(l)];
+                auto &pl = packed_[size_t(l)];
                 if (lw.attn_v->type == GgufType::Q6_K) {
-                    neon::pack_q6_k_8bit(*lw.attn_v, q6k_ram_.data() + off, *pool_);
+                    pl.v_q6c = q6kc_ptr_ + off;
                     off += panels_for(lw.attn_v);
+                    advise_dontneed_tensor(lw.attn_v);
                 }
                 if (lw.ffn_down->type == GgufType::Q6_K) {
-                    neon::pack_q6_k_8bit(*lw.ffn_down, q6k_ram_.data() + off, *pool_);
+                    pl.down_q6c = q6kc_ptr_ + off;
                     off += panels_for(lw.ffn_down);
+                    advise_dontneed_tensor(lw.ffn_down);
                 }
             }
-            if (!opts_.q6k_cache_path.empty() &&
-                save_sidecar_atomic(opts_.q6k_cache_path, "CPM5Q6K1", fp, q6k_ram_.data(), total_q6)) {
-                q6k_ram_.clear();
-                q6k_ram_.shrink_to_fit();
-                if (!try_mmap_sidecar(opts_.q6k_cache_path, "CPM5Q6K1", fp, total_q6,
-                                      q6k_fd_, q6k_ptr_, q6k_mmap_bytes_)) {
-                    throw std::runtime_error("Failed to mmap newly written q6k cache: " + opts_.q6k_cache_path);
+        } else {
+            const bool mapped = !opts_.q6k_cache_path.empty() &&
+                                try_mmap_sidecar(opts_.q6k_cache_path, "CPM5Q6K1", fp, total_q6,
+                                                 q6k_fd_, q6k_ptr_, q6k_mmap_bytes_);
+            if (!mapped) {
+                q6k_ram_.resize(total_q6);
+                size_t off = 0;
+                for (int l = 0; l < kNumLayers; ++l) {
+                    const auto &lw = model_->layers[size_t(l)];
+                    if (lw.attn_v->type == GgufType::Q6_K) {
+                        neon::pack_q6_k_8bit(*lw.attn_v, q6k_ram_.data() + off, *pool_);
+                        off += panels_for(lw.attn_v);
+                    }
+                    if (lw.ffn_down->type == GgufType::Q6_K) {
+                        neon::pack_q6_k_8bit(*lw.ffn_down, q6k_ram_.data() + off, *pool_);
+                        off += panels_for(lw.ffn_down);
+                    }
                 }
-            } else {
-                q6k_ptr_ = q6k_ram_.data();
+                if (!opts_.q6k_cache_path.empty() &&
+                    save_sidecar_atomic(opts_.q6k_cache_path, "CPM5Q6K1", fp, q6k_ram_.data(), total_q6)) {
+                    q6k_ram_.clear();
+                    q6k_ram_.shrink_to_fit();
+                    if (!try_mmap_sidecar(opts_.q6k_cache_path, "CPM5Q6K1", fp, total_q6,
+                                          q6k_fd_, q6k_ptr_, q6k_mmap_bytes_)) {
+                        throw std::runtime_error("Failed to mmap newly written q6k cache: " + opts_.q6k_cache_path);
+                    }
+                } else {
+                    q6k_ptr_ = q6k_ram_.data();
+                }
             }
-        }
-
-        size_t off = 0;
-        for (int l = 0; l < kNumLayers; ++l) {
-            const auto &lw = model_->layers[size_t(l)];
-            auto &pl = packed_[size_t(l)];
-            if (lw.attn_v->type == GgufType::Q6_K) {
-                pl.v_q6 = q6k_ptr_ + off;
-                off += panels_for(lw.attn_v);
-                advise_dontneed_tensor(lw.attn_v);
-            }
-            if (lw.ffn_down->type == GgufType::Q6_K) {
-                pl.down_q6 = q6k_ptr_ + off;
-                off += panels_for(lw.ffn_down);
-                advise_dontneed_tensor(lw.ffn_down);
+            size_t off = 0;
+            for (int l = 0; l < kNumLayers; ++l) {
+                const auto &lw = model_->layers[size_t(l)];
+                auto &pl = packed_[size_t(l)];
+                if (lw.attn_v->type == GgufType::Q6_K) {
+                    pl.v_q6 = q6k_ptr_ + off;
+                    off += panels_for(lw.attn_v);
+                    advise_dontneed_tensor(lw.attn_v);
+                }
+                if (lw.ffn_down->type == GgufType::Q6_K) {
+                    pl.down_q6 = q6k_ptr_ + off;
+                    off += panels_for(lw.ffn_down);
+                    advise_dontneed_tensor(lw.ffn_down);
+                }
             }
         }
     }
 
-    // 3. Pack Q6_K LM head (output.weight [130560 x 2048])
+    // 3. Pack Q6_K LM head (output.weight [130560 x 2048]): PackedQ6K8 or compact PackedQ6K6
     if (opts_.unpack_head_8bit) {
         const size_t head_panels = panels_for(model_->output);
-        const bool mapped = !opts_.head_cache_path.empty() &&
-                            try_mmap_sidecar(opts_.head_cache_path, "CPM5HD61", fp, head_panels,
-                                             head_fd_, head_ptr_, head_mmap_bytes_);
-        if (!mapped) {
-            head_ram_.resize(head_panels);
-            neon::pack_q6_k_8bit(*model_->output, head_ram_.data(), *pool_);
-            if (!opts_.head_cache_path.empty() &&
-                save_sidecar_atomic(opts_.head_cache_path, "CPM5HD61", fp, head_ram_.data(), head_panels)) {
-                head_ram_.clear();
-                head_ram_.shrink_to_fit();
-                if (!try_mmap_sidecar(opts_.head_cache_path, "CPM5HD61", fp, head_panels,
-                                      head_fd_, head_ptr_, head_mmap_bytes_)) {
-                    throw std::runtime_error("Failed to mmap newly written head cache: " + opts_.head_cache_path);
+        if (opts_.compact_q6_head) {
+            const bool mapped = !opts_.head_cache_path.empty() &&
+                                try_mmap_sidecar(opts_.head_cache_path, "CPM5H6C1", fp, head_panels,
+                                                 head_fd_, headc_ptr_, head_mmap_bytes_);
+            if (!mapped) {
+                headc_ram_.resize(head_panels);
+                neon::pack_q6_k_6bit(*model_->output, headc_ram_.data(), *pool_);
+                if (!opts_.head_cache_path.empty() &&
+                    save_sidecar_atomic(opts_.head_cache_path, "CPM5H6C1", fp, headc_ram_.data(), head_panels)) {
+                    headc_ram_.clear();
+                    headc_ram_.shrink_to_fit();
+                    if (!try_mmap_sidecar(opts_.head_cache_path, "CPM5H6C1", fp, head_panels,
+                                          head_fd_, headc_ptr_, head_mmap_bytes_)) {
+                        throw std::runtime_error("Failed to mmap newly written head6 cache: " + opts_.head_cache_path);
+                    }
+                } else {
+                    headc_ptr_ = headc_ram_.data();
                 }
-            } else {
-                head_ptr_ = head_ram_.data();
+            }
+        } else {
+            const bool mapped = !opts_.head_cache_path.empty() &&
+                                try_mmap_sidecar(opts_.head_cache_path, "CPM5HD61", fp, head_panels,
+                                                 head_fd_, head_ptr_, head_mmap_bytes_);
+            if (!mapped) {
+                head_ram_.resize(head_panels);
+                neon::pack_q6_k_8bit(*model_->output, head_ram_.data(), *pool_);
+                if (!opts_.head_cache_path.empty() &&
+                    save_sidecar_atomic(opts_.head_cache_path, "CPM5HD61", fp, head_ram_.data(), head_panels)) {
+                    head_ram_.clear();
+                    head_ram_.shrink_to_fit();
+                    if (!try_mmap_sidecar(opts_.head_cache_path, "CPM5HD61", fp, head_panels,
+                                          head_fd_, head_ptr_, head_mmap_bytes_)) {
+                        throw std::runtime_error("Failed to mmap newly written head cache: " + opts_.head_cache_path);
+                    }
+                } else {
+                    head_ptr_ = head_ram_.data();
+                }
             }
         }
         advise_dontneed_tensor(model_->output);
@@ -431,13 +502,15 @@ uint64_t Engine::warm_weights() const {
     if (q4k_ptr_ && q4k_mmap_bytes_ > sizeof(SidecarHeader)) {
         touch(q4k_ptr_, q4k_mmap_bytes_ - sizeof(SidecarHeader));
     }
-    if (q6k_ptr_ && q6k_mmap_bytes_ > sizeof(SidecarHeader)) {
-        touch(q6k_ptr_, q6k_mmap_bytes_ - sizeof(SidecarHeader));
+    const void *q6p = q6kc_ptr_ ? static_cast<const void *>(q6kc_ptr_) : static_cast<const void *>(q6k_ptr_);
+    if (q6p && q6k_mmap_bytes_ > sizeof(SidecarHeader)) {
+        touch(q6p, q6k_mmap_bytes_ - sizeof(SidecarHeader));
     }
-    if (head_ptr_ && head_mmap_bytes_ > sizeof(SidecarHeader)) {
-        touch(head_ptr_, head_mmap_bytes_ - sizeof(SidecarHeader));
+    const void *hdp = headc_ptr_ ? static_cast<const void *>(headc_ptr_) : static_cast<const void *>(head_ptr_);
+    if (hdp && head_mmap_bytes_ > sizeof(SidecarHeader)) {
+        touch(hdp, head_mmap_bytes_ - sizeof(SidecarHeader));
     }
-    if (!q4k_ptr_ || !q6k_ptr_ || !head_ptr_) {
+    if (!q4k_ptr_ || !q6p || !hdp) {
         sink += model_->warm_hot_weights();
     }
     return sink;
@@ -466,7 +539,7 @@ void Engine::apply_rope_inplace(float *vec, int n_heads, const float *cos_t, con
 }
 
 void Engine::matvec_weight_single(const TensorView &W,
-                                  const neon::PackedQ4K4 *pq4, const neon::PackedQ6K8 *pq6,
+                                  const neon::PackedQ4K4 *pq4, const neon::PackedQ6K8 *pq6, const neon::PackedQ6K6 *pq6c,
                                   const float *x_f32, const neon::BlockA8K *x_a8,
                                   float *y, bool is_down) {
     const int rows = int(W.ne[1]);
@@ -480,7 +553,8 @@ void Engine::matvec_weight_single(const TensorView &W,
                 neon::matvec_q4_k_a8(W, x_a8, y, *pool_);
             }
         } else {
-            if (pq6) neon::matvec_q6k8_m1(pq6, rows, cols, x_a8, y, *pool_);
+            if (pq6c) neon::matvec_q6k6_m1(pq6c, rows, cols, x_a8, y, *pool_);
+            else if (pq6) neon::matvec_q6k8_m1(pq6, rows, cols, x_a8, y, *pool_);
             else neon::matvec_q6_k_a8(W, x_a8, y, *pool_);
         }
         return;
@@ -493,7 +567,7 @@ void Engine::matvec_weight_single(const TensorView &W,
 }
 
 void Engine::matvec_weight_batch(const TensorView &W,
-                                 const neon::PackedQ4K4 *pq4, const neon::PackedQ6K8 *pq6,
+                                 const neon::PackedQ4K4 *pq4, const neon::PackedQ6K8 *pq6, const neon::PackedQ6K6 *pq6c,
                                  int M, const neon::BlockA8K *const xs[4], float *const ys[4],
                                  bool is_down) {
     const int rows = int(W.ne[1]);
@@ -513,7 +587,11 @@ void Engine::matvec_weight_batch(const TensorView &W,
             for (int m = 0; m < M; ++m) neon::matvec_q4_k_a8(W, xs[m], ys[m], *pool_);
         }
     } else {
-        if (pq6) {
+        if (pq6c) {
+            if (M == 2) neon::matvec_q6k6_m2(pq6c, rows, cols, xs[0], xs[1], ys[0], ys[1], *pool_);
+            else if (M == 3) neon::matvec_q6k6_m3(pq6c, rows, cols, xs[0], xs[1], xs[2], ys[0], ys[1], ys[2], *pool_);
+            else neon::matvec_q6k6_m4(pq6c, rows, cols, xs[0], xs[1], xs[2], xs[3], ys[0], ys[1], ys[2], ys[3], *pool_);
+        } else if (pq6) {
             if (M == 2) neon::matvec_q6k8_m2(pq6, rows, cols, xs[0], xs[1], ys[0], ys[1], *pool_);
             else if (M == 3) neon::matvec_q6k8_m3(pq6, rows, cols, xs[0], xs[1], xs[2], ys[0], ys[1], ys[2], *pool_);
             else neon::matvec_q6k8_m4(pq6, rows, cols, xs[0], xs[1], xs[2], xs[3], ys[0], ys[1], ys[2], ys[3], *pool_);
@@ -537,13 +615,13 @@ void Engine::run_layer_single(Session &sess, int layer_idx, int abs_pos,
     if (opts_.backend == Backend::NeonA8) {
         neon::quantize_a8k(sess.h.data(), a8_h_[0].data(), kHidden);
     }
-    if (opts_.backend == Backend::NeonA8 && pl.q && pl.k && (pl.v_q4 || pl.v_q6)) {
-        neon::matvec_qkv_m1(pl.q, pl.k, pl.v_q4, pl.v_q6, kHidden, kNumKvHeads * kHeadDim, kHidden,
+    if (opts_.backend == Backend::NeonA8 && pl.q && pl.k && (pl.v_q4 || pl.v_q6 || pl.v_q6c)) {
+        neon::matvec_qkv_m1(pl.q, pl.k, pl.v_q4, pl.v_q6, pl.v_q6c, kHidden, kNumKvHeads * kHeadDim, kHidden,
                             a8_h_[0].data(), sess.q.data(), sess.k.data(), sess.v.data(), *pool_);
     } else {
-        matvec_weight_single(*lw.attn_q, pl.q, nullptr, sess.h.data(), a8_h_[0].data(), sess.q.data(), false);
-        matvec_weight_single(*lw.attn_k, pl.k, nullptr, sess.h.data(), a8_h_[0].data(), sess.k.data(), false);
-        matvec_weight_single(*lw.attn_v, pl.v_q4, pl.v_q6, sess.h.data(), a8_h_[0].data(), sess.v.data(), false);
+        matvec_weight_single(*lw.attn_q, pl.q, nullptr, nullptr, sess.h.data(), a8_h_[0].data(), sess.q.data(), false);
+        matvec_weight_single(*lw.attn_k, pl.k, nullptr, nullptr, sess.h.data(), a8_h_[0].data(), sess.k.data(), false);
+        matvec_weight_single(*lw.attn_v, pl.v_q4, pl.v_q6, pl.v_q6c, sess.h.data(), a8_h_[0].data(), sess.v.data(), false);
     }
 
     apply_rope_inplace(sess.q.data(), kNumQHeads, sess.rope_cos(abs_pos), sess.rope_sin(abs_pos));
@@ -568,7 +646,7 @@ void Engine::run_layer_single(Session &sess, int layer_idx, int abs_pos,
     if (opts_.backend == Backend::NeonA8) {
         neon::quantize_a8k(sess.attn_out.data(), a8_attn_[0].data(), kHidden);
     }
-    matvec_weight_single(*lw.attn_output, pl.o, nullptr, sess.attn_out.data(), a8_attn_[0].data(), sess.ffn_out.data(), false);
+    matvec_weight_single(*lw.attn_output, pl.o, nullptr, nullptr, sess.attn_out.data(), a8_attn_[0].data(), sess.ffn_out.data(), false);
     vec_add(x, sess.ffn_out.data(), kHidden);
 
     const double t_f0 = timing ? now_ms() : 0.0;
@@ -581,7 +659,7 @@ void Engine::run_layer_single(Session &sess, int layer_idx, int abs_pos,
         neon::ffn_gate_up_silu_a8_m1(pl.gate_up, kFfn, kHidden, a8_h_[0].data(), a8_ffn_[0].data(), *pool_);
         const double t_fd0 = timing ? now_ms() : 0.0;
         if (timing) timing->ffn_gu_ms += (t_fd0 - t_f0);
-        matvec_weight_single(*lw.ffn_down, pl.down_q4, pl.down_q6, nullptr, a8_ffn_[0].data(), sess.ffn_out.data(), true);
+        matvec_weight_single(*lw.ffn_down, pl.down_q4, pl.down_q6, pl.down_q6c, nullptr, a8_ffn_[0].data(), sess.ffn_out.data(), true);
         if (timing) {
             double dt = now_ms() - t_fd0;
             if (lw.ffn_down->type == GgufType::Q6_K) timing->ffn_down_q6k_ms += dt;
@@ -591,15 +669,15 @@ void Engine::run_layer_single(Session &sess, int layer_idx, int abs_pos,
         if (opts_.backend == Backend::NeonA8) {
             neon::quantize_a8k(sess.h.data(), a8_h_[0].data(), kHidden);
         }
-        matvec_weight_single(*lw.ffn_gate, nullptr, nullptr, sess.h.data(), a8_h_[0].data(), sess.ffn_gate.data(), false);
-        matvec_weight_single(*lw.ffn_up, nullptr, nullptr, sess.h.data(), a8_h_[0].data(), sess.ffn_up.data(), false);
+        matvec_weight_single(*lw.ffn_gate, nullptr, nullptr, nullptr, sess.h.data(), a8_h_[0].data(), sess.ffn_gate.data(), false);
+        matvec_weight_single(*lw.ffn_up, nullptr, nullptr, nullptr, sess.h.data(), a8_h_[0].data(), sess.ffn_up.data(), false);
         silu_mul_scalar(sess.ffn_gate.data(), sess.ffn_up.data(), sess.ffn_gate.data(), kFfn);
         if (opts_.backend == Backend::NeonA8) {
             neon::quantize_a8k(sess.ffn_gate.data(), a8_ffn_[0].data(), kFfn);
         }
         const double t_fd0 = timing ? now_ms() : 0.0;
         if (timing) timing->ffn_gu_ms += (t_fd0 - t_f0);
-        matvec_weight_single(*lw.ffn_down, pl.down_q4, pl.down_q6, sess.ffn_gate.data(), a8_ffn_[0].data(), sess.ffn_out.data(), true);
+        matvec_weight_single(*lw.ffn_down, pl.down_q4, pl.down_q6, pl.down_q6c, sess.ffn_gate.data(), a8_ffn_[0].data(), sess.ffn_out.data(), true);
         if (timing) {
             double dt = now_ms() - t_fd0;
             if (lw.ffn_down->type == GgufType::Q6_K) timing->ffn_down_q6k_ms += dt;
@@ -634,13 +712,13 @@ void Engine::run_layer_batch(Session &sess, int layer_idx, int abs_pos0, int M,
         neon::rms_norm_f32(xs[m], lw.attn_norm->f32(), bh_[m].data(), kHidden, eps);
         neon::quantize_a8k(bh_[m].data(), a8_h_[m].data(), kHidden);
     }
-    if (pl.q && pl.k && (pl.v_q4 || pl.v_q6)) {
-        neon::matvec_qkv_batch(pl.q, pl.k, pl.v_q4, pl.v_q6, kHidden, kNumKvHeads * kHeadDim, kHidden,
+    if (pl.q && pl.k && (pl.v_q4 || pl.v_q6 || pl.v_q6c)) {
+        neon::matvec_qkv_batch(pl.q, pl.k, pl.v_q4, pl.v_q6, pl.v_q6c, kHidden, kNumKvHeads * kHeadDim, kHidden,
                                M, a8_h_ptrs, q_ptrs, k_ptrs, v_ptrs, *pool_);
     } else {
-        matvec_weight_batch(*lw.attn_q, pl.q, nullptr, M, a8_h_ptrs, q_ptrs, false);
-        matvec_weight_batch(*lw.attn_k, pl.k, nullptr, M, a8_h_ptrs, k_ptrs, false);
-        matvec_weight_batch(*lw.attn_v, pl.v_q4, pl.v_q6, M, a8_h_ptrs, v_ptrs, false);
+        matvec_weight_batch(*lw.attn_q, pl.q, nullptr, nullptr, M, a8_h_ptrs, q_ptrs, false);
+        matvec_weight_batch(*lw.attn_k, pl.k, nullptr, nullptr, M, a8_h_ptrs, k_ptrs, false);
+        matvec_weight_batch(*lw.attn_v, pl.v_q4, pl.v_q6, pl.v_q6c, M, a8_h_ptrs, v_ptrs, false);
     }
 
     for (int m = 0; m < M; ++m) {
@@ -660,7 +738,7 @@ void Engine::run_layer_batch(Session &sess, int layer_idx, int abs_pos0, int M,
     if (timing) timing->attn_core_ms += (t_ao0 - t_ac0);
 
     for (int m = 0; m < M; ++m) neon::quantize_a8k(attn_ptrs[m], a8_attn_[m].data(), kHidden);
-    matvec_weight_batch(*lw.attn_output, pl.o, nullptr, M, a8_o_ptrs, o_ptrs, false);
+    matvec_weight_batch(*lw.attn_output, pl.o, nullptr, nullptr, M, a8_o_ptrs, o_ptrs, false);
     for (int m = 0; m < M; ++m) vec_add(xs[m], o_ptrs[m], kHidden);
 
     const double t_f0 = timing ? now_ms() : 0.0;
@@ -687,7 +765,7 @@ void Engine::run_layer_batch(Session &sess, int layer_idx, int abs_pos0, int M,
     const double t_fd0 = timing ? now_ms() : 0.0;
     if (timing) timing->ffn_gu_ms += (t_fd0 - t_f0);
 
-    matvec_weight_batch(*lw.ffn_down, pl.down_q4, pl.down_q6, M, a8_f_ptrs, ffn_ptrs, true);
+    matvec_weight_batch(*lw.ffn_down, pl.down_q4, pl.down_q6, pl.down_q6c, M, a8_f_ptrs, ffn_ptrs, true);
     if (timing) {
         double dt = now_ms() - t_fd0;
         if (lw.ffn_down->type == GgufType::Q6_K) timing->ffn_down_q6k_ms += dt;
@@ -733,7 +811,7 @@ void Engine::run_layer_prefill_batch(Session &sess, int layer_idx, int abs_pos0,
         neon::rms_norm_f32(xs[b], lw.attn_norm->f32(), bh_[b].data(), kHidden, eps);
         neon::quantize_a8k(bh_[b].data(), a8_h_[b].data(), kHidden);
     }
-    neon::matvec_qkv_batch(pl.q, pl.k, pl.v_q4, pl.v_q6, kHidden, kNumKvHeads * kHeadDim, kHidden,
+    neon::matvec_qkv_batch(pl.q, pl.k, pl.v_q4, pl.v_q6, pl.v_q6c, kHidden, kNumKvHeads * kHeadDim, kHidden,
                            B, a8_h_ptrs, q_ptrs, k_ptrs, v_ptrs, *pool_);
 
     for (int b = 0; b < B; ++b) {
@@ -772,6 +850,9 @@ void Engine::run_layer_prefill_batch(Session &sess, int layer_idx, int abs_pos0,
     if (pl.down_q4) {
         neon::matvec_q4k4_prefill_batch(pl.down_q4, kHidden, kFfn, B, a8_f_ptrs, ffn_ptrs, *pool_);
         if (timing) timing->ffn_down_q4k_ms += (now_ms() - t_fd0);
+    } else if (pl.down_q6c) {
+        neon::matvec_q6k6_prefill_batch(pl.down_q6c, kHidden, kFfn, B, a8_f_ptrs, ffn_ptrs, *pool_);
+        if (timing) timing->ffn_down_q6k_ms += (now_ms() - t_fd0);
     } else {
         neon::matvec_q6k8_prefill_batch(pl.down_q6, kHidden, kFfn, B, a8_f_ptrs, ffn_ptrs, *pool_);
         if (timing) timing->ffn_down_q6k_ms += (now_ms() - t_fd0);
@@ -788,18 +869,23 @@ int32_t Engine::run_lm_head_single(Session &sess, const float *x, const Sampling
         dumper->save_f32("last_x_norm", sess.h.data(), kHidden);
     }
 
+    const bool has_head = (head_ptr_ != nullptr || headc_ptr_ != nullptr);
     const bool need_full = opts_.keep_full_logits || (dumper && dumper->enabled) ||
-                           opts_.backend != Backend::NeonA8 || !head_ptr_;
+                           opts_.backend != Backend::NeonA8 || !has_head;
     int32_t next_id = 0;
 
-    if (opts_.backend == Backend::NeonA8 && head_ptr_) {
+    if (opts_.backend == Backend::NeonA8 && has_head) {
         neon::quantize_a8k(sess.h.data(), a8_h_[0].data(), kHidden);
         float *full_ptr = need_full ? sess.logits.data() : nullptr;
         if (samp.greedy) {
-            next_id = neon::lm_head_q6k8_argmax_m1(head_ptr_, vocab, kHidden, a8_h_[0].data(), full_ptr, *pool_);
+            next_id = headc_ptr_
+                ? neon::lm_head_q6k6_argmax_m1(headc_ptr_, vocab, kHidden, a8_h_[0].data(), full_ptr, *pool_)
+                : neon::lm_head_q6k8_argmax_m1(head_ptr_, vocab, kHidden, a8_h_[0].data(), full_ptr, *pool_);
         } else {
             int k = samp.top_k > 0 ? samp.top_k : 64;
-            auto top = neon::lm_head_q6k8_topk_m1(head_ptr_, vocab, kHidden, a8_h_[0].data(), k, full_ptr, *pool_);
+            auto top = headc_ptr_
+                ? neon::lm_head_q6k6_topk_m1(headc_ptr_, vocab, kHidden, a8_h_[0].data(), k, full_ptr, *pool_)
+                : neon::lm_head_q6k8_topk_m1(head_ptr_, vocab, kHidden, a8_h_[0].data(), k, full_ptr, *pool_);
             next_id = sample_from_topk(top, samp, sess.rng());
         }
     } else if (opts_.backend == Backend::NeonA8) {
@@ -820,7 +906,8 @@ int32_t Engine::run_lm_head_single(Session &sess, const float *x, const Sampling
 
 void Engine::run_lm_head_batch(Session &sess, int M, const float *const xs[4],
                                const SamplingParams &samp, int32_t *next_out, StepTiming *timing) {
-    if (M == 1 || !samp.greedy || opts_.backend != Backend::NeonA8 || !head_ptr_) {
+    const bool has_head = (head_ptr_ != nullptr || headc_ptr_ != nullptr);
+    if (M == 1 || !samp.greedy || opts_.backend != Backend::NeonA8 || !has_head) {
         for (int m = 0; m < M; ++m) {
             next_out[m] = run_lm_head_single(sess, xs[m], samp, timing, nullptr);
         }
@@ -832,9 +919,15 @@ void Engine::run_lm_head_batch(Session &sess, int M, const float *const xs[4],
         neon::rms_norm_f32(xs[m], model_->output_norm->f32(), bh_[m].data(), kHidden, model_->meta().rms_norm_eps);
         neon::quantize_a8k(bh_[m].data(), a8_h_[m].data(), kHidden);
     }
-    if (M == 2) neon::lm_head_q6k8_argmax_m2(head_ptr_, vocab, kHidden, a8_h_[0].data(), a8_h_[1].data(), next_out, *pool_);
-    else if (M == 3) neon::lm_head_q6k8_argmax_m3(head_ptr_, vocab, kHidden, a8_h_[0].data(), a8_h_[1].data(), a8_h_[2].data(), next_out, *pool_);
-    else neon::lm_head_q6k8_argmax_m4(head_ptr_, vocab, kHidden, a8_h_[0].data(), a8_h_[1].data(), a8_h_[2].data(), a8_h_[3].data(), next_out, *pool_);
+    if (headc_ptr_) {
+        if (M == 2) neon::lm_head_q6k6_argmax_m2(headc_ptr_, vocab, kHidden, a8_h_[0].data(), a8_h_[1].data(), next_out, *pool_);
+        else if (M == 3) neon::lm_head_q6k6_argmax_m3(headc_ptr_, vocab, kHidden, a8_h_[0].data(), a8_h_[1].data(), a8_h_[2].data(), next_out, *pool_);
+        else neon::lm_head_q6k6_argmax_m4(headc_ptr_, vocab, kHidden, a8_h_[0].data(), a8_h_[1].data(), a8_h_[2].data(), a8_h_[3].data(), next_out, *pool_);
+    } else {
+        if (M == 2) neon::lm_head_q6k8_argmax_m2(head_ptr_, vocab, kHidden, a8_h_[0].data(), a8_h_[1].data(), next_out, *pool_);
+        else if (M == 3) neon::lm_head_q6k8_argmax_m3(head_ptr_, vocab, kHidden, a8_h_[0].data(), a8_h_[1].data(), a8_h_[2].data(), next_out, *pool_);
+        else neon::lm_head_q6k8_argmax_m4(head_ptr_, vocab, kHidden, a8_h_[0].data(), a8_h_[1].data(), a8_h_[2].data(), a8_h_[3].data(), next_out, *pool_);
+    }
     if (timing) timing->lm_head_ms += (now_ms() - t0);
 }
 
@@ -852,19 +945,22 @@ int32_t Engine::prefill(Session &sess,
         throw std::runtime_error("Prefill exceeds max_context (" + std::to_string(start_pos + n) +
                                  " > " + std::to_string(sess.max_context()) + ")");
     }
+    // A KV-only append has no prediction for its new end position.
+    sess.clear_last_greedy_state();
     const bool can_batch = (opts_.backend == Backend::NeonA8) && (!dumper || !dumper->enabled) &&
                            packed_[0].q != nullptr && packed_[0].gate_up != nullptr &&
-                           (packed_[0].down_q4 != nullptr || packed_[0].down_q6 != nullptr);
+                           (packed_[0].down_q4 != nullptr || packed_[0].down_q6 != nullptr || packed_[0].down_q6c != nullptr);
     int idx = 0;
     int32_t last_next = -1;
 
     while (idx < n) {
         const int rem = n - idx;
         const int abs_pos0 = start_pos + idx;
-        // Choose largest safe even batch B in [2..kMaxPrefillBatch] that will NOT cross Auto FP16->Q8_0 threshold.
+        // Choose largest safe even batch B in [2..min(chunk_size, kMaxPrefillBatch)] without crossing Auto threshold.
         int B = 1;
-        if (can_batch && rem >= 2) {
-            int max_b = std::min(rem, kMaxPrefillBatch);
+        const int cfg_cap = std::min(opts_.chunk_size, kMaxPrefillBatch);
+        if (can_batch && cfg_cap >= 2 && rem >= 2) {
+            int max_b = std::min(rem, cfg_cap);
             max_b = std::min(max_b, sess.safe_spec_max_m(max_b));
             B = (max_b / 2) * 2;
         }
@@ -1010,8 +1106,16 @@ Engine::GenerateResult Engine::generate_from_prompt(
         }
     }
 
-    int32_t next_id = -1;
     const double t_pf0 = now_ms();
+    // Rewinding a promoted session cannot recover FP16 rows. Recompute if
+    // any row below the threshold will be evaluated on the new branch.
+    if (sess.kv_precision() == KvPrecision::Auto && sess.is_q8() &&
+        sess.kv_q8_threshold() > 0 &&
+        (common < sess.kv_q8_threshold() ||
+         int(prompt_ids.size()) <= sess.kv_q8_threshold())) {
+        common = 0;
+    }
+    int32_t next_id = -1;
     if (allow_reuse && common == int(prompt_ids.size()) && sess.pos() == common &&
         samp.greedy && sess.has_last_state()) {
         res.restored_tokens = common;
@@ -1072,7 +1176,9 @@ Engine::GenerateResult Engine::generate_from_prompt(
                 //   2) remaining context capacity
                 //   3) safe_spec_max_m() so Auto FP16->Q8_0 never promotes prematurely on rejected drafts!
                 int max_room = std::min(n_draft, rem_gen - 1);
-                max_room = std::min(max_room, sess.max_context() - sess.pos() - 1);
+                // Match the single-step limit. Reserve room for next_id
+                // (not yet in KV) and the bonus output after a full match.
+                max_room = std::min(max_room, sess.max_context() - sess.pos() - 2);
                 max_room = std::min(max_room, sess.safe_spec_max_m(max_room + 1) - 1);
                 if (max_room > 0) {
                     const int M = max_room + 1;

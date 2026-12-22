@@ -21,28 +21,31 @@ class ThreadPool {
 public:
     explicit ThreadPool(int n_threads = 4, bool pin = false)
         : n_threads_(n_threads < 1 ? 1 : n_threads), pin_(pin) {
-        if (pin_) pin_current_thread(0);
+        if (pin_ && pin_current_thread(0)) pinned_ok_.fetch_add(1, std::memory_order_relaxed);
         if (n_threads_ > 1) {
             workers_.reserve(size_t(n_threads_ - 1));
             for (int id = 1; id < n_threads_; ++id) {
                 workers_.emplace_back([this, id] {
-                    if (pin_) pin_current_thread(id);
+                    if (pin_ && pin_current_thread(id)) pinned_ok_.fetch_add(1, std::memory_order_relaxed);
                     worker_loop(id);
                 });
             }
         }
     }
 
-    static void pin_current_thread(int cpu_id) {
+    static bool pin_current_thread(int cpu_id) {
 #if defined(__linux__)
         cpu_set_t cpuset;
         CPU_ZERO(&cpuset);
         CPU_SET(cpu_id, &cpuset);
-        sched_setaffinity(0, sizeof(cpuset), &cpuset);
+        return sched_setaffinity(0, sizeof(cpuset), &cpuset) == 0;
 #else
         (void)cpu_id;
+        return false;
 #endif
     }
+
+    int pinned_ok_count() const { return pinned_ok_.load(std::memory_order_relaxed); }
 
     ~ThreadPool() {
         {
@@ -89,11 +92,20 @@ public:
         // Main thread runs worker 0
         fn(0, n_threads_);
 
-        // Wait for workers 1..(n-1)
+        // Wait for workers 1..(n-1): brief tight spin, then sched_yield() backstop so a preempted
+        // worker on a 4-core Linux board is not starved by spinning peers.
+        int wait_spins = 0;
         while (remaining_.load(std::memory_order_acquire) != 0) {
-#if defined(__aarch64__)
-            asm volatile("yield" ::: "memory");
+            if (++wait_spins >= 200000) {
+#if defined(__linux__)
+                sched_yield();
 #endif
+                wait_spins = 0;
+            } else {
+#if defined(__aarch64__)
+                asm volatile("yield" ::: "memory");
+#endif
+            }
         }
     }
 
@@ -102,7 +114,9 @@ private:
         uint64_t seen = 0;
         for (;;) {
             bool woke = false;
-            for (int spin = 0; spin < 4000; ++spin) {
+            // ~0.4-0.5 ms spin on Cortex-A53 bridges all intra-token RoPE/RMSNorm/KV-write gaps
+            // without falling into kernel futex sleep between layers, while sleeping cleanly when idle.
+            for (int spin = 0; spin < 160000; ++spin) {
                 if (epoch_.load(std::memory_order_acquire) != seen) {
                     woke = true;
                     break;
@@ -130,6 +144,7 @@ private:
 
     int n_threads_;
     bool pin_ = false;
+    std::atomic<int> pinned_ok_{0};
     std::vector<std::thread> workers_;
     std::mutex mu_;
     std::condition_variable cv_;

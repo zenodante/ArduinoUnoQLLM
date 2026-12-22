@@ -77,14 +77,15 @@ static double read_cpu_freq_mhz() {
     return -1.0;
 }
 
-static void read_page_faults(long &minflt, long &majflt) {
-    minflt = 0;
-    majflt = 0;
+static void read_rusage_stats(long &minflt, long &majflt, long &nvcsw, long &nivcsw) {
+    minflt = majflt = nvcsw = nivcsw = 0;
 #if defined(__linux__)
     struct rusage ru{};
     if (getrusage(RUSAGE_SELF, &ru) == 0) {
         minflt = ru.ru_minflt;
         majflt = ru.ru_majflt;
+        nvcsw = ru.ru_nvcsw;
+        nivcsw = ru.ru_nivcsw;
     }
 #endif
 }
@@ -108,11 +109,14 @@ static void print_usage(const char *prog) {
                  "  --max-tokens <N>        Max tokens to generate (default: 64)\n"
                  "  --max-context <N>       Max KV cache context (default: 2048)\n"
                  "  --threads <1..4>        Worker threads (default: 4)\n"
+                 "  --chunk-size <N>        Prefill batch size (2/4/8/16, default: 16)\n"
                  "  --pin                   Pin threads to CPU cores 0..T-1\n"
                  "  --backend <mode>        neon-a8 (default) | neon-f32 | scalar\n"
                  "  --no-pack-q4k           Disable PackedQ4K4 packing\n"
-                 "  --no-pack-q6k           Disable PackedQ6K8 V/Down packing\n"
-                 "  --no-unpack-head        Disable PackedQ6K8 LM head packing\n"
+                 "  --no-pack-q6k           Disable PackedQ6K8/Q6K6 V/Down packing\n"
+                 "  --no-unpack-head        Disable PackedQ6K8/Q6K6 LM head packing\n"
+                 "  --compact-q6            Use compact 848B PackedQ6K6 for Q6_K V+Down\n"
+                 "  --compact-head          Use compact 848B PackedQ6K6 for Q6_K LM head\n"
                  "  --q4k-cache <path>      Optional mmap cache for PackedQ4K4 panels\n"
                  "  --q6k-cache <path>      Optional mmap cache for PackedQ6K8 V+Down panels\n"
                  "  --head-cache <path>     Optional mmap cache for PackedQ6K8 LM head\n"
@@ -186,6 +190,7 @@ int main(int argc, char **argv) {
         else if (arg == "--max-tokens") max_tokens = std::atoi(need("--max-tokens").c_str());
         else if (arg == "--max-context") max_context = std::atoi(need("--max-context").c_str());
         else if (arg == "--threads") eopts.threads = std::atoi(need("--threads").c_str());
+        else if (arg == "--chunk-size") eopts.chunk_size = std::atoi(need("--chunk-size").c_str());
         else if (arg == "--pin") eopts.pin_threads = true;
         else if (arg == "--backend") {
             std::string b = need("--backend");
@@ -197,6 +202,8 @@ int main(int argc, char **argv) {
         else if (arg == "--no-pack-q4k") eopts.pack_q4k_panels = false;
         else if (arg == "--no-pack-q6k") eopts.pack_q6k_panels = false;
         else if (arg == "--no-unpack-head") eopts.unpack_head_8bit = false;
+        else if (arg == "--compact-q6") eopts.compact_q6_down = true;
+        else if (arg == "--compact-head") eopts.compact_q6_head = true;
         else if (arg == "--q4k-cache") eopts.q4k_cache_path = need("--q4k-cache");
         else if (arg == "--q6k-cache") eopts.q6k_cache_path = need("--q6k-cache");
         else if (arg == "--head-cache") eopts.head_cache_path = need("--head-cache");
@@ -365,8 +372,9 @@ int main(int argc, char **argv) {
                 }
             }
 
-            long min0 = 0, maj0 = 0, min1 = 0, maj1 = 0;
-            read_page_faults(min0, maj0);
+            long min0 = 0, maj0 = 0, vcsw0 = 0, ivcsw0 = 0;
+            long min1 = 0, maj1 = 0, vcsw1 = 0, ivcsw1 = 0;
+            read_rusage_stats(min0, maj0, vcsw0, ivcsw0);
             const double tp0 = now_ms();
             int32_t cur = engine.prefill(sess, prompt_ids, samp, true);
             const double ttft_ms = now_ms() - tp0;
@@ -374,8 +382,9 @@ int main(int argc, char **argv) {
             const int32_t vtoks[4] = {cur, base_ids[0], base_ids[1], base_ids[2]};
             int32_t vout[4] = {};
 
-            std::printf("BENCH_VERIFY P=%d iters=%d threads=%d pin=%d kv=%s prefill=%.1f ms (%.2f tok/s)\n",
-                        bench_vp, bench_vn, eopts.threads, eopts.pin_threads ? 1 : 0,
+            std::printf("BENCH_VERIFY P=%d iters=%d threads=%d pin=%d(ok=%d) chunk=%d q6c=%d/%d kv=%s prefill=%.1f ms (%.2f tok/s)\n",
+                        bench_vp, bench_vn, eopts.threads, eopts.pin_threads ? 1 : 0, engine.pinned_ok_count(),
+                        eopts.chunk_size, eopts.compact_q6_down ? 1 : 0, eopts.compact_q6_head ? 1 : 0,
                         sess.kv_mode_str(), ttft_ms, double(bench_vp) * 1000.0 / ttft_ms);
 
             double m1_med = 0.0;
@@ -388,27 +397,50 @@ int main(int argc, char **argv) {
                 std::vector<double> times;
                 times.reserve(size_t(bench_vn));
                 StepTiming tm{};
+                StepTiming slow_tm{};
+                double slow_ms = 0.0;
+                double sum_ms = 0.0;
                 for (int it = 0; it < bench_vn; ++it) {
                     sess.set_pos(base_pos);
+                    StepTiming cur_tm{};
                     const double t0 = now_ms();
-                    engine.verify_step(sess, vtoks, M, samp, vout, &tm);
-                    times.push_back(now_ms() - t0);
+                    engine.verify_step(sess, vtoks, M, samp, vout, &cur_tm);
+                    const double dt = now_ms() - t0;
+                    times.push_back(dt);
+                    sum_ms += dt;
+                    tm.attn_proj_ms += cur_tm.attn_proj_ms;
+                    tm.attn_core_ms += cur_tm.attn_core_ms;
+                    tm.ffn_gu_ms += cur_tm.ffn_gu_ms;
+                    tm.ffn_down_q4k_ms += cur_tm.ffn_down_q4k_ms;
+                    tm.ffn_down_q6k_ms += cur_tm.ffn_down_q6k_ms;
+                    tm.lm_head_ms += cur_tm.lm_head_ms;
+                    if (dt > slow_ms) {
+                        slow_ms = dt;
+                        slow_tm = cur_tm;
+                    }
                 }
                 std::sort(times.begin(), times.end());
+                double mean = sum_ms / bench_vn;
                 double med = percentile_sorted(times, 0.50);
                 double p95 = percentile_sorted(times, 0.95);
                 if (M == 1) m1_med = med;
-                std::printf("  M=%d: med=%.2f ms (%.3f tok/s, %.2fx) p95=%.2f ms | "
+                std::printf("  M=%d: mean=%.2f med=%.2f ms (%.3f tok/s, %.2fx) p95=%.2f max=%.2f ms | "
                             "attn_proj=%.2f attn_core=%.2f ffn_gu=%.2f down_q4k=%.2f down_q6k=%.2f lm_head=%.2f\n",
-                            M, med, (M == 1 ? 1000.0 / med : double(M) * 1000.0 / med),
-                            m1_med > 0.0 ? med / m1_med : 1.0, p95,
+                            M, mean, med, (M == 1 ? 1000.0 / med : double(M) * 1000.0 / med),
+                            m1_med > 0.0 ? med / m1_med : 1.0, p95, slow_ms,
                             tm.attn_proj_ms / bench_vn, tm.attn_core_ms / bench_vn,
                             tm.ffn_gu_ms / bench_vn, tm.ffn_down_q4k_ms / bench_vn,
                             tm.ffn_down_q6k_ms / bench_vn, tm.lm_head_ms / bench_vn);
+                if (M == 1) {
+                    std::printf("    M=1 slowest(%.2f ms): attn_proj=%.2f attn_core=%.2f ffn_gu=%.2f down_q4k=%.2f down_q6k=%.2f lm_head=%.2f\n",
+                                slow_ms, slow_tm.attn_proj_ms, slow_tm.attn_core_ms, slow_tm.ffn_gu_ms,
+                                slow_tm.ffn_down_q4k_ms, slow_tm.ffn_down_q6k_ms, slow_tm.lm_head_ms);
+                }
             }
-            read_page_faults(min1, maj1);
-            std::printf("  Sys: freq=%.0f MHz temp=%.1f C rss=%.1f MiB faults=+%ld min/+%ld maj\n",
-                        read_cpu_freq_mhz(), read_cpu_temp_c(), read_rss_mib(), min1 - min0, maj1 - maj0);
+            read_rusage_stats(min1, maj1, vcsw1, ivcsw1);
+            std::printf("  Sys: freq=%.0f MHz temp=%.1f C rss=%.1f MiB faults=+%ld min/+%ld maj csw=+%ld vol/+%ld invol\n",
+                        read_cpu_freq_mhz(), read_cpu_temp_c(), read_rss_mib(),
+                        min1 - min0, maj1 - maj0, vcsw1 - vcsw0, ivcsw1 - ivcsw0);
             return 0;
         }
 
@@ -447,6 +479,22 @@ int main(int argc, char **argv) {
                         double(sess.kv_bytes()) / (1024.0 * 1024.0), sess.promote_ms(),
                         double(bench_kv_d) * 1000.0 / dec_ms, dec_ms / bench_kv_d,
                         td.attn_core_ms / bench_kv_d, read_rss_mib());
+            // Also measure M=2 and M=4 multi-position verify at long context (tests shared-KV attention)
+            const int base_pos = sess.pos();
+            const int32_t vtoks[4] = {100, 101, 102, 103};
+            int32_t vout[4] = {};
+            for (int M : {2, 4}) {
+                StepTiming tm{};
+                const int iters = (bench_kv_l >= 16384) ? 2 : 3;
+                const double tv0 = now_ms();
+                for (int it = 0; it < iters; ++it) {
+                    sess.set_pos(base_pos);
+                    engine.verify_step(sess, vtoks, M, samp, vout, &tm);
+                }
+                const double avg_ms = (now_ms() - tv0) / iters;
+                std::printf("  KV_VERIFY M=%d: %.1f ms/call (attn_core=%.2f ms/call, %.2fx of M=1, %.3f tok/s max)\n",
+                            M, avg_ms, tm.attn_core_ms / iters, avg_ms / (dec_ms / bench_kv_d), double(M) * 1000.0 / avg_ms);
+            }
             return 0;
         }
 
@@ -514,7 +562,10 @@ int main(int argc, char **argv) {
                 sess, tok, prompt_ids, max_tokens, samp, spec_lookup,
                 on_piece, on_prefill_done, &tp, &td, &dumper);
 
-            if (stream_out) std::fputc('\n', stdout);
+            if (stream_out) {
+                std::fputc('\n', stdout);
+                std::fflush(stdout);
+            }
             const double ttft_ms = res.prefill_ms + kv_load_ms;
             const int dec_steps = std::max(0, res.generated_tokens - 1);
             const double dec_tps = (dec_steps > 0 && res.decode_ms > 0.0) ? double(dec_steps) * 1000.0 / res.decode_ms : 0.0;

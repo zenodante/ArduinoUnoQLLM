@@ -189,9 +189,9 @@ private:
     std::vector<float> rope_cos_;
     std::vector<float> rope_sin_;
     std::array<double, 64> inv_freq_{};
-    mutable std::array<int, 4> rope_cache_pos_{-1, -1, -1, -1};
-    mutable std::array<std::array<float, 64>, 4> rope_cos_cache_{};
-    mutable std::array<std::array<float, 64>, 4> rope_sin_cache_{};
+    mutable std::array<int, 32> rope_cache_pos_{};
+    mutable std::array<std::array<float, 64>, 32> rope_cos_cache_{};
+    mutable std::array<std::array<float, 64>, 32> rope_sin_cache_{};
     std::mt19937_64 rng_{42};
 
     void alloc_fp16(int cap);

@@ -12,7 +12,7 @@ typedef struct minicpm5_session minicpm5_session_t;
 
 typedef struct minicpm5_engine_config {
     int threads;                  // 1..4 (default 4)
-    int chunk_size;               // prefill chunk size (default 32)
+    int chunk_size;               // prefill batch size (2/4/8/16, default 16)
     int pin_threads;              // 1 to pin workers to cores 0..(T-1)
     int pack_q4k_panels;          // 1 for PackedQ4K4 (default 1)
     int pack_q6k_panels;          // 1 for PackedQ6K8 V+Down (default 1)

@@ -32,7 +32,7 @@ extern "C" {
 minicpm5_engine_config_t minicpm5_default_engine_config(void) {
     minicpm5_engine_config_t c{};
     c.threads = 4;
-    c.chunk_size = 32;
+    c.chunk_size = 16;
     c.pin_threads = 0;
     c.pack_q4k_panels = 1;
     c.pack_q6k_panels = 1;

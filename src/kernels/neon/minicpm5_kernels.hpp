@@ -46,6 +46,19 @@ struct alignas(16) PackedQ6K8 {
 };
 static_assert(sizeof(PackedQ6K8) == 1104, "PackedQ6K8 must be 1104 bytes (16B aligned)");
 
+// Lossless compact 6-bit Q6_K panel (256 inputs x 4 rows = 848 B, -23.2% DRAM bytes vs PackedQ6K8):
+//   - Separate low 4-bit nibbles (ql: 512 B) + high 2-bit planes (qh: 256 B)
+//   - 848 B (53 x 16B, alignas(16)): every 16B NEON load stays within one 64B cache line!
+//   - Saves 256 B/panel (~129.4 MiB/tok across all Q6_K V, Down, and LM head matrices).
+struct alignas(16) PackedQ6K6 {
+    uint16_t d[4];          //   8 B: FP16 super-block scale per row
+    int8_t sc[16][4];       //  64 B: 16 sub-block int8 scales [sub 0..15][row 0..3]
+    uint8_t pad[8];         //   8 B -> 80 B header (16B aligned)
+    uint8_t ql[8][4][16];   // 512 B: [b=0..7][row=0..3][16 B: lo4 = sub 2b, hi4 = sub 2b+1]
+    uint8_t qh[4][4][16];   // 256 B: [g=0..3][row=0..3][16 B: bits 0..1=4g+0, 2..3=4g+1, 4..5=4g+2, 6..7=4g+3]
+};
+static_assert(sizeof(PackedQ6K6) == 848, "PackedQ6K6 must be 848 bytes (16B aligned)");
+
 struct TopCandidate {
     int32_t id;
     float logit;
@@ -59,8 +72,9 @@ void pack_q4_k_4rows(const TensorView &W, PackedQ4K4 *dst, ThreadPool &pool);
 // Pack interleaved Gate + Up Q4_K [6144, 2048] each -> 1536 strips x (2 * 8) panels
 void pack_q4_k_gate_up_interleaved(const TensorView &W_gate, const TensorView &W_up,
                                    PackedQ4K4 *dst, ThreadPool &pool);
-// Pack Q6_K [rows, cols] -> (rows/4) * (cols/256) PackedQ6K8 panels
+// Pack Q6_K [rows, cols] -> (rows/4) * (cols/256) PackedQ6K8 or compact PackedQ6K6 panels
 void pack_q6_k_8bit(const TensorView &W, PackedQ6K8 *dst, ThreadPool &pool);
+void pack_q6_k_6bit(const TensorView &W, PackedQ6K6 *dst, ThreadPool &pool);
 
 // Direct (unpacked) NEON matvecs for reference / zero-extra-RAM fallback
 void matvec_q4_k_f32(const TensorView &W, const float *x, float *y, ThreadPool &pool);
@@ -81,11 +95,11 @@ void matvec_q4k4_m4(const PackedQ4K4 *W, int rows, int cols,
 
 // Fused single-dispatch Q + K + V projection (eliminates 2 thread-pool barriers per layer = 84/token)
 void matvec_qkv_m1(const PackedQ4K4 *Wq, const PackedQ4K4 *Wk,
-                   const PackedQ4K4 *Wv_q4, const PackedQ6K8 *Wv_q6,
+                   const PackedQ4K4 *Wv_q4, const PackedQ6K8 *Wv_q6, const PackedQ6K6 *Wv_q6c,
                    int q_rows, int kv_rows, int cols,
                    const BlockA8K *x, float *yq, float *yk, float *yv, ThreadPool &pool);
 void matvec_qkv_batch(const PackedQ4K4 *Wq, const PackedQ4K4 *Wk,
-                      const PackedQ4K4 *Wv_q4, const PackedQ6K8 *Wv_q6,
+                      const PackedQ4K4 *Wv_q4, const PackedQ6K8 *Wv_q6, const PackedQ6K6 *Wv_q6c,
                       int q_rows, int kv_rows, int cols, int B,
                       const BlockA8K *const *xs,
                       float *const *yqs, float *const *yks, float *const *yvs, ThreadPool &pool);
@@ -94,6 +108,8 @@ void matvec_qkv_batch(const PackedQ4K4 *Wq, const PackedQ4K4 *Wk,
 void matvec_q4k4_prefill_batch(const PackedQ4K4 *W, int rows, int cols, int B,
                                const BlockA8K *const *xs, float *const *ys, ThreadPool &pool);
 void matvec_q6k8_prefill_batch(const PackedQ6K8 *W, int rows, int cols, int B,
+                               const BlockA8K *const *xs, float *const *ys, ThreadPool &pool);
+void matvec_q6k6_prefill_batch(const PackedQ6K6 *W, int rows, int cols, int B,
                                const BlockA8K *const *xs, float *const *ys, ThreadPool &pool);
 void ffn_gate_up_silu_a8_prefill_batch(const PackedQ4K4 *W_gu, int rows, int cols, int B,
                                        const BlockA8K *const *xs, BlockA8K *const *ys_a8, ThreadPool &pool);
@@ -132,7 +148,17 @@ void matvec_q6k8_m4(const PackedQ6K8 *W, int rows, int cols,
                     const BlockA8K *x0, const BlockA8K *x1, const BlockA8K *x2, const BlockA8K *x3,
                     float *y0, float *y1, float *y2, float *y3, ThreadPool &pool);
 
-// Fused LM head (PackedQ6K8 [vocab=130560, cols=2048]) with inline argmax (M=1..4) or top-K sampling
+void matvec_q6k6_m1(const PackedQ6K6 *W, int rows, int cols, const BlockA8K *x, float *y, ThreadPool &pool);
+void matvec_q6k6_m2(const PackedQ6K6 *W, int rows, int cols,
+                    const BlockA8K *x0, const BlockA8K *x1, float *y0, float *y1, ThreadPool &pool);
+void matvec_q6k6_m3(const PackedQ6K6 *W, int rows, int cols,
+                    const BlockA8K *x0, const BlockA8K *x1, const BlockA8K *x2,
+                    float *y0, float *y1, float *y2, ThreadPool &pool);
+void matvec_q6k6_m4(const PackedQ6K6 *W, int rows, int cols,
+                    const BlockA8K *x0, const BlockA8K *x1, const BlockA8K *x2, const BlockA8K *x3,
+                    float *y0, float *y1, float *y2, float *y3, ThreadPool &pool);
+
+// Fused LM head (PackedQ6K8 or compact PackedQ6K6 [vocab=130560, cols=2048]) with inline argmax / top-K
 int32_t lm_head_q6k8_argmax_m1(const PackedQ6K8 *W, int vocab, int cols,
                                const BlockA8K *x, float *full_logits_opt, ThreadPool &pool);
 void lm_head_q6k8_argmax_m2(const PackedQ6K8 *W, int vocab, int cols,
@@ -145,6 +171,21 @@ void lm_head_q6k8_argmax_m4(const PackedQ6K8 *W, int vocab, int cols,
                             const BlockA8K *x0, const BlockA8K *x1, const BlockA8K *x2, const BlockA8K *x3,
                             int32_t out_ids[4], ThreadPool &pool);
 std::vector<TopCandidate> lm_head_q6k8_topk_m1(const PackedQ6K8 *W, int vocab, int cols,
+                                               const BlockA8K *x, int top_k,
+                                               float *full_logits_opt, ThreadPool &pool);
+
+int32_t lm_head_q6k6_argmax_m1(const PackedQ6K6 *W, int vocab, int cols,
+                               const BlockA8K *x, float *full_logits_opt, ThreadPool &pool);
+void lm_head_q6k6_argmax_m2(const PackedQ6K6 *W, int vocab, int cols,
+                            const BlockA8K *x0, const BlockA8K *x1,
+                            int32_t out_ids[2], ThreadPool &pool);
+void lm_head_q6k6_argmax_m3(const PackedQ6K6 *W, int vocab, int cols,
+                            const BlockA8K *x0, const BlockA8K *x1, const BlockA8K *x2,
+                            int32_t out_ids[3], ThreadPool &pool);
+void lm_head_q6k6_argmax_m4(const PackedQ6K6 *W, int vocab, int cols,
+                            const BlockA8K *x0, const BlockA8K *x1, const BlockA8K *x2, const BlockA8K *x3,
+                            int32_t out_ids[4], ThreadPool &pool);
+std::vector<TopCandidate> lm_head_q6k6_topk_m1(const PackedQ6K6 *W, int vocab, int cols,
                                                const BlockA8K *x, int top_k,
                                                float *full_logits_opt, ThreadPool &pool);
 

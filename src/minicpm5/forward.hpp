@@ -47,10 +47,12 @@ struct CheckpointDumper {
 struct EngineOptions {
     Backend backend = Backend::NeonA8;
     int threads = 4;
-    int chunk_size = 32;
+    int chunk_size = 16;  // Tunable layer-major prefill batch size (even 2..16; 1 disables batching)
     bool pack_q4k_panels = true;
     bool pack_q6k_panels = true;
     bool unpack_head_8bit = true;
+    bool compact_q6_down = false;  // Experimental 848 B PackedQ6K6 for V & Down (-23% DRAM bytes)
+    bool compact_q6_head = false;  // Experimental 848 B PackedQ6K6 for LM head (-23% DRAM bytes)
     bool pin_threads = false;
     bool keep_full_logits = false;
     std::string q4k_cache_path;   // optional mmap sidecar for PackedQ4K4 (~941 MiB)
@@ -139,6 +141,7 @@ public:
     const EngineOptions &options() const { return opts_; }
     double init_pack_ms() const { return init_pack_ms_; }
     uint64_t warm_weights() const;
+    int pinned_ok_count() const { return pool_ ? pool_->pinned_ok_count() : 0; }
 
 private:
     struct PackedLayer {
@@ -146,10 +149,12 @@ private:
         const neon::PackedQ4K4 *k = nullptr;
         const neon::PackedQ4K4 *v_q4 = nullptr;
         const neon::PackedQ6K8 *v_q6 = nullptr;
+        const neon::PackedQ6K6 *v_q6c = nullptr;
         const neon::PackedQ4K4 *o = nullptr;
         const neon::PackedQ4K4 *gate_up = nullptr;
         const neon::PackedQ4K4 *down_q4 = nullptr;
         const neon::PackedQ6K8 *down_q6 = nullptr;
+        const neon::PackedQ6K6 *down_q6c = nullptr;
     };
 
     const ModelView *model_ = nullptr;
@@ -163,16 +168,20 @@ private:
     const neon::PackedQ4K4 *q4k_ptr_ = nullptr;
     size_t q4k_mmap_bytes_ = 0;
 
-    // PackedQ6K8 V+Down arena (RAM or mmap sidecar)
+    // PackedQ6K8 or compact PackedQ6K6 V+Down arena (RAM or mmap sidecar)
     std::vector<neon::PackedQ6K8> q6k_ram_;
+    std::vector<neon::PackedQ6K6> q6kc_ram_;
     int q6k_fd_ = -1;
     const neon::PackedQ6K8 *q6k_ptr_ = nullptr;
+    const neon::PackedQ6K6 *q6kc_ptr_ = nullptr;
     size_t q6k_mmap_bytes_ = 0;
 
-    // PackedQ6K8 LM head (RAM or mmap sidecar)
+    // PackedQ6K8 or compact PackedQ6K6 LM head (RAM or mmap sidecar)
     std::vector<neon::PackedQ6K8> head_ram_;
+    std::vector<neon::PackedQ6K6> headc_ram_;
     int head_fd_ = -1;
     const neon::PackedQ6K8 *head_ptr_ = nullptr;
+    const neon::PackedQ6K6 *headc_ptr_ = nullptr;
     size_t head_mmap_bytes_ = 0;
 
     std::array<PackedLayer, 42> packed_{};
@@ -216,11 +225,11 @@ private:
                            const SamplingParams &samp, int32_t *next_out, StepTiming *timing);
 
     void matvec_weight_single(const TensorView &W,
-                              const neon::PackedQ4K4 *pq4, const neon::PackedQ6K8 *pq6,
+                              const neon::PackedQ4K4 *pq4, const neon::PackedQ6K8 *pq6, const neon::PackedQ6K6 *pq6c,
                               const float *x_f32, const neon::BlockA8K *x_a8,
                               float *y, bool is_down);
     void matvec_weight_batch(const TensorView &W,
-                             const neon::PackedQ4K4 *pq4, const neon::PackedQ6K8 *pq6,
+                             const neon::PackedQ4K4 *pq4, const neon::PackedQ6K8 *pq6, const neon::PackedQ6K6 *pq6c,
                              int M, const neon::BlockA8K *const xs[4], float *const ys[4],
                              bool is_down);
 };

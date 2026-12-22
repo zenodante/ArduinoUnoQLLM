@@ -1,0 +1,59 @@
+=== A1: V4 (27fd85a) --bench-verify 128,20 ===
+[init] model_open=289.9 ms pack=1.1 ms warm=276.0 ms rss=1520.7 MiB
+BENCH_VERIFY P=128 iters=20 threads=4 pin=1 kv=auto:fp16 prefill=19409.7 ms (6.59 tok/s)
+  M=1: med=262.55 ms (3.809 tok/s, 1.00x) p95=294.03 ms | attn_proj=48.50 attn_core=13.72 ffn_gu=100.08 down_q4k=27.40 down_q6k=41.50 lm_head=37.76
+  M=2: med=396.40 ms (5.045 tok/s, 1.51x) p95=504.94 ms | attn_proj=70.00 attn_core=25.25 ffn_gu=134.23 down_q4k=44.94 down_q6k=75.23 lm_head=59.86
+  M=3: med=577.58 ms (5.194 tok/s, 2.20x) p95=706.21 ms | attn_proj=109.77 attn_core=36.99 ffn_gu=209.04 down_q4k=64.36 down_q6k=83.72 lm_head=90.93
+  M=4: med=747.76 ms (5.349 tok/s, 2.85x) p95=861.73 ms | attn_proj=142.23 attn_core=49.17 ffn_gu=248.73 down_q4k=80.01 down_q6k=135.27 lm_head=113.53
+  Sys: freq=2016 MHz temp=55.0 C rss=1615.1 MiB faults=+153 min/+0 maj
+=== B1: V5 (Q6K8) --bench-verify 128,20 ===
+[init] model_open=278.8 ms pack=0.6 ms warm=269.5 ms rss=1520.8 MiB
+BENCH_VERIFY P=128 iters=20 threads=4 pin=1(ok=4) chunk=16 q6c=0/0 kv=auto:fp16 prefill=17024.6 ms (7.52 tok/s)
+  M=1: mean=221.01 med=213.96 ms (4.674 tok/s, 1.00x) p95=240.02 max=330.83 ms | attn_proj=36.80 attn_core=8.37 ffn_gu=86.03 down_q4k=22.82 down_q6k=34.53 lm_head=31.98
+    M=1 slowest(330.83 ms): attn_proj=67.32 attn_core=17.37 ffn_gu=106.35 down_q4k=33.99 down_q6k=62.60 lm_head=42.69
+  M=2: mean=331.09 med=319.22 ms (6.265 tok/s, 1.49x) p95=408.16 max=427.22 ms | attn_proj=50.68 attn_core=15.78 ffn_gu=117.41 down_q4k=38.25 down_q6k=57.97 lm_head=50.16
+  M=3: mean=505.74 med=480.00 ms (6.250 tok/s, 2.24x) p95=625.81 max=630.20 ms | attn_proj=86.40 attn_core=25.08 ffn_gu=198.86 down_q4k=55.60 down_q6k=74.46 lm_head=64.03
+  M=4: mean=702.02 med=680.71 ms (5.876 tok/s, 3.18x) p95=801.09 max=805.46 ms | attn_proj=114.93 attn_core=31.97 ffn_gu=288.92 down_q4k=77.17 down_q6k=102.53 lm_head=84.64
+  Sys: freq=2016 MHz temp=62.3 C rss=1615.2 MiB faults=+154 min/+0 maj csw=+3684 vol/+5784 invol
+=== C1: V5 (--compact-q6 Down only) --bench-verify 128,20 ===
+[init] model_open=280.4 ms pack=2882.7 ms warm=217.6 ms rss=1456.9 MiB
+BENCH_VERIFY P=128 iters=20 threads=4 pin=1(ok=4) chunk=16 q6c=1/0 kv=auto:fp16 prefill=17957.1 ms (7.13 tok/s)
+  M=1: mean=239.47 med=232.72 ms (4.297 tok/s, 1.00x) p95=242.02 max=366.23 ms | attn_proj=37.20 attn_core=8.18 ffn_gu=87.42 down_q4k=22.94 down_q6k=51.13 lm_head=32.16
+    M=1 slowest(366.23 ms): attn_proj=67.82 attn_core=17.01 ffn_gu=128.49 down_q4k=35.60 down_q6k=75.64 lm_head=41.22
+  M=2: mean=359.57 med=347.48 ms (5.756 tok/s, 1.49x) p95=414.34 max=449.70 ms | attn_proj=51.12 attn_core=16.29 ffn_gu=116.96 down_q4k=39.71 down_q6k=84.24 lm_head=50.46
+  M=3: mean=531.39 med=509.01 ms (5.894 tok/s, 2.19x) p95=657.74 max=659.75 ms | attn_proj=86.54 attn_core=24.32 ffn_gu=202.40 down_q4k=57.99 down_q6k=98.57 lm_head=60.25
+  M=4: mean=686.33 med=661.87 ms (6.043 tok/s, 2.84x) p95=800.71 max=801.78 ms | attn_proj=116.53 attn_core=31.39 ffn_gu=264.64 down_q4k=69.16 down_q6k=123.67 lm_head=79.10
+  Sys: freq=2016 MHz temp=66.7 C rss=1551.2 MiB faults=+693 min/+0 maj csw=+1832 vol/+5593 invol
+=== D1: V5 (--compact-q6 --compact-head) --bench-verify 128,20 ===
+[init] model_open=279.8 ms pack=3275.3 ms warm=2705.1 ms rss=1391.5 MiB
+BENCH_VERIFY P=128 iters=20 threads=4 pin=1(ok=4) chunk=16 q6c=1/1 kv=auto:fp16 prefill=18649.0 ms (6.86 tok/s)
+  M=1: mean=260.80 med=245.42 ms (4.075 tok/s, 1.00x) p95=340.03 max=382.12 ms | attn_proj=39.69 attn_core=8.98 ffn_gu=87.24 down_q4k=23.69 down_q6k=53.59 lm_head=47.13
+    M=1 slowest(382.12 ms): attn_proj=79.86 attn_core=22.98 ffn_gu=104.55 down_q4k=45.31 down_q6k=76.39 lm_head=52.58
+  M=2: mean=384.71 med=368.93 ms (5.421 tok/s, 1.50x) p95=494.45 max=504.43 ms | attn_proj=53.75 attn_core=15.53 ffn_gu=119.10 down_q4k=39.27 down_q6k=85.51 lm_head=70.75
+  M=3: mean=568.25 med=546.65 ms (5.488 tok/s, 2.23x) p95=696.65 max=699.49 ms | attn_proj=87.04 attn_core=24.63 ffn_gu=198.93 down_q4k=57.01 down_q6k=102.33 lm_head=96.96
+  M=4: mean=731.70 med=704.00 ms (5.682 tok/s, 2.87x) p95=830.28 max=844.46 ms | attn_proj=112.09 attn_core=32.05 ffn_gu=261.38 down_q4k=70.33 down_q6k=127.73 lm_head=126.29
+  Sys: freq=2016 MHz temp=65.7 C rss=1485.8 MiB faults=+1610 min/+1370 maj csw=+3667 vol/+6354 invol
+=== B2: V5 (Q6K8) --bench-verify 128,20 ===
+[init] model_open=284.0 ms pack=0.9 ms warm=270.7 ms rss=1520.8 MiB
+BENCH_VERIFY P=128 iters=20 threads=4 pin=1(ok=4) chunk=16 q6c=0/0 kv=auto:fp16 prefill=17167.1 ms (7.46 tok/s)
+  M=1: mean=231.70 med=218.31 ms (4.581 tok/s, 1.00x) p95=341.54 max=355.83 ms | attn_proj=39.69 attn_core=9.77 ffn_gu=88.47 down_q4k=23.88 down_q6k=35.99 lm_head=33.38
+    M=1 slowest(355.83 ms): attn_proj=91.66 attn_core=29.52 ffn_gu=117.32 down_q4k=41.93 down_q6k=42.87 lm_head=32.00
+  M=2: mean=337.99 med=325.66 ms (6.141 tok/s, 1.49x) p95=435.50 max=453.45 ms | attn_proj=51.78 attn_core=16.24 ffn_gu=117.18 down_q4k=40.00 down_q6k=60.98 lm_head=50.98
+  M=3: mean=506.44 med=486.62 ms (6.165 tok/s, 2.23x) p95=622.89 max=628.83 ms | attn_proj=83.27 attn_core=23.65 ffn_gu=202.67 down_q4k=56.65 down_q6k=73.50 lm_head=65.47
+  M=4: mean=652.32 med=626.00 ms (6.390 tok/s, 2.87x) p95=769.33 max=770.33 ms | attn_proj=110.21 attn_core=31.46 ffn_gu=264.26 down_q4k=67.44 down_q6k=95.88 lm_head=81.34
+  Sys: freq=2016 MHz temp=69.2 C rss=1615.2 MiB faults=+162 min/+0 maj csw=+1574 vol/+5601 invol
+=== A2: V4 (27fd85a) --bench-verify 128,20 ===
+[init] model_open=281.4 ms pack=0.6 ms warm=271.2 ms rss=1520.7 MiB
+BENCH_VERIFY P=128 iters=20 threads=4 pin=1 kv=auto:fp16 prefill=17884.1 ms (7.16 tok/s)
+  M=1: med=214.94 ms (4.652 tok/s, 1.00x) p95=239.60 ms | attn_proj=38.95 attn_core=11.86 ffn_gu=82.43 down_q4k=21.41 down_q6k=34.87 lm_head=32.53
+  M=2: med=354.32 ms (5.645 tok/s, 1.65x) p95=467.45 ms | attn_proj=66.62 attn_core=25.38 ffn_gu=123.77 down_q4k=41.14 down_q6k=60.52 lm_head=48.51
+  M=3: med=502.43 ms (5.971 tok/s, 2.34x) p95=628.79 ms | attn_proj=100.30 attn_core=33.63 ffn_gu=189.61 down_q4k=59.44 down_q6k=76.98 lm_head=62.82
+  M=4: med=636.91 ms (6.280 tok/s, 2.96x) p95=759.56 ms | attn_proj=130.49 attn_core=44.85 ffn_gu=234.75 down_q4k=72.61 down_q6k=96.17 lm_head=75.78
+  Sys: freq=2016 MHz temp=69.8 C rss=1615.1 MiB faults=+155 min/+0 maj
+total 3.4G
+-rw-r--r-- 1 arduino arduino 212M Dec 22 04:13 head_q6k6.bin
+-rw-r--r-- 1 arduino arduino 275M Dec 22 02:13 head_q6k8.bin
+-rwx------ 1 arduino arduino 1.5G Dec 22 02:12 MiniCPM5-2B-Q4_K_M.gguf
+-rw-r--r-- 1 arduino arduino 941M Dec 22 02:13 q4k_panels.bin
+-rw-r--r-- 1 arduino arduino 218M Dec 22 04:12 q6k6_panels.bin
+-rw-r--r-- 1 arduino arduino 284M Dec 22 02:13 q6k_panels.bin

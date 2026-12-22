@@ -1,0 +1,30 @@
+=== A1: V4 (27fd85a) --bench-verify 128,20 ===
+BENCH_VERIFY P=128 iters=20 threads=4 pin=1 kv=auto:fp16 prefill=17980.8 ms (7.12 tok/s)
+  M=1: med=214.68 ms (4.658 tok/s, 1.00x) p95=341.00 ms | attn_proj=43.10 attn_core=12.64 ffn_gu=85.15 down_q4k=23.49 down_q6k=34.77 lm_head=31.39
+  M=2: med=354.78 ms (5.637 tok/s, 1.65x) p95=469.19 ms | attn_proj=63.82 attn_core=23.35 ffn_gu=123.72 down_q4k=43.63 down_q6k=62.93 lm_head=47.68
+  M=3: med=514.59 ms (5.830 tok/s, 2.40x) p95=653.21 ms | attn_proj=104.75 attn_core=36.10 ffn_gu=193.27 down_q4k=62.24 down_q6k=78.89 lm_head=64.39
+  M=4: med=648.69 ms (6.166 tok/s, 3.02x) p95=767.44 ms | attn_proj=133.96 attn_core=46.39 ffn_gu=235.26 down_q4k=73.33 down_q6k=98.94 lm_head=76.87
+  Sys: freq=2016 MHz temp=61.6 C rss=1597.1 MiB faults=+267369 min/+10098 maj
+=== B1: V5-final --bench-verify 128,20 ===
+BENCH_VERIFY P=128 iters=20 threads=4 pin=1(ok=4) chunk=16 q6c=0/0 kv=auto:fp16 prefill=17008.4 ms (7.53 tok/s)
+  M=1: mean=211.10 med=204.85 ms (4.882 tok/s, 1.00x) p95=225.62 max=316.08 ms | attn_proj=34.89 attn_core=8.83 ffn_gu=80.21 down_q4k=21.28 down_q6k=33.38 lm_head=32.03
+    M=1 slowest(316.08 ms): attn_proj=63.46 attn_core=28.28 ffn_gu=90.76 down_q4k=35.52 down_q6k=52.18 lm_head=45.41
+  M=2: mean=331.43 med=318.04 ms (6.288 tok/s, 1.55x) p95=451.40 max=453.17 ms | attn_proj=51.55 attn_core=16.21 ffn_gu=118.60 down_q4k=38.21 down_q6k=58.04 lm_head=47.88
+  M=3: mean=503.81 med=468.69 ms (6.401 tok/s, 2.29x) p95=612.59 max=674.53 ms | attn_proj=88.89 attn_core=25.51 ffn_gu=187.90 down_q4k=57.64 down_q6k=75.54 lm_head=66.82
+  M=4: mean=619.50 med=592.46 ms (6.752 tok/s, 2.89x) p95=732.90 max=740.48 ms | attn_proj=112.70 attn_core=31.34 ffn_gu=228.95 down_q4k=67.52 down_q6k=96.35 lm_head=80.56
+  Sys: freq=2016 MHz temp=66.0 C rss=1602.7 MiB faults=+313108 min/+2 maj csw=+1821 vol/+5755 invol
+=== B2: V5-final --bench-verify 128,20 ===
+BENCH_VERIFY P=128 iters=20 threads=4 pin=1(ok=4) chunk=16 q6c=0/0 kv=auto:fp16 prefill=16959.3 ms (7.55 tok/s)
+  M=1: mean=209.31 med=202.35 ms (4.942 tok/s, 1.00x) p95=211.02 max=340.01 ms | attn_proj=34.75 attn_core=8.33 ffn_gu=79.88 down_q4k=21.75 down_q6k=32.48 lm_head=31.59
+    M=1 slowest(340.01 ms): attn_proj=80.31 attn_core=24.13 ffn_gu=102.81 down_q4k=55.12 down_q6k=45.03 lm_head=31.66
+  M=2: mean=329.39 med=315.78 ms (6.333 tok/s, 1.56x) p95=449.47 max=449.81 ms | attn_proj=51.86 attn_core=16.17 ffn_gu=118.71 down_q4k=36.72 down_q6k=56.88 lm_head=48.15
+  M=3: mean=478.32 med=454.96 ms (6.594 tok/s, 2.25x) p95=595.97 max=636.11 ms | attn_proj=80.51 attn_core=23.55 ffn_gu=178.89 down_q4k=55.12 down_q6k=73.48 lm_head=65.43
+  M=4: mean=670.53 med=647.99 ms (6.173 tok/s, 3.20x) p95=773.64 max=780.69 ms | attn_proj=112.30 attn_core=31.54 ffn_gu=271.21 down_q4k=75.10 down_q6k=100.31 lm_head=78.13
+  Sys: freq=2016 MHz temp=67.6 C rss=1611.2 MiB faults=+117942 min/+2 maj csw=+3331 vol/+5602 invol
+=== A2: V4 (27fd85a) --bench-verify 128,20 ===
+BENCH_VERIFY P=128 iters=20 threads=4 pin=1 kv=auto:fp16 prefill=23529.2 ms (5.44 tok/s)
+  M=1: med=220.59 ms (4.533 tok/s, 1.00x) p95=268.02 ms | attn_proj=41.69 attn_core=13.27 ffn_gu=85.26 down_q4k=23.01 down_q6k=34.08 lm_head=31.68
+  M=2: med=346.23 ms (5.776 tok/s, 1.57x) p95=447.52 ms | attn_proj=63.75 attn_core=23.91 ffn_gu=125.71 down_q4k=39.66 down_q6k=60.20 lm_head=50.10
+  M=3: med=498.01 ms (6.024 tok/s, 2.26x) p95=641.36 ms | attn_proj=98.23 attn_core=33.21 ffn_gu=189.89 down_q4k=58.86 down_q6k=75.20 lm_head=61.49
+  M=4: med=702.30 ms (5.696 tok/s, 3.18x) p95=843.41 ms | attn_proj=133.15 attn_core=43.86 ffn_gu=291.36 down_q4k=71.77 down_q6k=96.81 lm_head=82.58
+  Sys: freq=2016 MHz temp=67.3 C rss=1611.2 MiB faults=+145014 min/+0 maj
