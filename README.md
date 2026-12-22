@@ -39,15 +39,15 @@ Measured on real UNO Q hardware (`--threads 4 --pin --warm`, pinned official `Mi
 
 | Workload | Decode Speed | Notes / Latency |
 |---|---:|---|
-| Single-step decode (fixed 128+32, `4T --pin`) | **3.433 tok/s** | `291.25 ms/tok` (`lm_head` **9.06 GB/s**), `1,614 MiB` RSS |
-| Real prompts (`thinking=off`) · ZH / EN / CODE / JSON | **3.466 / 3.415 / 3.508 / 3.437 tok/s** | ZH `6.8 chars/s` (`~1.92 chars/tok`), EN `18.2 chars/s` |
-| Thinking mode (`--thinking`, 64 tok) | **3.552 tok/s** | Explicit chain-of-thought reasoning (`17*23 = 391`) |
-| Prompt-lookup speculative (`--spec-lookup 2`, zero extra weights) | **4.312 tok/s** (**+21.2%**) | `100%` accept on repetitive text, bit-exact greedy output |
-| Prefill (`128` tok, `M=2` Cortex-A53 batched) | **4.76 tok/s** | `26.89 s` (`+50%` faster vs `M=4` stack-spilled path) |
-| **Flash KV Cache (`CPM5KV01`, 79-tok sys+user prompt)** | **5.0 ms warm TTFT** | `16.30 s → 5.0 ms` (**3,260×** TTFT speedup), bit-exact |
-| **Long-context KV (`4K` / `8K` / `16K` / `32K` `Q8_0`)** | **1.610 / 1.099 / 0.603 / 0.357 tok/s** | `4K Q8_0` **+35.4% faster** & `-43.7%` RAM vs FP16; `32K` = `2.29 GiB` RSS |
+| **Single-step decode (`M=1`, same-pos median / 128+32 mean)** | **4.616 / 4.419 tok/s** | **`216.63 ms` median** / `226.32 ms` mean (`ffn_gu` `83.2 ms`, `lm_head` **9.10 GB/s**), `1,615 MiB` RSS |
+| **Real prompts (`thinking=off`, `M=1`) · ZH / EN / CODE / JSON** | **4.265 / 4.233 / 4.335 / 4.091 tok/s** | ZH **`8.3 chars/s`** (`~1.92 chars/tok`), EN **`22.5 chars/s`**, TTFT `3.3–5.4 s` |
+| Prompt-lookup speculative (`--spec-lookup 2 / 3`, repetitive) | **5.596 / 5.708 tok/s** (**+27%**) | `96.7–100%` accept, zero extra weights, bit-exact greedy output |
+| **Prefill (`128` tok, layer-major `B=16` batched)** | **7.16 tok/s** | `17.89 s` (`+50%` faster vs `M=2` baseline `26.89 s`) |
+| **Verify `M=2 / 3 / 4` (same-pos median, hybrid Down)** | **348 / 511 / 634 ms/call** | `1.61× / 2.36× / 2.93×` (`5.74 / 5.87 / 6.31 tok/s` ceilings) |
+| **Flash KV Cache (`CPM5KV01`, 79-tok sys+user prompt)** | **5.5 ms exact / 2.31 s partial** | `11.16 s → 5.5 ms` (**2,030×**) exact hit; `61/77` shared system prefix **4.8×** TTFT |
+| **Long-context KV (`4K` FP16 / `4K` `Q8_0` / `32K` `Q8_0`)** | **1.920 / 1.966 / 0.463 tok/s** | `4K Q8_0` saves `-43.7%` KV RAM (`95 MiB`); `32K` fits in `2.29 GiB` RSS |
 
-- **Accuracy**: 42-layer FP32 scalar vs independent Python/NumPy reference `max rel_l2 = 8.468e-6` (`last_logits = 7.564e-6`); bias-cancelled `NeonA8 + FP16 KV` `layer0_q_rope rel_l2 = 2.834e-3` (`cos = 0.999996`), `last_logits cos = 0.999173` with exact Top-1 match; `M=1/2/3/4` & Flash KV 100% bit-exact. Full breakdown & Gemma 4 E2B comparison in [docs/minicpm5-benchmark-report.md](docs/minicpm5-benchmark-report.md).
+- **Accuracy**: 42-layer FP32 scalar vs independent Python/NumPy reference `max rel_l2 = 8.468e-6` (`last_logits = 7.564e-6`); bias-cancelled `NeonA8 + FP16 KV` `layer0_q_rope rel_l2 = 2.834e-3` (`cos = 0.999996`), `last_logits cos = 0.999173` with exact Top-1 match; `M=1/2/3/4`, Auto-Q8 threshold rollback, and Flash KV 100% bit-exact. Full A/B/B/A breakdown & Gemma 4 E2B comparison in [docs/minicpm5-benchmark-report.md](docs/minicpm5-benchmark-report.md) and [docs/minicpm5-optimization-review.md](docs/minicpm5-optimization-review.md).
 
 ## Key Engineering Techniques
 
@@ -204,6 +204,7 @@ curl -fL -C - -o MiniCPM5-2B-Q4_K_M.gguf \
 - [MINICPM5_PLAN.md](MINICPM5_PLAN.md) — Architecture design, exact MiniCPM5-2B math spec, Q4_K/Q6_K layout plan, and milestones
 - [docs/decode-speed.md](docs/decode-speed.md) — Decode bottleneck analysis, layout trade-offs, and speculative break-even model
 - [docs/optimization-review.md](docs/optimization-review.md) — Review analysis of Q4 reduction, dynamic `k=1/2`, and Assistant Top-8 headroom
+- [docs/minicpm5-optimization-review.md](docs/minicpm5-optimization-review.md) — MiniCPM5 Cortex-A53 kernel review, 16-bit reduction patches (`docs/experiments/03..05`), and FFN/prefill optimization plan
 - [docs/benchmark-report.md](docs/benchmark-report.md) — Gemma 4 E2B UNO Q hardware measurements, `v3` FFN split, accuracy gates, and soak logs
 - [docs/minicpm5-benchmark-report.md](docs/minicpm5-benchmark-report.md) — MiniCPM5-2B UNO Q hardware measurements, Cortex-A53 Q4_K/Q6_K tuning, 1K–32K KV sweep, and head-to-head comparison with Gemma 4 E2B
 - `src/e2b/` — Gemma 4 E2B engine (`model_view.*`, `text.*`, `session.*`, `forward.*`, `assistant.*`, `vision.*`, `c_api.*`)

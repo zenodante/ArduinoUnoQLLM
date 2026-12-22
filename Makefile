@@ -16,6 +16,8 @@ COMMON_SRCS := src/e2b/model_view.cpp src/e2b/text.cpp
 ENGINE_SRCS := $(COMMON_SRCS) src/e2b/session.cpp src/e2b/assistant.cpp src/e2b/vision.cpp src/e2b/forward.cpp src/kernels/neon/neon_kernels.cpp
 LIB_SRCS := $(ENGINE_SRCS) src/e2b/c_api.cpp
 
+MINICPM5_HDRS := src/cpu/thread_pool.hpp src/kernels/scalar/minicpm5_quant.hpp src/kernels/neon/minicpm5_kernels.hpp \
+                 src/minicpm5/model_view.hpp src/minicpm5/text.hpp src/minicpm5/session.hpp src/minicpm5/forward.hpp src/minicpm5/c_api.h
 MINICPM5_COMMON_SRCS := src/minicpm5/model_view.cpp src/minicpm5/text.cpp
 MINICPM5_ENGINE_SRCS := $(MINICPM5_COMMON_SRCS) src/minicpm5/session.cpp src/minicpm5/forward.cpp src/kernels/neon/minicpm5_kernels.cpp
 MINICPM5_LIB_SRCS := $(MINICPM5_ENGINE_SRCS) src/minicpm5/c_api.cpp
@@ -68,25 +70,25 @@ $(BUILD_A53)/libe2b.a: $(LIB_SRCS) | $(BUILD_A53)
 	for f in $(LIB_SRCS); do $(TARGET_CXX) -std=c++17 -O3 -Wall -Wextra -Isrc -pthread $(REF_FLAGS) -c $$f -o $(TMP_STAGE)/obj_a53/$$(basename $$f .cpp).o; done
 	$(ZIG) ar rcs $(TMP_STAGE)/libe2b.a $(TMP_STAGE)/obj_a53/*.o && cp $(TMP_STAGE)/libe2b.a $@
 
-$(BUILD_HOST)/minicpm5_inspect: app/minicpm5_inspect.cpp $(MINICPM5_COMMON_SRCS) | $(BUILD_HOST)
-	$(HOST_CXX) $(HOST_CXXFLAGS) $(REF_FLAGS) $^ -o $@
+$(BUILD_HOST)/minicpm5_inspect: app/minicpm5_inspect.cpp $(MINICPM5_COMMON_SRCS) $(MINICPM5_HDRS) | $(BUILD_HOST)
+	$(HOST_CXX) $(HOST_CXXFLAGS) $(REF_FLAGS) app/minicpm5_inspect.cpp $(MINICPM5_COMMON_SRCS) -o $@
 
-$(BUILD_A53)/minicpm5_inspect: app/minicpm5_inspect.cpp $(MINICPM5_COMMON_SRCS) | $(BUILD_A53)
-	mkdir -p $(MINICPM5_STAGE) && $(TARGET_CXX) $(TARGET_CXXFLAGS) $(REF_FLAGS) $^ -o $(MINICPM5_STAGE)/minicpm5_inspect && cp $(MINICPM5_STAGE)/minicpm5_inspect $@
+$(BUILD_A53)/minicpm5_inspect: app/minicpm5_inspect.cpp $(MINICPM5_COMMON_SRCS) $(MINICPM5_HDRS) | $(BUILD_A53)
+	mkdir -p $(MINICPM5_STAGE) && $(TARGET_CXX) $(TARGET_CXXFLAGS) $(REF_FLAGS) app/minicpm5_inspect.cpp $(MINICPM5_COMMON_SRCS) -o $(MINICPM5_STAGE)/minicpm5_inspect && cp $(MINICPM5_STAGE)/minicpm5_inspect $@
 
-$(BUILD_HOST)/minicpm5_cli: app/minicpm5_cli.cpp $(MINICPM5_ENGINE_SRCS) | $(BUILD_HOST)
-	$(HOST_CXX) $(HOST_CXXFLAGS) $(REF_FLAGS) $^ -o $@
+$(BUILD_HOST)/minicpm5_cli: app/minicpm5_cli.cpp $(MINICPM5_ENGINE_SRCS) $(MINICPM5_HDRS) | $(BUILD_HOST)
+	$(HOST_CXX) $(HOST_CXXFLAGS) $(REF_FLAGS) app/minicpm5_cli.cpp $(MINICPM5_ENGINE_SRCS) -o $@
 
-$(BUILD_A53)/minicpm5_cli: app/minicpm5_cli.cpp $(MINICPM5_ENGINE_SRCS) | $(BUILD_A53)
-	mkdir -p $(MINICPM5_STAGE) && $(TARGET_CXX) $(TARGET_CXXFLAGS) $(REF_FLAGS) $^ -o $(MINICPM5_STAGE)/minicpm5_cli && cp $(MINICPM5_STAGE)/minicpm5_cli $@
+$(BUILD_A53)/minicpm5_cli: app/minicpm5_cli.cpp $(MINICPM5_ENGINE_SRCS) $(MINICPM5_HDRS) | $(BUILD_A53)
+	mkdir -p $(MINICPM5_STAGE) && $(TARGET_CXX) $(TARGET_CXXFLAGS) $(REF_FLAGS) app/minicpm5_cli.cpp $(MINICPM5_ENGINE_SRCS) -o $(MINICPM5_STAGE)/minicpm5_cli && cp $(MINICPM5_STAGE)/minicpm5_cli $@
 
-$(BUILD_HOST)/libminicpm5.a: $(MINICPM5_LIB_SRCS) | $(BUILD_HOST)
+$(BUILD_HOST)/libminicpm5.a: $(MINICPM5_LIB_SRCS) $(MINICPM5_HDRS) | $(BUILD_HOST)
 	mkdir -p $(MINICPM5_STAGE)/obj_host
 	rm -f $(MINICPM5_STAGE)/obj_host/*.o
 	for f in $(MINICPM5_LIB_SRCS); do $(HOST_CXX) $(HOST_CXXFLAGS) $(REF_FLAGS) -c $$f -o $(MINICPM5_STAGE)/obj_host/$$(basename $$f .cpp).o; done
 	ar rcs $@ $(MINICPM5_STAGE)/obj_host/*.o
 
-$(BUILD_A53)/libminicpm5.a: $(MINICPM5_LIB_SRCS) | $(BUILD_A53)
+$(BUILD_A53)/libminicpm5.a: $(MINICPM5_LIB_SRCS) $(MINICPM5_HDRS) | $(BUILD_A53)
 	mkdir -p $(MINICPM5_STAGE)/obj_a53
 	rm -f $(MINICPM5_STAGE)/obj_a53/*.o
 	for f in $(MINICPM5_LIB_SRCS); do $(TARGET_CXX) -std=c++17 -O3 -Wall -Wextra -Isrc -pthread $(REF_FLAGS) -c $$f -o $(MINICPM5_STAGE)/obj_a53/$$(basename $$f .cpp).o; done

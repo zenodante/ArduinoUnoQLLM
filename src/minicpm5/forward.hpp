@@ -2,6 +2,7 @@
 
 #include <array>
 #include <cstdint>
+#include <functional>
 #include <string>
 #include <vector>
 
@@ -9,6 +10,7 @@
 #include "kernels/neon/minicpm5_kernels.hpp"
 #include "minicpm5/model_view.hpp"
 #include "minicpm5/session.hpp"
+#include "minicpm5/text.hpp"
 
 namespace minicpm5 {
 
@@ -96,6 +98,38 @@ public:
                      int32_t *next_out,
                      StepTiming *timing = nullptr);
 
+    struct GenerateResult {
+        int restored_tokens = 0;
+        bool exact_prefix_hit = false;
+        int generated_tokens = 0;
+        int spec_proposed = 0;
+        int spec_accepted = 0;
+        int spec_rounds = 0;
+        double prefill_ms = 0.0;
+        double decode_ms = 0.0;
+        int32_t first_next_id = -1;
+        std::string text;
+        std::vector<int32_t> generated_ids;
+    };
+
+    // Unified generation loop shared by CLI and C API:
+    // - Reuses matching KV prefix already resident in `sess` (e.g. from Flash KV load or multi-turn)
+    // - Respects `spec_lookup` (0..3) with Auto FP16->Q8_0 boundary guarding and exact rollback state
+    // - Optional `on_prefill_done(first_next_id, exact_hit)` hook (e.g. for saving prompt KV cache)
+    // - Optional `on_piece(piece, token_id)` streaming callback (return false to stop early)
+    GenerateResult generate_from_prompt(
+        Session &sess,
+        const Tokenizer &tok,
+        const std::vector<int32_t> &prompt_ids,
+        int max_tokens,
+        const SamplingParams &samp,
+        int spec_lookup,
+        const std::function<bool(const std::string &, int32_t)> &on_piece = nullptr,
+        const std::function<void(int32_t, bool)> &on_prefill_done = nullptr,
+        StepTiming *prefill_timing = nullptr,
+        StepTiming *decode_timing = nullptr,
+        const CheckpointDumper *dumper = nullptr);
+
     static int32_t sample_from_logits(const float *logits, size_t vocab,
                                       const SamplingParams &samp, std::mt19937_64 &rng);
     static int32_t sample_from_topk(const std::vector<neon::TopCandidate> &top,
@@ -143,19 +177,20 @@ private:
 
     std::array<PackedLayer, 42> packed_{};
 
-    // Reusable M=1..4 scratch buffers (zero hot-path heap allocs)
-    std::vector<neon::BlockA8K> a8_h_[4];     // [64] (2048/32)
-    std::vector<neon::BlockA8K> a8_attn_[4];  // [64] (2048/32)
-    std::vector<neon::BlockA8K> a8_ffn_[4];   // [192] (6144/32)
+    // Reusable M=1..16 scratch buffers (zero hot-path heap allocs; B=16 layer-major prefill)
+    static constexpr int kMaxPrefillBatch = 16;
+    std::vector<neon::BlockA8K> a8_h_[kMaxPrefillBatch];     // [64] (2048/32)
+    std::vector<neon::BlockA8K> a8_attn_[kMaxPrefillBatch];  // [64] (2048/32)
+    std::vector<neon::BlockA8K> a8_ffn_[kMaxPrefillBatch];   // [192] (6144/32)
 
-    std::vector<float> bx_[4];        // [2048]
-    std::vector<float> bh_[4];        // [2048]
-    std::vector<float> bq_[4];        // [2048]
-    std::vector<float> bk_[4];        // [256]
-    std::vector<float> bv_[4];        // [256]
-    std::vector<float> battn_[4];     // [2048]
-    std::vector<float> bo_[4];        // [2048]
-    std::vector<float> bffn_[4];      // [2048]
+    std::vector<float> bx_[kMaxPrefillBatch];     // [2048]
+    std::vector<float> bh_[kMaxPrefillBatch];     // [2048]
+    std::vector<float> bq_[kMaxPrefillBatch];     // [2048]
+    std::vector<float> bk_[kMaxPrefillBatch];     // [256]
+    std::vector<float> bv_[kMaxPrefillBatch];     // [256]
+    std::vector<float> battn_[kMaxPrefillBatch];  // [2048]
+    std::vector<float> bo_[kMaxPrefillBatch];     // [2048]
+    std::vector<float> bffn_[kMaxPrefillBatch];   // [2048]
 
     void release_mmaps();
     void prepare_packed_weights();
@@ -170,6 +205,9 @@ private:
 
     void run_layer_batch(Session &sess, int layer_idx, int abs_pos0, int M,
                          float *const xs[4], StepTiming *timing);
+
+    void run_layer_prefill_batch(Session &sess, int layer_idx, int abs_pos0, int B,
+                                 float *const *xs, StepTiming *timing);
 
     int32_t run_lm_head_single(Session &sess, const float *x, const SamplingParams &samp,
                                StepTiming *timing, const CheckpointDumper *dumper);

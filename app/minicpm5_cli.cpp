@@ -1,3 +1,4 @@
+#include <algorithm>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
@@ -7,6 +8,9 @@
 #include <sstream>
 #include <string>
 #include <vector>
+#if defined(__linux__)
+#include <sys/resource.h>
+#endif
 
 #include "minicpm5/forward.hpp"
 #include "minicpm5/model_view.hpp"
@@ -64,6 +68,36 @@ static double read_cpu_temp_c() {
 #endif
 }
 
+static double read_cpu_freq_mhz() {
+#if defined(__linux__)
+    std::ifstream f("/sys/devices/system/cpu/cpu0/cpufreq/scaling_cur_freq");
+    double khz = 0.0;
+    if (f >> khz) return khz / 1000.0;
+#endif
+    return -1.0;
+}
+
+static void read_page_faults(long &minflt, long &majflt) {
+    minflt = 0;
+    majflt = 0;
+#if defined(__linux__)
+    struct rusage ru{};
+    if (getrusage(RUSAGE_SELF, &ru) == 0) {
+        minflt = ru.ru_minflt;
+        majflt = ru.ru_majflt;
+    }
+#endif
+}
+
+static double percentile_sorted(const std::vector<double> &sorted, double p) {
+    if (sorted.empty()) return 0.0;
+    double idx = p * double(sorted.size() - 1);
+    size_t lo = size_t(idx);
+    size_t hi = std::min(lo + 1, sorted.size() - 1);
+    double frac = idx - double(lo);
+    return sorted[lo] * (1.0 - frac) + sorted[hi] * frac;
+}
+
 static void print_usage(const char *prog) {
     std::fprintf(stderr,
                  "Usage: %s --model <MiniCPM5-2B-Q4_K_M.gguf> [options]\n"
@@ -96,6 +130,7 @@ static void print_usage(const char *prog) {
                  "  --spec-lookup <0..3>    Prompt-lookup speculative draft (greedy only, M=2..4)\n"
                  "  --dump-dir <dir>        Dump FP32 layer/logit tensors for reference parity\n"
                  "  --bench-fixed <P>,<D>   Fixed-shape benchmark (P prompt tok, D decode tok + M=2..4 verify)\n"
+                 "  --bench-verify <P>,<N>  Same-position M=1/2/3/4 verify benchmark (N iters each, med/P95/breakdown)\n"
                  "  --bench-kv <L>,<D>      Synthetic KV cache benchmark at context L, decode D tok\n"
                  "  --soak-seconds <N>      Repeated decode soak test for N seconds\n",
                  prog);
@@ -130,6 +165,7 @@ int main(int argc, char **argv) {
     std::string kv_cache_path, kv_load_path, kv_save_path;
     std::string dump_dir;
     int bench_p = 0, bench_d = 0;
+    int bench_vp = 0, bench_vn = 0;
     int bench_kv_l = 0, bench_kv_d = 0;
     int soak_sec = 0;
 
@@ -187,6 +223,11 @@ int main(int argc, char **argv) {
         else if (arg == "--bench-fixed") {
             if (!parse_pair(need("--bench-fixed"), bench_p, bench_d)) {
                 std::fprintf(stderr, "Bad --bench-fixed P,D\n"); return 2;
+            }
+        }
+        else if (arg == "--bench-verify") {
+            if (!parse_pair(need("--bench-verify"), bench_vp, bench_vn)) {
+                std::fprintf(stderr, "Bad --bench-verify P,N\n"); return 2;
             }
         }
         else if (arg == "--bench-kv") {
@@ -299,6 +340,78 @@ int main(int argc, char **argv) {
             return 0;
         }
 
+        // Fair same-position multi-width verification benchmark (M=1/2/3/4 from identical KV start)
+        if (bench_vp > 0 && bench_vn > 0) {
+            SessionConfig scfg{};
+            scfg.max_context = std::max(max_context, bench_vp + 32);
+            scfg.kv_precision = kv_prec;
+            scfg.kv_q8_threshold = kv_q8_threshold;
+            scfg.seed = seed;
+            Session sess;
+            sess.init(model, scfg);
+
+            std::string seed_text =
+                "Arduino UNO Q is an edge single-board computer with a quad-core Cortex-A53 processor "
+                "and 4 GB LPDDR4X memory. Running MiniCPM5-2B locally with custom NEON kernels enables "
+                "offline Chinese and English reasoning without cloud dependency. ";
+            std::vector<int32_t> base_ids = tok.encode(seed_text, false);
+            std::vector<int32_t> prompt_ids;
+            prompt_ids.reserve(size_t(bench_vp));
+            prompt_ids.push_back(model.meta().bos_id);
+            while (int(prompt_ids.size()) < bench_vp) {
+                for (int32_t id : base_ids) {
+                    if (int(prompt_ids.size()) >= bench_vp) break;
+                    prompt_ids.push_back(id);
+                }
+            }
+
+            long min0 = 0, maj0 = 0, min1 = 0, maj1 = 0;
+            read_page_faults(min0, maj0);
+            const double tp0 = now_ms();
+            int32_t cur = engine.prefill(sess, prompt_ids, samp, true);
+            const double ttft_ms = now_ms() - tp0;
+            const int base_pos = sess.pos();
+            const int32_t vtoks[4] = {cur, base_ids[0], base_ids[1], base_ids[2]};
+            int32_t vout[4] = {};
+
+            std::printf("BENCH_VERIFY P=%d iters=%d threads=%d pin=%d kv=%s prefill=%.1f ms (%.2f tok/s)\n",
+                        bench_vp, bench_vn, eopts.threads, eopts.pin_threads ? 1 : 0,
+                        sess.kv_mode_str(), ttft_ms, double(bench_vp) * 1000.0 / ttft_ms);
+
+            double m1_med = 0.0;
+            for (int M : {1, 2, 3, 4}) {
+                // Warmup 2 calls
+                for (int w = 0; w < 2; ++w) {
+                    sess.set_pos(base_pos);
+                    engine.verify_step(sess, vtoks, M, samp, vout);
+                }
+                std::vector<double> times;
+                times.reserve(size_t(bench_vn));
+                StepTiming tm{};
+                for (int it = 0; it < bench_vn; ++it) {
+                    sess.set_pos(base_pos);
+                    const double t0 = now_ms();
+                    engine.verify_step(sess, vtoks, M, samp, vout, &tm);
+                    times.push_back(now_ms() - t0);
+                }
+                std::sort(times.begin(), times.end());
+                double med = percentile_sorted(times, 0.50);
+                double p95 = percentile_sorted(times, 0.95);
+                if (M == 1) m1_med = med;
+                std::printf("  M=%d: med=%.2f ms (%.3f tok/s, %.2fx) p95=%.2f ms | "
+                            "attn_proj=%.2f attn_core=%.2f ffn_gu=%.2f down_q4k=%.2f down_q6k=%.2f lm_head=%.2f\n",
+                            M, med, (M == 1 ? 1000.0 / med : double(M) * 1000.0 / med),
+                            m1_med > 0.0 ? med / m1_med : 1.0, p95,
+                            tm.attn_proj_ms / bench_vn, tm.attn_core_ms / bench_vn,
+                            tm.ffn_gu_ms / bench_vn, tm.ffn_down_q4k_ms / bench_vn,
+                            tm.ffn_down_q6k_ms / bench_vn, tm.lm_head_ms / bench_vn);
+            }
+            read_page_faults(min1, maj1);
+            std::printf("  Sys: freq=%.0f MHz temp=%.1f C rss=%.1f MiB faults=+%ld min/+%ld maj\n",
+                        read_cpu_freq_mhz(), read_cpu_temp_c(), read_rss_mib(), min1 - min0, maj1 - maj0);
+            return 0;
+        }
+
         // Synthetic long-context KV cache benchmark
         if (bench_kv_l > 0 && bench_kv_d > 0) {
             SessionConfig scfg{};
@@ -362,136 +475,62 @@ int main(int argc, char **argv) {
 
         auto run_once = [&](bool stream_out) {
             sess.reset();
-            int restored = 0;
-            int32_t next_id = -1;
             double kv_load_ms = 0.0;
-            bool exact_kv_hit = false;
 
             if (!kv_load_path.empty()) {
                 auto lr = sess.load_kv_cache(model, kv_load_path, &prompt_ids, samp.greedy);
                 kv_load_ms = lr.load_ms;
                 if (lr.hit) {
-                    restored = lr.restored_tokens;
-                    exact_kv_hit = lr.exact_hit;
-                    if (exact_kv_hit && lr.last_greedy_id >= 0) next_id = lr.last_greedy_id;
                     std::fprintf(stderr, "[kv-load] HIT restored=%d/%zu exact=%d mode=%s load=%.1f ms\n",
-                                 restored, prompt_ids.size(), exact_kv_hit ? 1 : 0,
+                                 lr.restored_tokens, prompt_ids.size(), lr.exact_hit ? 1 : 0,
                                  lr.mode.c_str(), kv_load_ms);
                 } else {
                     std::fprintf(stderr, "[kv-load] MISS (%s)\n", lr.reason.c_str());
                 }
             }
 
-            StepTiming tp{};
-            const double t_ttft0 = now_ms();
-            if (!exact_kv_hit) {
-                std::vector<int32_t> suffix(prompt_ids.begin() + restored, prompt_ids.end());
-                next_id = engine.prefill(sess, suffix, samp, true, &tp, &dumper);
-            }
-            const double ttft_ms = now_ms() - t_ttft0 + kv_load_ms;
-
-            // Save prompt KV snapshot right after prefill (so subsequent runs hit exact prompt prefix!)
-            if (!kv_save_path.empty() && !exact_kv_hit) {
-                auto sr = sess.save_kv_cache(model, kv_save_path, samp.greedy ? next_id : -1, samp.greedy);
-                if (sr.ok) {
-                    std::fprintf(stderr, "[kv-save] saved=%d tok (%.2f MiB) in %.1f ms mode=%s\n",
-                                 sr.saved_tokens, double(sr.bytes_written) / (1024.0 * 1024.0),
-                                 sr.save_ms, sr.mode.c_str());
-                } else {
-                    std::fprintf(stderr, "[kv-save] FAILED: %s\n", sr.error.c_str());
+            StepTiming tp{}, td{};
+            auto on_prefill_done = [&](int32_t first_next, bool exact_hit) {
+                if (!kv_save_path.empty() && !exact_hit) {
+                    auto sr = sess.save_kv_cache(model, kv_save_path, samp.greedy ? first_next : -1, samp.greedy);
+                    if (sr.ok) {
+                        std::fprintf(stderr, "[kv-save] saved=%d tok (%.2f MiB) in %.1f ms mode=%s\n",
+                                     sr.saved_tokens, double(sr.bytes_written) / (1024.0 * 1024.0),
+                                     sr.save_ms, sr.mode.c_str());
+                    } else {
+                        std::fprintf(stderr, "[kv-save] FAILED: %s\n", sr.error.c_str());
+                    }
                 }
-            }
-
-            std::vector<int32_t> history = prompt_ids;
-            std::string generated_text;
-            Utf8StreamDecoder stream(tok, true);
-            int generated_tokens = 0;
-            int spec_proposed = 0, spec_accepted = 0;
-
-            auto emit_token = [&](int32_t id) -> bool {
-                if (tok.is_stop_token(id)) return false;
-                std::string piece = stream.push(id);
-                generated_text += piece;
+            };
+            auto on_piece = [&](const std::string &piece, int32_t) -> bool {
                 if (stream_out && !piece.empty()) {
                     std::fwrite(piece.data(), 1, piece.size(), stdout);
                     std::fflush(stdout);
                 }
-                ++generated_tokens;
-                return generated_tokens < max_tokens;
+                return true;
             };
 
-            StepTiming td{};
-            const double t_dec0 = now_ms();
-            LookupDraft lookup{spec_lookup, 3, 8};
+            auto res = engine.generate_from_prompt(
+                sess, tok, prompt_ids, max_tokens, samp, spec_lookup,
+                on_piece, on_prefill_done, &tp, &td, &dumper);
 
-            if (max_tokens > 0 && next_id >= 0) {
-                bool cont = emit_token(next_id);
-                while (cont && sess.pos() + 1 < sess.max_context()) {
-                    if (samp.greedy && spec_lookup > 0) {
-                        int32_t draft[3];
-                        int n_draft = lookup.propose(history, next_id, draft);
-                        int max_room = std::min(n_draft, max_tokens - generated_tokens);
-                        max_room = std::min(max_room, sess.max_context() - sess.pos() - 1);
-                        if (max_room > 0) {
-                            const int M = max_room + 1;
-                            int32_t vtoks[4] = {next_id, 0, 0, 0};
-                            for (int d = 0; d < max_room; ++d) vtoks[d + 1] = draft[d];
-                            int32_t vout[4] = {};
-                            const int base_pos = sess.pos();
-                            engine.verify_step(sess, vtoks, M, samp, vout, &td);
-                            spec_proposed += max_room;
-
-                            history.push_back(next_id);
-                            int accepted = 0;
-                            while (accepted < max_room && vout[accepted] == draft[accepted]) {
-                                ++accepted;
-                            }
-                            spec_accepted += accepted;
-                            // Roll back unaccepted KV positions beyond base_pos + 1 + accepted
-                            sess.set_pos(base_pos + 1 + accepted);
-
-                            for (int a = 0; a < accepted && cont; ++a) {
-                                int32_t tok_a = vout[a];
-                                history.push_back(tok_a);
-                                cont = emit_token(tok_a);
-                            }
-                            if (cont) {
-                                next_id = vout[accepted];
-                                cont = emit_token(next_id);
-                            }
-                            continue;
-                        }
-                    }
-
-                    history.push_back(next_id);
-                    next_id = engine.decode_step(sess, next_id, samp, &td);
-                    cont = emit_token(next_id);
-                }
-            }
-            std::string tail = stream.flush();
-            if (!tail.empty()) {
-                generated_text += tail;
-                if (stream_out) {
-                    std::fwrite(tail.data(), 1, tail.size(), stdout);
-                    std::fflush(stdout);
-                }
-            }
             if (stream_out) std::fputc('\n', stdout);
-            const double dec_ms = now_ms() - t_dec0;
-            const int dec_steps = std::max(0, generated_tokens - 1);
-            const double dec_tps = (dec_steps > 0 && dec_ms > 0.0) ? double(dec_steps) * 1000.0 / dec_ms : 0.0;
-            const double vis_cps = (dec_ms > 0.0) ? double(count_utf8_chars(generated_text)) * 1000.0 / dec_ms : 0.0;
+            const double ttft_ms = res.prefill_ms + kv_load_ms;
+            const int dec_steps = std::max(0, res.generated_tokens - 1);
+            const double dec_tps = (dec_steps > 0 && res.decode_ms > 0.0) ? double(dec_steps) * 1000.0 / res.decode_ms : 0.0;
+            const double vis_cps = (res.decode_ms > 0.0) ? double(count_utf8_chars(res.text)) * 1000.0 / res.decode_ms : 0.0;
 
             std::fprintf(stderr,
                          "[stats] prompt=%zu (restored=%d) gen=%d tok (%zu chars) | "
                          "TTFT=%.1f ms | decode=%.3f tok/s (%.1f chars/s) | kv=%s (%.2f MiB) | "
                          "rss=%.1f MiB | temp=%.1f C",
-                         prompt_ids.size(), restored, generated_tokens, count_utf8_chars(generated_text),
+                         prompt_ids.size(), res.restored_tokens, res.generated_tokens, count_utf8_chars(res.text),
                          ttft_ms, dec_tps, vis_cps, sess.kv_mode_str(),
                          double(sess.kv_bytes()) / (1024.0 * 1024.0), read_rss_mib(), read_cpu_temp_c());
-            if (spec_proposed > 0) {
+            if (res.spec_proposed > 0) {
                 std::fprintf(stderr, " | spec=%d/%d (%.1f%%)",
-                             spec_accepted, spec_proposed, 100.0 * double(spec_accepted) / double(spec_proposed));
+                             res.spec_accepted, res.spec_proposed,
+                             100.0 * double(res.spec_accepted) / double(res.spec_proposed));
             }
             std::fprintf(stderr, "\n");
         };

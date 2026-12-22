@@ -209,33 +209,13 @@ int minicpm5_generate_chat(minicpm5_engine_t *engine,
         std::string prompt = minicpm5::Tokenizer::format_chat(turns, true, sc.enable_thinking != 0);
         std::vector<int32_t> ids = engine->tokenizer->encode(prompt, false);
 
-        session->session.reset();
-        int32_t next_id = engine->engine.prefill(session->session, ids, sp, true);
-        std::vector<int32_t> history = ids;
-        minicpm5::Utf8StreamDecoder stream(*engine->tokenizer, true);
-        int generated = 0;
-
-        auto emit = [&](int32_t id) -> bool {
-            if (engine->tokenizer->is_stop_token(id)) return false;
-            std::string piece = stream.push(id);
-            ++generated;
-            if (cb && !piece.empty()) {
-                if (cb(piece.data(), piece.size(), id, user_data) != 0) return false;
-            }
-            return generated < max_tokens;
+        auto on_piece = [&](const std::string &piece, int32_t id) -> bool {
+            if (!cb) return true;
+            return cb(piece.data(), piece.size(), id, user_data) == 0;
         };
-
-        if (max_tokens > 0 && next_id >= 0) {
-            bool cont = emit(next_id);
-            while (cont && session->session.pos() + 1 < session->session.max_context()) {
-                history.push_back(next_id);
-                next_id = engine->engine.decode_step(session->session, next_id, sp);
-                cont = emit(next_id);
-            }
-        }
-        std::string tail = stream.flush();
-        if (cb && !tail.empty()) cb(tail.data(), tail.size(), -1, user_data);
-        return generated;
+        auto res = engine->engine.generate_from_prompt(
+            session->session, *engine->tokenizer, ids, max_tokens, sp, sc.spec_lookup, on_piece);
+        return res.generated_tokens;
     } catch (const std::exception &ex) {
         set_err(err_buf, err_buf_len, ex.what());
         return -1;

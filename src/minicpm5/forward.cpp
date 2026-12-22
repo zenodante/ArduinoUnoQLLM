@@ -227,7 +227,7 @@ void Engine::init(const ModelView &model, const EngineOptions &opts) {
     if (opts_.threads > 16) opts_.threads = 16;
     pool_ = new ThreadPool(opts_.threads, opts_.pin_threads);
 
-    for (int m = 0; m < 4; ++m) {
+    for (int m = 0; m < kMaxPrefillBatch; ++m) {
         a8_h_[m].resize(kHidden / 32);
         a8_attn_[m].resize(kHidden / 32);
         a8_ffn_[m].resize(kFfn / 32);
@@ -537,9 +537,14 @@ void Engine::run_layer_single(Session &sess, int layer_idx, int abs_pos,
     if (opts_.backend == Backend::NeonA8) {
         neon::quantize_a8k(sess.h.data(), a8_h_[0].data(), kHidden);
     }
-    matvec_weight_single(*lw.attn_q, pl.q, nullptr, sess.h.data(), a8_h_[0].data(), sess.q.data(), false);
-    matvec_weight_single(*lw.attn_k, pl.k, nullptr, sess.h.data(), a8_h_[0].data(), sess.k.data(), false);
-    matvec_weight_single(*lw.attn_v, pl.v_q4, pl.v_q6, sess.h.data(), a8_h_[0].data(), sess.v.data(), false);
+    if (opts_.backend == Backend::NeonA8 && pl.q && pl.k && (pl.v_q4 || pl.v_q6)) {
+        neon::matvec_qkv_m1(pl.q, pl.k, pl.v_q4, pl.v_q6, kHidden, kNumKvHeads * kHeadDim, kHidden,
+                            a8_h_[0].data(), sess.q.data(), sess.k.data(), sess.v.data(), *pool_);
+    } else {
+        matvec_weight_single(*lw.attn_q, pl.q, nullptr, sess.h.data(), a8_h_[0].data(), sess.q.data(), false);
+        matvec_weight_single(*lw.attn_k, pl.k, nullptr, sess.h.data(), a8_h_[0].data(), sess.k.data(), false);
+        matvec_weight_single(*lw.attn_v, pl.v_q4, pl.v_q6, sess.h.data(), a8_h_[0].data(), sess.v.data(), false);
+    }
 
     apply_rope_inplace(sess.q.data(), kNumQHeads, sess.rope_cos(abs_pos), sess.rope_sin(abs_pos));
     apply_rope_inplace(sess.k.data(), kNumKvHeads, sess.rope_cos(abs_pos), sess.rope_sin(abs_pos));
@@ -629,9 +634,14 @@ void Engine::run_layer_batch(Session &sess, int layer_idx, int abs_pos0, int M,
         neon::rms_norm_f32(xs[m], lw.attn_norm->f32(), bh_[m].data(), kHidden, eps);
         neon::quantize_a8k(bh_[m].data(), a8_h_[m].data(), kHidden);
     }
-    matvec_weight_batch(*lw.attn_q, pl.q, nullptr, M, a8_h_ptrs, q_ptrs, false);
-    matvec_weight_batch(*lw.attn_k, pl.k, nullptr, M, a8_h_ptrs, k_ptrs, false);
-    matvec_weight_batch(*lw.attn_v, pl.v_q4, pl.v_q6, M, a8_h_ptrs, v_ptrs, false);
+    if (pl.q && pl.k && (pl.v_q4 || pl.v_q6)) {
+        neon::matvec_qkv_batch(pl.q, pl.k, pl.v_q4, pl.v_q6, kHidden, kNumKvHeads * kHeadDim, kHidden,
+                               M, a8_h_ptrs, q_ptrs, k_ptrs, v_ptrs, *pool_);
+    } else {
+        matvec_weight_batch(*lw.attn_q, pl.q, nullptr, M, a8_h_ptrs, q_ptrs, false);
+        matvec_weight_batch(*lw.attn_k, pl.k, nullptr, M, a8_h_ptrs, k_ptrs, false);
+        matvec_weight_batch(*lw.attn_v, pl.v_q4, pl.v_q6, M, a8_h_ptrs, v_ptrs, false);
+    }
 
     for (int m = 0; m < M; ++m) {
         const int pos = abs_pos0 + m;
@@ -685,6 +695,88 @@ void Engine::run_layer_batch(Session &sess, int layer_idx, int abs_pos0, int M,
     }
 
     for (int m = 0; m < M; ++m) vec_add(xs[m], ffn_ptrs[m], kHidden);
+}
+
+// Layer-major batched prefill (even B in 2..16):
+// Reads each 4-row weight strip ONCE from DRAM into L1/L2 and executes B/2 pairs via M=2 micro-kernels!
+void Engine::run_layer_prefill_batch(Session &sess, int layer_idx, int abs_pos0, int B,
+                                     float *const *xs, StepTiming *timing) {
+    const auto &lw = model_->layers[size_t(layer_idx)];
+    const auto &pl = packed_[size_t(layer_idx)];
+    const float eps = model_->meta().rms_norm_eps;
+
+    const neon::BlockA8K *a8_h_ptrs[kMaxPrefillBatch];
+    const neon::BlockA8K *a8_o_ptrs[kMaxPrefillBatch];
+    const neon::BlockA8K *a8_f_ptrs[kMaxPrefillBatch];
+    neon::BlockA8K *a8_f_mut[kMaxPrefillBatch];
+    float *q_ptrs[kMaxPrefillBatch];
+    float *k_ptrs[kMaxPrefillBatch];
+    float *v_ptrs[kMaxPrefillBatch];
+    float *attn_ptrs[kMaxPrefillBatch];
+    float *o_ptrs[kMaxPrefillBatch];
+    float *ffn_ptrs[kMaxPrefillBatch];
+    for (int b = 0; b < B; ++b) {
+        a8_h_ptrs[b] = a8_h_[b].data();
+        a8_o_ptrs[b] = a8_attn_[b].data();
+        a8_f_ptrs[b] = a8_ffn_[b].data();
+        a8_f_mut[b] = a8_ffn_[b].data();
+        q_ptrs[b] = bq_[b].data();
+        k_ptrs[b] = bk_[b].data();
+        v_ptrs[b] = bv_[b].data();
+        attn_ptrs[b] = battn_[b].data();
+        o_ptrs[b] = bo_[b].data();
+        ffn_ptrs[b] = bffn_[b].data();
+    }
+
+    const double t_ap0 = timing ? now_ms() : 0.0;
+    for (int b = 0; b < B; ++b) {
+        neon::rms_norm_f32(xs[b], lw.attn_norm->f32(), bh_[b].data(), kHidden, eps);
+        neon::quantize_a8k(bh_[b].data(), a8_h_[b].data(), kHidden);
+    }
+    neon::matvec_qkv_batch(pl.q, pl.k, pl.v_q4, pl.v_q6, kHidden, kNumKvHeads * kHeadDim, kHidden,
+                           B, a8_h_ptrs, q_ptrs, k_ptrs, v_ptrs, *pool_);
+
+    for (int b = 0; b < B; ++b) {
+        const int pos = abs_pos0 + b;
+        apply_rope_inplace(q_ptrs[b], kNumQHeads, sess.rope_cos(pos), sess.rope_sin(pos));
+        apply_rope_inplace(k_ptrs[b], kNumKvHeads, sess.rope_cos(pos), sess.rope_sin(pos));
+        sess.write_kv(layer_idx, pos, k_ptrs[b], v_ptrs[b]);
+    }
+
+    const double t_ac0 = timing ? now_ms() : 0.0;
+    if (timing) timing->attn_proj_ms += (t_ac0 - t_ap0);
+
+    const float *const_q_ptrs[kMaxPrefillBatch];
+    for (int b = 0; b < B; ++b) const_q_ptrs[b] = q_ptrs[b];
+    neon::gqa_attention_batch(sess, layer_idx, abs_pos0, B, const_q_ptrs, attn_ptrs, *pool_);
+
+    const double t_ao0 = timing ? now_ms() : 0.0;
+    if (timing) timing->attn_core_ms += (t_ao0 - t_ac0);
+
+    for (int b = 0; b < B; ++b) neon::quantize_a8k(attn_ptrs[b], a8_attn_[b].data(), kHidden);
+    neon::matvec_q4k4_prefill_batch(pl.o, kHidden, kHidden, B, a8_o_ptrs, o_ptrs, *pool_);
+    for (int b = 0; b < B; ++b) vec_add(xs[b], o_ptrs[b], kHidden);
+
+    const double t_f0 = timing ? now_ms() : 0.0;
+    if (timing) timing->attn_proj_ms += (t_f0 - t_ao0);
+
+    for (int b = 0; b < B; ++b) {
+        neon::rms_norm_f32(xs[b], lw.ffn_norm->f32(), bh_[b].data(), kHidden, eps);
+        neon::quantize_a8k(bh_[b].data(), a8_h_[b].data(), kHidden);
+    }
+    neon::ffn_gate_up_silu_a8_prefill_batch(pl.gate_up, kFfn, kHidden, B, a8_h_ptrs, a8_f_mut, *pool_);
+
+    const double t_fd0 = timing ? now_ms() : 0.0;
+    if (timing) timing->ffn_gu_ms += (t_fd0 - t_f0);
+
+    if (pl.down_q4) {
+        neon::matvec_q4k4_prefill_batch(pl.down_q4, kHidden, kFfn, B, a8_f_ptrs, ffn_ptrs, *pool_);
+        if (timing) timing->ffn_down_q4k_ms += (now_ms() - t_fd0);
+    } else {
+        neon::matvec_q6k8_prefill_batch(pl.down_q6, kHidden, kFfn, B, a8_f_ptrs, ffn_ptrs, *pool_);
+        if (timing) timing->ffn_down_q6k_ms += (now_ms() - t_fd0);
+    }
+    for (int b = 0; b < B; ++b) vec_add(xs[b], ffn_ptrs[b], kHidden);
 }
 
 int32_t Engine::run_lm_head_single(Session &sess, const float *x, const SamplingParams &samp,
@@ -760,37 +852,45 @@ int32_t Engine::prefill(Session &sess,
         throw std::runtime_error("Prefill exceeds max_context (" + std::to_string(start_pos + n) +
                                  " > " + std::to_string(sess.max_context()) + ")");
     }
-    sess.ensure_kv_capacity(start_pos + n, start_pos);
-
-    const bool can_batch = (opts_.backend == Backend::NeonA8) && (!dumper || !dumper->enabled);
+    const bool can_batch = (opts_.backend == Backend::NeonA8) && (!dumper || !dumper->enabled) &&
+                           packed_[0].q != nullptr && packed_[0].gate_up != nullptr &&
+                           (packed_[0].down_q4 != nullptr || packed_[0].down_q6 != nullptr);
     int idx = 0;
     int32_t last_next = -1;
 
     while (idx < n) {
         const int rem = n - idx;
+        const int abs_pos0 = start_pos + idx;
+        // Choose largest safe even batch B in [2..kMaxPrefillBatch] that will NOT cross Auto FP16->Q8_0 threshold.
+        int B = 1;
         if (can_batch && rem >= 2) {
-            // M=2 is the measured Cortex-A53 sweet spot (zero register spills, ~1.55x of M=1 -> ~4.8 tok/s prefill!)
-            const int M = 2;
-            const int abs_pos0 = start_pos + idx;
+            int max_b = std::min(rem, kMaxPrefillBatch);
+            max_b = std::min(max_b, sess.safe_spec_max_m(max_b));
+            B = (max_b / 2) * 2;
+        }
+        if (B >= 2) {
+            sess.ensure_kv_capacity(abs_pos0 + B, abs_pos0);
             const double te0 = timing ? now_ms() : 0.0;
-            float *x_ptrs[4] = {bx_[0].data(), bx_[1].data(), bx_[2].data(), bx_[3].data()};
-            for (int m = 0; m < M; ++m) {
-                lookup_embed(ids[size_t(idx + m)], x_ptrs[m]);
-                sess.record_token(abs_pos0 + m, ids[size_t(idx + m)]);
+            float *x_ptrs[kMaxPrefillBatch];
+            for (int b = 0; b < B; ++b) {
+                x_ptrs[b] = bx_[b].data();
+                lookup_embed(ids[size_t(idx + b)], x_ptrs[b]);
+                sess.record_token(abs_pos0 + b, ids[size_t(idx + b)]);
             }
             if (timing) timing->embed_ms += (now_ms() - te0);
             for (int l = 0; l < kNumLayers; ++l) {
-                run_layer_batch(sess, l, abs_pos0, M, x_ptrs, timing);
+                run_layer_prefill_batch(sess, l, abs_pos0, B, x_ptrs, timing);
             }
-            sess.set_pos(abs_pos0 + M);
-            idx += M;
+            sess.set_pos(abs_pos0 + B);
+            idx += B;
             if (idx == n && compute_logits) {
-                last_next = run_lm_head_single(sess, x_ptrs[M - 1], samp, timing, nullptr);
+                last_next = run_lm_head_single(sess, x_ptrs[B - 1], samp, timing, nullptr);
                 if (samp.greedy) sess.set_last_greedy_state(last_next);
                 else sess.clear_last_greedy_state();
             }
         } else {
-            const int abs_pos = start_pos + idx;
+            const int abs_pos = abs_pos0;
+            sess.ensure_kv_capacity(abs_pos + 1, abs_pos);
             const double te0 = timing ? now_ms() : 0.0;
             lookup_embed(ids[size_t(idx)], sess.x.data());
             sess.record_token(abs_pos, ids[size_t(idx)]);
@@ -851,7 +951,7 @@ void Engine::verify_step(Session &sess,
                          int32_t *next_out,
                          StepTiming *timing) {
     if (M <= 0 || M > 4) throw std::runtime_error("verify_step M must be 1..4");
-    if (M == 1 || opts_.backend != Backend::NeonA8) {
+    if (M == 1 || opts_.backend != Backend::NeonA8 || sess.will_promote_for(sess.pos() + M)) {
         for (int m = 0; m < M; ++m) next_out[m] = decode_step(sess, tokens[m], samp, timing);
         return;
     }
@@ -882,6 +982,159 @@ void Engine::verify_step(Session &sess,
     else sess.clear_last_greedy_state();
 
     if (timing) timing->total_ms += (now_ms() - t_total0);
+}
+
+Engine::GenerateResult Engine::generate_from_prompt(
+    Session &sess,
+    const Tokenizer &tok,
+    const std::vector<int32_t> &prompt_ids,
+    int max_tokens,
+    const SamplingParams &samp,
+    int spec_lookup,
+    const std::function<bool(const std::string &, int32_t)> &on_piece,
+    const std::function<void(int32_t, bool)> &on_prefill_done,
+    StepTiming *prefill_timing,
+    StepTiming *decode_timing,
+    const CheckpointDumper *dumper) {
+    GenerateResult res{};
+    if (prompt_ids.empty()) return res;
+
+    // Reuse any matching KV prefix already resident in `sess` (unless checkpoint dumping is active).
+    const bool allow_reuse = (!dumper || !dumper->enabled);
+    int common = 0;
+    if (allow_reuse && sess.pos() > 0) {
+        const auto &cur = sess.tokens();
+        const int limit = std::min(std::min(sess.pos(), int(cur.size())), int(prompt_ids.size()));
+        while (common < limit && cur[size_t(common)] == prompt_ids[size_t(common)]) {
+            ++common;
+        }
+    }
+
+    int32_t next_id = -1;
+    const double t_pf0 = now_ms();
+    if (allow_reuse && common == int(prompt_ids.size()) && sess.pos() == common &&
+        samp.greedy && sess.has_last_state()) {
+        res.restored_tokens = common;
+        res.exact_prefix_hit = true;
+        next_id = sess.last_greedy_id();
+    } else {
+        if (allow_reuse && common > 0) {
+            if (common == int(prompt_ids.size())) {
+                // Re-evaluate final prompt token to obtain fresh next-token prediction.
+                --common;
+            }
+            sess.set_pos(common);
+            res.restored_tokens = common;
+        } else {
+            sess.reset();
+            res.restored_tokens = 0;
+        }
+        std::vector<int32_t> suffix(prompt_ids.begin() + res.restored_tokens, prompt_ids.end());
+        next_id = prefill(sess, suffix, samp, true, prefill_timing, dumper);
+    }
+    res.prefill_ms = now_ms() - t_pf0;
+    res.first_next_id = next_id;
+    if (on_prefill_done) on_prefill_done(next_id, res.exact_prefix_hit);
+
+    std::vector<int32_t> history = prompt_ids;
+    Utf8StreamDecoder stream(tok, true);
+    LookupDraft lookup{std::max(0, std::min(spec_lookup, 3)), 3, 8};
+
+    auto emit_token = [&](int32_t id, bool &hit_stop) -> bool {
+        if (tok.is_stop_token(id)) {
+            hit_stop = true;
+            return false;
+        }
+        res.generated_ids.push_back(id);
+        std::string piece = stream.push(id);
+        res.text += piece;
+        ++res.generated_tokens;
+        if (on_piece && !piece.empty()) {
+            if (!on_piece(piece, id)) {
+                hit_stop = true;
+                return false;
+            }
+        }
+        return res.generated_tokens < max_tokens;
+    };
+
+    const double t_dec0 = now_ms();
+    bool hit_stop = false;
+    if (max_tokens > 0 && next_id >= 0) {
+        bool cont = emit_token(next_id, hit_stop);
+        while (cont && sess.pos() + 1 < sess.max_context()) {
+            const int rem_gen = max_tokens - res.generated_tokens;
+            if (samp.greedy && lookup.max_draft > 0 && rem_gen > 1) {
+                int32_t draft[3];
+                int n_draft = lookup.propose(history, next_id, draft);
+                // Clamp draft width to:
+                //   1) rem_gen - 1 (last single token always uses M=1)
+                //   2) remaining context capacity
+                //   3) safe_spec_max_m() so Auto FP16->Q8_0 never promotes prematurely on rejected drafts!
+                int max_room = std::min(n_draft, rem_gen - 1);
+                max_room = std::min(max_room, sess.max_context() - sess.pos() - 1);
+                max_room = std::min(max_room, sess.safe_spec_max_m(max_room + 1) - 1);
+                if (max_room > 0) {
+                    const int M = max_room + 1;
+                    int32_t vtoks[4] = {next_id, 0, 0, 0};
+                    for (int d = 0; d < max_room; ++d) vtoks[d + 1] = draft[d];
+                    int32_t vout[4] = {};
+                    const int base_pos = sess.pos();
+                    verify_step(sess, vtoks, M, samp, vout, decode_timing);
+                    res.spec_proposed += max_room;
+                    ++res.spec_rounds;
+
+                    int accepted = 0;
+                    while (accepted < max_room && vout[accepted] == draft[accepted]) {
+                        ++accepted;
+                    }
+
+                    // Emit accepted predictions one by one; stop immediately on EOS / callback / max_tokens
+                    // and commit ONLY the actually consumed KV positions!
+                    int consumed = 0;  // number of draft tokens consumed into KV beyond next_id
+                    history.push_back(next_id);
+                    for (int a = 0; a < accepted && cont; ++a) {
+                        const int32_t tok_a = vout[a];
+                        cont = emit_token(tok_a, hit_stop);
+                        if (!hit_stop) {
+                            history.push_back(tok_a);
+                            consumed = a + 1;
+                        }
+                    }
+
+                    if (hit_stop) {
+                        // Rolled back to exact committed position before the stop token.
+                        sess.set_pos(base_pos + 1 + consumed);
+                        sess.set_last_greedy_state(vout[consumed]);
+                        res.spec_accepted += consumed;
+                        break;
+                    }
+
+                    // Commit KV up to base_pos + 1 + accepted and restore exact last_greedy_state = vout[accepted].
+                    sess.set_pos(base_pos + 1 + accepted);
+                    sess.set_last_greedy_state(vout[accepted]);
+                    res.spec_accepted += accepted;
+
+                    if (cont) {
+                        next_id = vout[accepted];
+                        cont = emit_token(next_id, hit_stop);
+                    }
+                    continue;
+                }
+            }
+
+            history.push_back(next_id);
+            next_id = decode_step(sess, next_id, samp, decode_timing);
+            cont = emit_token(next_id, hit_stop);
+        }
+    }
+    std::string tail = stream.flush();
+    if (!tail.empty()) {
+        res.text += tail;
+        if (on_piece) on_piece(tail, -1);
+    }
+    res.decode_ms = now_ms() - t_dec0;
+    return res;
 }
 
 int32_t Engine::sample_from_logits(const float *logits, size_t vocab,

@@ -60,7 +60,12 @@ public:
         if (p < 0) p = 0;
         const bool rollback = (p < pos_);
         pos_ = p;
-        if (rollback && int(tokens_.size()) > pos_) tokens_.resize(size_t(pos_));
+        if (rollback) {
+            if (int(tokens_.size()) > pos_) tokens_.resize(size_t(pos_));
+            // Never keep stale last_greedy_id from rolled-back speculative positions.
+            has_last_state_ = false;
+            last_greedy_id_ = -1;
+        }
         if (pos_ == 0) {
             tokens_.clear();
             has_last_state_ = false;
@@ -96,6 +101,17 @@ public:
 
     bool will_promote_for(int needed_len) const {
         return cfg_.kv_precision == KvPrecision::Auto && !is_q8_ && needed_len > kv_cap_;
+    }
+    // Maximum speculative batch width M >= 1 that will NOT prematurely trigger Auto FP16->Q8_0 promotion.
+    // Returns 1 right before/at the threshold so promotion happens only when a committed M=1 step requires it.
+    int safe_spec_max_m(int requested_m) const {
+        if (requested_m <= 1) return 1;
+        if (cfg_.kv_precision == KvPrecision::Auto && !is_q8_) {
+            const int rem = kv_cap_ - pos_;
+            if (rem <= 1) return 1;
+            return std::min(requested_m, rem);
+        }
+        return requested_m;
     }
     bool ensure_kv_capacity(int needed_len, int valid_len = -1);
 

@@ -1,5 +1,6 @@
 #pragma once
 
+#include <cstddef>
 #include <cstdint>
 #include <vector>
 
@@ -14,10 +15,11 @@ namespace neon {
 // Dynamic symmetric INT8 activation block for Q4_K & Q6_K (32 elements):
 //   x[i] ~= scale * q[i], sum_x = exact sum(x[0..31]) for Q4_K min-term subtraction.
 struct alignas(16) BlockA8K {
+    int8_t q[32];  // Both NEON loads start at 16-byte boundaries.
     float scale;
     float sum_x;
-    int8_t q[32];
 };
+static_assert(offsetof(BlockA8K, q) == 0 && sizeof(BlockA8K) == 48);
 
 // Layout C (MINICPM5_PLAN.md 5.1.3): 4-row interleaved Q4_K super-panel (256 inputs x 4 rows = 592 B):
 //   - Pre-unpacked 8 sub-block scales (uint8) & mins (uint8) transposed as [sub][row] for 4-wide NEON loads.
@@ -76,6 +78,25 @@ void matvec_q4k4_m3(const PackedQ4K4 *W, int rows, int cols,
 void matvec_q4k4_m4(const PackedQ4K4 *W, int rows, int cols,
                     const BlockA8K *x0, const BlockA8K *x1, const BlockA8K *x2, const BlockA8K *x3,
                     float *y0, float *y1, float *y2, float *y3, ThreadPool &pool);
+
+// Fused single-dispatch Q + K + V projection (eliminates 2 thread-pool barriers per layer = 84/token)
+void matvec_qkv_m1(const PackedQ4K4 *Wq, const PackedQ4K4 *Wk,
+                   const PackedQ4K4 *Wv_q4, const PackedQ6K8 *Wv_q6,
+                   int q_rows, int kv_rows, int cols,
+                   const BlockA8K *x, float *yq, float *yk, float *yv, ThreadPool &pool);
+void matvec_qkv_batch(const PackedQ4K4 *Wq, const PackedQ4K4 *Wk,
+                      const PackedQ4K4 *Wv_q4, const PackedQ6K8 *Wv_q6,
+                      int q_rows, int kv_rows, int cols, int B,
+                      const BlockA8K *const *xs,
+                      float *const *yqs, float *const *yks, float *const *yvs, ThreadPool &pool);
+
+// Layer-major batched prefill kernels (B = even count 2..16; scans each weight strip ONCE across all B/2 pairs!)
+void matvec_q4k4_prefill_batch(const PackedQ4K4 *W, int rows, int cols, int B,
+                               const BlockA8K *const *xs, float *const *ys, ThreadPool &pool);
+void matvec_q6k8_prefill_batch(const PackedQ6K8 *W, int rows, int cols, int B,
+                               const BlockA8K *const *xs, float *const *ys, ThreadPool &pool);
+void ffn_gate_up_silu_a8_prefill_batch(const PackedQ4K4 *W_gu, int rows, int cols, int B,
+                                       const BlockA8K *const *xs, BlockA8K *const *ys_a8, ThreadPool &pool);
 
 // Fused Gate + Up (interleaved PackedQ4K4) -> SiLU(gate)*up -> inline BlockA8K output!
 void ffn_gate_up_silu_a8_m1(const PackedQ4K4 *W_gu, int rows, int cols,

@@ -1,0 +1,48 @@
+=== A1 (Baseline 92302a0) ===
+[init] model_open=290.4 ms pack=0.7 ms warm=278.0 ms rss=1519.8 MiB
+BENCH_FIXED P=128 D=32 threads=4 pin=1 kv=auto:fp16
+  TTFT: 31119.2 ms (prefill 4.11 tok/s)
+  Decode M=1: 334.79 ms/tok (2.987 tok/s)
+  Breakdown/tok (ms): embed=0.01 attn_proj=59.92 attn_core=15.52 ffn_gu=135.07 down_q4k=34.72 down_q6k=48.21 lm_head=40.83
+  Verify M=2: 638.88 ms/call (1.91x of M=1, 319.44 ms/tok if all accepted)
+  Verify M=3: 840.28 ms/call (2.51x of M=1, 280.09 ms/tok if all accepted)
+  Verify M=4: 1034.24 ms/call (3.09x of M=1, 258.56 ms/tok if all accepted)
+  Memory: kv=84.00 MiB rss=1614.1 MiB temp=53.8 C
+=== B1 (03+04+05) ===
+[init] model_open=276.2 ms pack=0.6 ms warm=270.1 ms rss=1519.9 MiB
+BENCH_FIXED P=128 D=32 threads=4 pin=1 kv=auto:fp16
+  TTFT: 22296.4 ms (prefill 5.74 tok/s)
+  Decode M=1: 281.00 ms/tok (3.559 tok/s)
+  Breakdown/tok (ms): embed=0.01 attn_proj=46.57 attn_core=13.54 ffn_gu=120.51 down_q4k=29.45 down_q6k=38.57 lm_head=31.89
+  Verify M=2: 387.86 ms/call (1.38x of M=1, 193.93 ms/tok if all accepted)
+  Verify M=3: 619.68 ms/call (2.21x of M=1, 206.56 ms/tok if all accepted)
+  Verify M=4: 788.73 ms/call (2.81x of M=1, 197.18 ms/tok if all accepted)
+  Memory: kv=84.00 MiB rss=1614.2 MiB temp=61.3 C
+=== B2 (03+04+05) ===
+[init] model_open=276.8 ms pack=0.6 ms warm=270.0 ms rss=1519.9 MiB
+BENCH_FIXED P=128 D=32 threads=4 pin=1 kv=auto:fp16
+  TTFT: 22594.6 ms (prefill 5.67 tok/s)
+  Decode M=1: 283.44 ms/tok (3.528 tok/s)
+  Breakdown/tok (ms): embed=0.01 attn_proj=47.94 attn_core=13.75 ffn_gu=120.97 down_q4k=28.68 down_q6k=39.42 lm_head=32.18
+  Verify M=2: 441.52 ms/call (1.56x of M=1, 220.76 ms/tok if all accepted)
+  Verify M=3: 602.81 ms/call (2.13x of M=1, 200.94 ms/tok if all accepted)
+  Verify M=4: 783.53 ms/call (2.76x of M=1, 195.88 ms/tok if all accepted)
+  Memory: kv=84.00 MiB rss=1614.2 MiB temp=63.2 C
+=== A2 (Baseline 92302a0) ===
+[init] model_open=279.3 ms pack=0.6 ms warm=271.1 ms rss=1519.8 MiB
+BENCH_FIXED P=128 D=32 threads=4 pin=1 kv=auto:fp16
+  TTFT: 26946.9 ms (prefill 4.75 tok/s)
+  Decode M=1: 291.75 ms/tok (3.428 tok/s)
+  Breakdown/tok (ms): embed=0.01 attn_proj=48.63 attn_core=13.33 ffn_gu=125.84 down_q4k=29.59 down_q6k=40.16 lm_head=33.74
+  Verify M=2: 469.55 ms/call (1.61x of M=1, 234.78 ms/tok if all accepted)
+  Verify M=3: 713.34 ms/call (2.45x of M=1, 237.78 ms/tok if all accepted)
+  Verify M=4: 931.57 ms/call (3.19x of M=1, 232.89 ms/tok if all accepted)
+  Memory: kv=84.00 MiB rss=1614.1 MiB temp=64.8 C
+=== B_VERIFY (03+04+05 same-pos M=1..4 x20) ===
+[init] model_open=287.9 ms pack=0.6 ms warm=269.8 ms rss=1519.9 MiB
+BENCH_VERIFY P=128 iters=20 threads=4 pin=1 kv=auto:fp16 prefill=22009.1 ms (5.82 tok/s)
+  M=1: med=261.86 ms (3.819 tok/s, 1.00x) p95=396.26 ms | attn_proj=47.59 attn_core=11.91 ffn_gu=120.63 down_q4k=29.23 down_q6k=37.87 lm_head=31.50
+  M=2: med=397.85 ms (5.027 tok/s, 1.52x) p95=534.18 ms | attn_proj=73.62 attn_core=22.85 ffn_gu=172.39 down_q4k=41.20 down_q6k=58.37 lm_head=47.49
+  M=3: med=577.05 ms (5.199 tok/s, 2.20x) p95=717.57 ms | attn_proj=110.00 attn_core=34.50 ffn_gu=257.38 down_q4k=59.11 down_q6k=77.04 lm_head=61.77
+  M=4: med=726.61 ms (5.505 tok/s, 2.77x) p95=856.73 ms | attn_proj=139.05 attn_core=46.34 ffn_gu=323.05 down_q4k=71.50 down_q6k=97.15 lm_head=77.33
+  Sys: freq=2016 MHz temp=67.6 C rss=1614.2 MiB faults=+152 min/+0 maj

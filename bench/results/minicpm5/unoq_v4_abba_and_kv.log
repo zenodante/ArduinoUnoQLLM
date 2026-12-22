@@ -1,0 +1,49 @@
+=== A1: P0345 --bench-verify 128,20 ===
+[init] model_open=293.0 ms pack=0.7 ms warm=277.6 ms rss=1519.9 MiB
+BENCH_VERIFY P=128 iters=20 threads=4 pin=1 kv=auto:fp16 prefill=22247.2 ms (5.75 tok/s)
+  M=1: med=264.74 ms (3.777 tok/s, 1.00x) p95=398.55 ms | attn_proj=46.42 attn_core=12.24 ffn_gu=120.79 down_q4k=29.03 down_q6k=40.14 lm_head=32.71
+  M=2: med=395.45 ms (5.058 tok/s, 1.49x) p95=521.42 ms | attn_proj=71.76 attn_core=23.09 ffn_gu=172.58 down_q4k=40.04 down_q6k=57.67 lm_head=48.90
+  M=3: med=586.86 ms (5.112 tok/s, 2.22x) p95=724.67 ms | attn_proj=111.27 attn_core=34.83 ffn_gu=262.75 down_q4k=59.10 down_q6k=77.71 lm_head=61.07
+  M=4: med=760.08 ms (5.263 tok/s, 2.87x) p95=896.97 ms | attn_proj=154.73 attn_core=47.31 ffn_gu=329.06 down_q4k=71.84 down_q6k=97.89 lm_head=85.17
+  Sys: freq=2016 MHz temp=59.7 C rss=1614.2 MiB faults=+151 min/+0 maj
+=== B1: V4 --bench-verify 128,20 ===
+[init] model_open=277.3 ms pack=0.6 ms warm=269.6 ms rss=1520.7 MiB
+BENCH_VERIFY P=128 iters=20 threads=4 pin=1 kv=auto:fp16 prefill=17962.9 ms (7.13 tok/s)
+  M=1: med=216.61 ms (4.617 tok/s, 1.00x) p95=259.26 ms | attn_proj=40.68 attn_core=12.39 ffn_gu=84.70 down_q4k=22.34 down_q6k=34.91 lm_head=31.52
+  M=2: med=348.39 ms (5.741 tok/s, 1.61x) p95=459.41 ms | attn_proj=65.20 attn_core=24.07 ffn_gu=124.21 down_q4k=40.51 down_q6k=60.07 lm_head=48.09
+  M=3: med=529.28 ms (5.668 tok/s, 2.44x) p95=672.07 ms | attn_proj=106.81 attn_core=36.13 ffn_gu=192.66 down_q4k=67.46 down_q6k=87.84 lm_head=60.81
+  M=4: med=688.35 ms (5.811 tok/s, 3.18x) p95=813.20 ms | attn_proj=133.87 attn_core=45.35 ffn_gu=237.62 down_q4k=87.46 down_q6k=119.81 lm_head=78.02
+  Sys: freq=2016 MHz temp=65.4 C rss=1615.1 MiB faults=+154 min/+0 maj
+=== B2: V4 --bench-verify 128,20 ===
+[init] model_open=282.2 ms pack=0.6 ms warm=271.1 ms rss=1520.8 MiB
+BENCH_VERIFY P=128 iters=20 threads=4 pin=1 kv=auto:fp16 prefill=17836.8 ms (7.18 tok/s)
+  M=1: med=217.97 ms (4.588 tok/s, 1.00x) p95=338.68 ms | attn_proj=42.77 attn_core=13.21 ffn_gu=84.87 down_q4k=23.31 down_q6k=36.33 lm_head=32.27
+  M=2: med=351.56 ms (5.689 tok/s, 1.61x) p95=467.91 ms | attn_proj=63.98 attn_core=23.15 ffn_gu=123.92 down_q4k=40.53 down_q6k=61.11 lm_head=48.48
+  M=3: med=536.91 ms (5.588 tok/s, 2.46x) p95=632.35 ms | attn_proj=99.75 attn_core=33.88 ffn_gu=191.87 down_q4k=66.30 down_q6k=89.45 lm_head=66.13
+  M=4: med=689.75 ms (5.799 tok/s, 3.16x) p95=812.80 ms | attn_proj=130.92 attn_core=45.43 ffn_gu=240.45 down_q4k=88.69 down_q6k=121.14 lm_head=81.26
+  Sys: freq=2016 MHz temp=67.0 C rss=1615.1 MiB faults=+153 min/+0 maj
+=== A2: P0345 --bench-verify 128,20 ===
+[init] model_open=303.4 ms pack=0.6 ms warm=269.6 ms rss=1519.9 MiB
+BENCH_VERIFY P=128 iters=20 threads=4 pin=1 kv=auto:fp16 prefill=22571.5 ms (5.67 tok/s)
+  M=1: med=264.07 ms (3.787 tok/s, 1.00x) p95=291.55 ms | attn_proj=43.32 attn_core=11.62 ffn_gu=118.50 down_q4k=27.65 down_q6k=37.57 lm_head=31.68
+  M=2: med=394.80 ms (5.066 tok/s, 1.50x) p95=524.89 ms | attn_proj=68.35 attn_core=22.40 ffn_gu=174.32 down_q4k=39.00 down_q6k=56.42 lm_head=47.44
+  M=3: med=617.31 ms (4.860 tok/s, 2.34x) p95=749.23 ms | attn_proj=122.49 attn_core=35.01 ffn_gu=272.97 down_q4k=59.99 down_q6k=76.42 lm_head=61.86
+  M=4: med=829.48 ms (4.822 tok/s, 3.14x) p95=883.53 ms | attn_proj=160.86 attn_core=45.39 ffn_gu=341.86 down_q4k=70.45 down_q6k=97.36 lm_head=111.62
+  Sys: freq=2016 MHz temp=66.3 C rss=1614.2 MiB faults=+152 min/+0 maj
+=== V4 --bench-fixed 128,32 ===
+[init] model_open=278.9 ms pack=0.6 ms warm=270.4 ms rss=1520.8 MiB
+BENCH_FIXED P=128 D=32 threads=4 pin=1 kv=auto:fp16
+  TTFT: 17901.0 ms (prefill 7.15 tok/s)
+  Decode M=1: 226.32 ms/tok (4.419 tok/s)
+  Breakdown/tok (ms): embed=0.01 attn_proj=40.51 attn_core=12.85 ffn_gu=83.22 down_q4k=22.65 down_q6k=34.93 lm_head=31.68
+  Verify M=2: 349.91 ms/call (1.55x of M=1, 174.95 ms/tok if all accepted)
+  Verify M=3: 609.86 ms/call (2.69x of M=1, 203.29 ms/tok if all accepted)
+  Verify M=4: 794.80 ms/call (3.51x of M=1, 198.70 ms/tok if all accepted)
+  Memory: kv=84.00 MiB rss=1615.1 MiB temp=68.2 C
+=== V4 Long-Context KV: 4K FP16 / 4K Q8 / 32K Q8 ===
+[init] model_open=279.0 ms pack=0.6 ms warm=269.9 ms rss=1520.8 MiB
+BENCH_KV L=4096 D=12 kv=fp16 kv_mib=169.31 promote_ms=0.0 decode=1.920 tok/s (520.9 ms/tok, attn_core=242.64 ms/tok) rss=1699.6 MiB
+[init] model_open=282.0 ms pack=0.6 ms warm=269.9 ms rss=1520.8 MiB
+BENCH_KV L=4096 D=12 kv=q8 kv_mib=95.24 promote_ms=0.0 decode=1.966 tok/s (508.8 ms/tok, attn_core=243.23 ms/tok) rss=1625.6 MiB
+[init] model_open=313.1 ms pack=0.8 ms warm=269.8 ms rss=1520.8 MiB
+BENCH_KV L=32768 D=8 kv=q8 kv_mib=756.74 promote_ms=0.0 decode=0.463 tok/s (2162.0 ms/tok, attn_core=1804.70 ms/tok) rss=2287.0 MiB

@@ -1,0 +1,70 @@
+--- a/src/kernels/neon/minicpm5_kernels.cpp
++++ b/src/kernels/neon/minicpm5_kernels.cpp
+@@ -95,8 +95,16 @@
+     hi_out = vcvtq_f32_u32(vmovl_high_u16(u16));
+ }
+ 
+-static inline int32x4_t reduce4_s32(int32x4_t r0, int32x4_t r1, int32x4_t r2, int32x4_t r3) {
++[[maybe_unused]] static inline int32x4_t reduce4_s32(int32x4_t r0, int32x4_t r1, int32x4_t r2, int32x4_t r3) {
+     return vpaddq_s32(vpaddq_s32(r0, r1), vpaddq_s32(r2, r3));
++}
++
++// Q6_K includes -32. Even for x=-128, four products fit in int16.
++// Eight products may reach +32768, so widen before summing eight.
++static inline int32x4_t reduce4_q6(int16x8_t r0, int16x8_t r1, int16x8_t r2, int16x8_t r3) {
++    const int32x4_t lo = vpaddlq_s16(vpaddq_s16(r0, r1));
++    const int32x4_t hi = vpaddlq_s16(vpaddq_s16(r2, r3));
++    return vpaddq_s32(lo, hi);
+ }
+ 
+ // Fast accurate NEON expf(x) for x in [-87, 88] (< 2e-7 relative error)
+@@ -327,16 +335,16 @@
+         if constexpr (M == 1) {
+             const int8x16_t x0 = vld1q_s8(xb[0][b].q);
+             const int8x16_t x1 = vld1q_s8(xb[0][b].q + 16);
+-            int32x4_t a0 = vpaddlq_s16(dot16_s8(vld1q_s8(p->q[s0][0]), x0));
+-            int32x4_t a1 = vpaddlq_s16(dot16_s8(vld1q_s8(p->q[s0][1]), x0));
+-            int32x4_t a2 = vpaddlq_s16(dot16_s8(vld1q_s8(p->q[s0][2]), x0));
+-            int32x4_t a3 = vpaddlq_s16(dot16_s8(vld1q_s8(p->q[s0][3]), x0));
+-            int32x4_t b0 = vpaddlq_s16(dot16_s8(vld1q_s8(p->q[s1][0]), x1));
+-            int32x4_t b1 = vpaddlq_s16(dot16_s8(vld1q_s8(p->q[s1][1]), x1));
+-            int32x4_t b2 = vpaddlq_s16(dot16_s8(vld1q_s8(p->q[s1][2]), x1));
+-            int32x4_t b3 = vpaddlq_s16(dot16_s8(vld1q_s8(p->q[s1][3]), x1));
+-            int32x4_t dot0 = reduce4_s32(a0, a1, a2, a3);
+-            int32x4_t dot1 = reduce4_s32(b0, b1, b2, b3);
++            int16x8_t a0 = dot16_s8(vld1q_s8(p->q[s0][0]), x0);
++            int16x8_t a1 = dot16_s8(vld1q_s8(p->q[s0][1]), x0);
++            int16x8_t a2 = dot16_s8(vld1q_s8(p->q[s0][2]), x0);
++            int16x8_t a3 = dot16_s8(vld1q_s8(p->q[s0][3]), x0);
++            int16x8_t b0 = dot16_s8(vld1q_s8(p->q[s1][0]), x1);
++            int16x8_t b1 = dot16_s8(vld1q_s8(p->q[s1][1]), x1);
++            int16x8_t b2 = dot16_s8(vld1q_s8(p->q[s1][2]), x1);
++            int16x8_t b3 = dot16_s8(vld1q_s8(p->q[s1][3]), x1);
++            int32x4_t dot0 = reduce4_q6(a0, a1, a2, a3);
++            int32x4_t dot1 = reduce4_q6(b0, b1, b2, b3);
+             int32x4_t comb = vmlaq_s32(vmulq_s32(dot0, sc0), dot1, sc1);
+             sum_d[0] = vfmaq_f32(sum_d[0], vcvtq_f32_s32(comb), vdupq_n_f32(xb[0][b].scale));
+         } else {
+@@ -352,14 +360,14 @@
+             for (int m = 0; m < M; ++m) {
+                 const int8x16_t x0 = vld1q_s8(xb[m][b].q);
+                 const int8x16_t x1 = vld1q_s8(xb[m][b].q + 16);
+-                int32x4_t dot0 = reduce4_s32(vpaddlq_s16(dot16_s8(w0_0, x0)),
+-                                             vpaddlq_s16(dot16_s8(w0_1, x0)),
+-                                             vpaddlq_s16(dot16_s8(w0_2, x0)),
+-                                             vpaddlq_s16(dot16_s8(w0_3, x0)));
+-                int32x4_t dot1 = reduce4_s32(vpaddlq_s16(dot16_s8(w1_0, x1)),
+-                                             vpaddlq_s16(dot16_s8(w1_1, x1)),
+-                                             vpaddlq_s16(dot16_s8(w1_2, x1)),
+-                                             vpaddlq_s16(dot16_s8(w1_3, x1)));
++                int32x4_t dot0 = reduce4_q6(dot16_s8(w0_0, x0),
++                                          dot16_s8(w0_1, x0),
++                                          dot16_s8(w0_2, x0),
++                                          dot16_s8(w0_3, x0));
++                int32x4_t dot1 = reduce4_q6(dot16_s8(w1_0, x1),
++                                          dot16_s8(w1_1, x1),
++                                          dot16_s8(w1_2, x1),
++                                          dot16_s8(w1_3, x1));
+                 int32x4_t comb = vmlaq_s32(vmulq_s32(dot0, sc0), dot1, sc1);
+                 sum_d[m] = vfmaq_f32(sum_d[m], vcvtq_f32_s32(comb), vdupq_n_f32(xb[m][b].scale));
+             }
