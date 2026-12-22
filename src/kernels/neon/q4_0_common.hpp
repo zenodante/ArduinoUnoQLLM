@@ -186,15 +186,42 @@ static inline void quantize_a8_neon(const float *x, BlockA8 *out, size_t k) {
 static inline void quantize_a8_pair_neon(const float *x, BlockA8Pair *out, size_t k) {
     const size_t np = k / 64;
     for (size_t p = 0; p < np; ++p) {
-        BlockA8 b0, b1;
-        quantize_a8_neon(x + p * 64 + 0, &b0, 32);
-        quantize_a8_neon(x + p * 64 + 32, &b1, 32);
-        std::memcpy(out[p].q0, b0.q, 32);
-        std::memcpy(out[p].q1, b1.q, 32);
-        out[p].scale[0] = b0.scale;
-        out[p].scale[1] = b1.scale;
-        out[p].sum8[0] = b0.sum8;
-        out[p].sum8[1] = b1.sum8;
+        const float *xp = x + p * 64;
+        for (int half = 0; half < 2; ++half) {
+            const float *xb = xp + half * 32;
+            int8_t *qd = (half == 0) ? out[p].q0 : out[p].q1;
+            float32x4_t v0 = vld1q_f32(xb + 0), v1 = vld1q_f32(xb + 4);
+            float32x4_t v2 = vld1q_f32(xb + 8), v3 = vld1q_f32(xb + 12);
+            float32x4_t v4 = vld1q_f32(xb + 16), v5 = vld1q_f32(xb + 20);
+            float32x4_t v6 = vld1q_f32(xb + 24), v7 = vld1q_f32(xb + 28);
+            float32x4_t m0 = vmaxq_f32(vmaxq_f32(vabsq_f32(v0), vabsq_f32(v1)),
+                                       vmaxq_f32(vabsq_f32(v2), vabsq_f32(v3)));
+            float32x4_t m1 = vmaxq_f32(vmaxq_f32(vabsq_f32(v4), vabsq_f32(v5)),
+                                       vmaxq_f32(vabsq_f32(v6), vabsq_f32(v7)));
+            float amax = vmaxvq_f32(vmaxq_f32(m0, m1));
+            if (amax == 0.0f) {
+                out[p].scale[half] = 0.0f;
+                out[p].sum8[half] = 0;
+                std::memset(qd, 0, 32);
+                continue;
+            }
+            out[p].scale[half] = amax / 127.0f;
+            const float inv = 127.0f / amax;
+            auto q16 = [&](float32x4_t a, float32x4_t c, float32x4_t d, float32x4_t e) -> int8x16_t {
+                int16x4_t s0 = vqmovn_s32(vcvtnq_s32_f32(vmulq_n_f32(a, inv)));
+                int16x4_t s1 = vqmovn_s32(vcvtnq_s32_f32(vmulq_n_f32(c, inv)));
+                int16x4_t s2 = vqmovn_s32(vcvtnq_s32_f32(vmulq_n_f32(d, inv)));
+                int16x4_t s3 = vqmovn_s32(vcvtnq_s32_f32(vmulq_n_f32(e, inv)));
+                return vmaxq_s8(vcombine_s8(vqmovn_s16(vcombine_s16(s0, s1)),
+                                            vqmovn_s16(vcombine_s16(s2, s3))), vdupq_n_s8(-127));
+            };
+            int8x16_t ql = q16(v0, v1, v2, v3);
+            int8x16_t qh = q16(v4, v5, v6, v7);
+            vst1q_s8(qd + 0, ql);
+            vst1q_s8(qd + 16, qh);
+            int16x8_t sum16 = vaddq_s16(vpaddlq_s8(ql), vpaddlq_s8(qh));
+            out[p].sum8[half] = int32_t(vaddlvq_s16(sum16)) * 8;
+        }
     }
 }
 
@@ -330,6 +357,162 @@ static inline void kernel_q4_raw_4rows(const uint8_t *r0, const uint8_t *r1,
         }
     }
     for (int m = 0; m < M; ++m) out[m] = acc[m];
+}
+
+// P2 Cortex-A53 Software-Pipelined 16B-Aligned BlockA8Pair M=1 Super8 Kernel.
+// Overlaps every block's horizontal reduction + FP32 scale/FMLA with the NEXT block's loads & unpack,
+// eliminating the 25-cycle serial tail stall while preserving exact left-to-right FP32 summation order.
+// Touches only caller-saved NEON regs (v1..v7, v16..v31) -> zero callee-saved spills; pf=0 (8.26 GB/s on UNO Q).
+static inline void kernel_q4_super8_accum_pair_m1(const PackedQ4Super8 *__restrict__ sp, int n_sp,
+                                                  const BlockA8Pair *__restrict__ xp,
+                                                  float32x4_t &acc) {
+    if (n_sp <= 0) return;
+    const uint8_t *p_sp = reinterpret_cast<const uint8_t *>(sp);
+    const uint8_t *p_xp = reinterpret_cast<const uint8_t *>(xp);
+    int64_t cnt = n_sp;
+    asm volatile(
+        "movi   v1.16b, #15                         \n"
+        "mov    x9, %[sp]                           \n"
+        "add    x10, %[sp], #64                     \n"
+        "ldr    q24, [x9], #16                      \n"
+        "ldp    q2, q3, [x10]                       \n"
+        "ldp    q4, q5, [x10, #32]                  \n"
+        "ldp    q18, q19, [%[xp]]                   \n"
+        "ldp    d26, d27, [%[xp], #64]              \n"
+        "fcvtl2 v25.4s, v24.8h                      \n"
+        "fcvtl  v24.4s, v24.4h                      \n"
+        "and    v6.16b, v2.16b, v1.16b              \n"
+        "and    v7.16b, v3.16b, v1.16b              \n"
+        "and    v16.16b, v4.16b, v1.16b             \n"
+        "and    v17.16b, v5.16b, v1.16b             \n"
+        "fmul   v24.4s, v24.4s, v26.s[0]            \n"
+        "ushr   v2.16b, v2.16b, #4                  \n"
+        "ushr   v3.16b, v3.16b, #4                  \n"
+        "fmul   v25.4s, v25.4s, v26.s[1]            \n"
+        "ushr   v4.16b, v4.16b, #4                  \n"
+        "ushr   v5.16b, v5.16b, #4                  \n"
+        "smull  v20.8h, v6.8b, v18.8b               \n"
+        "smull  v21.8h, v7.8b, v18.8b               \n"
+        "smull  v22.8h, v16.8b, v18.8b              \n"
+        "smull  v23.8h, v17.8b, v18.8b              \n"
+        "smlal2 v20.8h, v6.16b, v18.16b             \n"
+        "smlal2 v21.8h, v7.16b, v18.16b             \n"
+        "smlal2 v22.8h, v16.16b, v18.16b            \n"
+        "smlal2 v23.8h, v17.16b, v18.16b            \n"
+        "smlal  v20.8h, v2.8b, v19.8b               \n"
+        "smlal  v21.8h, v3.8b, v19.8b               \n"
+        "smlal  v22.8h, v4.8b, v19.8b               \n"
+        "smlal  v23.8h, v5.8b, v19.8b               \n"
+        "smlal2 v20.8h, v2.16b, v19.16b             \n"
+        "smlal2 v21.8h, v3.16b, v19.16b             \n"
+        "smlal2 v22.8h, v4.16b, v19.16b             \n"
+        "smlal2 v23.8h, v5.16b, v19.16b             \n"
+        "mov    w11, #4                             \n"
+        "2:                                         \n"
+        "ldp    q2, q3, [x10, #64]                  \n"
+        "addp   v28.8h, v20.8h, v21.8h              \n"
+        "ldp    q4, q5, [x10, #96]                  \n"
+        "addp   v29.8h, v22.8h, v23.8h              \n"
+        "ldp    q18, q19, [%[xp], #32]              \n"
+        "dup    v30.4s, v27.s[0]                    \n"
+        "add    x10, x10, #128                      \n"
+        "addp   v28.8h, v28.8h, v29.8h              \n"
+        "and    v6.16b, v2.16b, v1.16b              \n"
+        "and    v7.16b, v3.16b, v1.16b              \n"
+        "saddlp v28.4s, v28.8h                      \n"
+        "and    v16.16b, v4.16b, v1.16b             \n"
+        "and    v17.16b, v5.16b, v1.16b             \n"
+        "sub    v28.4s, v28.4s, v30.4s              \n"
+        "ushr   v2.16b, v2.16b, #4                  \n"
+        "ushr   v3.16b, v3.16b, #4                  \n"
+        "scvtf  v28.4s, v28.4s                      \n"
+        "ushr   v4.16b, v4.16b, #4                  \n"
+        "ushr   v5.16b, v5.16b, #4                  \n"
+        "fmla   %[acc].4s, v28.4s, v24.4s           \n"
+        "smull  v20.8h, v6.8b, v18.8b               \n"
+        "smull  v21.8h, v7.8b, v18.8b               \n"
+        "smull  v22.8h, v16.8b, v18.8b              \n"
+        "smull  v23.8h, v17.8b, v18.8b              \n"
+        "smlal2 v20.8h, v6.16b, v18.16b             \n"
+        "smlal2 v21.8h, v7.16b, v18.16b             \n"
+        "smlal2 v22.8h, v16.16b, v18.16b            \n"
+        "smlal2 v23.8h, v17.16b, v18.16b            \n"
+        "smlal  v20.8h, v2.8b, v19.8b               \n"
+        "smlal  v21.8h, v3.8b, v19.8b               \n"
+        "smlal  v22.8h, v4.8b, v19.8b               \n"
+        "smlal  v23.8h, v5.8b, v19.8b               \n"
+        "smlal2 v20.8h, v2.16b, v19.16b             \n"
+        "smlal2 v21.8h, v3.16b, v19.16b             \n"
+        "smlal2 v22.8h, v4.16b, v19.16b             \n"
+        "smlal2 v23.8h, v5.16b, v19.16b             \n"
+        "add    %[xp], %[xp], #80                   \n"
+        "subs   w11, w11, #1                        \n"
+        "b.ne   3f                                  \n"
+        "add    %[sp], %[sp], #576                  \n"
+        "subs   %[cnt], %[cnt], #1                  \n"
+        "b.eq   4f                                  \n"
+        "mov    x9, %[sp]                           \n"
+        "add    x10, %[sp], #64                     \n"
+        "mov    w11, #4                             \n"
+        "3:                                         \n"
+        "ldr    q24, [x9], #16                      \n"
+        "addp   v28.8h, v20.8h, v21.8h              \n"
+        "ldp    q2, q3, [x10]                       \n"
+        "addp   v29.8h, v22.8h, v23.8h              \n"
+        "ldp    q4, q5, [x10, #32]                  \n"
+        "dup    v31.4s, v27.s[1]                    \n"
+        "ldp    q18, q19, [%[xp]]                   \n"
+        "addp   v28.8h, v28.8h, v29.8h              \n"
+        "ldp    d26, d27, [%[xp], #64]              \n"
+        "saddlp v28.4s, v28.8h                      \n"
+        "and    v6.16b, v2.16b, v1.16b              \n"
+        "and    v7.16b, v3.16b, v1.16b              \n"
+        "sub    v28.4s, v28.4s, v31.4s              \n"
+        "and    v16.16b, v4.16b, v1.16b             \n"
+        "and    v17.16b, v5.16b, v1.16b             \n"
+        "scvtf  v28.4s, v28.4s                      \n"
+        "ushr   v2.16b, v2.16b, #4                  \n"
+        "ushr   v3.16b, v3.16b, #4                  \n"
+        "fmla   %[acc].4s, v28.4s, v25.4s           \n"
+        "fcvtl2 v25.4s, v24.8h                      \n"
+        "fcvtl  v24.4s, v24.4h                      \n"
+        "ushr   v4.16b, v4.16b, #4                  \n"
+        "ushr   v5.16b, v5.16b, #4                  \n"
+        "fmul   v24.4s, v24.4s, v26.s[0]            \n"
+        "fmul   v25.4s, v25.4s, v26.s[1]            \n"
+        "smull  v20.8h, v6.8b, v18.8b               \n"
+        "smull  v21.8h, v7.8b, v18.8b               \n"
+        "smull  v22.8h, v16.8b, v18.8b              \n"
+        "smull  v23.8h, v17.8b, v18.8b              \n"
+        "smlal2 v20.8h, v6.16b, v18.16b             \n"
+        "smlal2 v21.8h, v7.16b, v18.16b             \n"
+        "smlal2 v22.8h, v16.16b, v18.16b            \n"
+        "smlal2 v23.8h, v17.16b, v18.16b            \n"
+        "smlal  v20.8h, v2.8b, v19.8b               \n"
+        "smlal  v21.8h, v3.8b, v19.8b               \n"
+        "smlal  v22.8h, v4.8b, v19.8b               \n"
+        "smlal  v23.8h, v5.8b, v19.8b               \n"
+        "smlal2 v20.8h, v2.16b, v19.16b             \n"
+        "smlal2 v21.8h, v3.16b, v19.16b             \n"
+        "smlal2 v22.8h, v4.16b, v19.16b             \n"
+        "smlal2 v23.8h, v5.16b, v19.16b             \n"
+        "b      2b                                  \n"
+        "4:                                         \n"
+        "dup    v31.4s, v27.s[1]                    \n"
+        "addp   v28.8h, v20.8h, v21.8h              \n"
+        "addp   v29.8h, v22.8h, v23.8h              \n"
+        "addp   v28.8h, v28.8h, v29.8h              \n"
+        "saddlp v28.4s, v28.8h                      \n"
+        "sub    v28.4s, v28.4s, v31.4s              \n"
+        "scvtf  v28.4s, v28.4s                      \n"
+        "fmla   %[acc].4s, v28.4s, v25.4s           \n"
+        : [acc] "+w"(acc), [sp] "+r"(p_sp), [xp] "+r"(p_xp), [cnt] "+r"(cnt)
+        :
+        : "x9", "x10", "w11", "cc", "memory",
+          "v1", "v2", "v3", "v4", "v5", "v6", "v7",
+          "v16", "v17", "v18", "v19", "v20", "v21", "v22", "v23",
+          "v24", "v25", "v26", "v27", "v28", "v29", "v30", "v31"
+    );
 }
 
 // Gemma 4 v3 Cortex-A53 Hand-Scheduled 64B-Aligned Q4Super8 Micro-Kernels (M=1, 2, 3, 4).

@@ -214,9 +214,12 @@ private:
 
     // Reusable batch scratch buffers (up to B=16 prefill chunk or M=4 verify)
     static constexpr int kMaxBatch = 16;
-    std::vector<neon::BlockA8> a8_h_[kMaxBatch];     // [64] (2048/32)
-    std::vector<neon::BlockA8> a8_op_[kMaxBatch];    // [64]
-    std::vector<neon::BlockA8> a8_ffn_[kMaxBatch];   // [240] (7680/32)
+    std::vector<neon::BlockA8> a8_h_[kMaxBatch];       // [64] (2048/32)
+    std::vector<neon::BlockA8> a8_op_[kMaxBatch];      // [64]
+    std::vector<neon::BlockA8> a8_ffn_[kMaxBatch];     // [240] (7680/32)
+    std::vector<neon::BlockA8Pair> a8p_h_[kMaxBatch];  // [32] (2048/64, 16B aligned)
+    std::vector<neon::BlockA8Pair> a8p_op_[kMaxBatch]; // [32]
+    std::vector<neon::BlockA8Pair> a8p_ffn_[kMaxBatch];// [120] (7680/64, 16B aligned)
     std::vector<neon::BlockA8K> a8k_h_[kMaxBatch];   // [64]
     std::vector<neon::BlockA8K> a8k_op_[kMaxBatch];  // [64]
     std::vector<neon::BlockA8K> a8k_ffn_[kMaxBatch]; // [240]
@@ -235,7 +238,16 @@ private:
     std::vector<float> battn_[kMaxBatch];  // [2048]
     std::vector<float> bop_[kMaxBatch];    // [2048]
     std::vector<float> bffn_[kMaxBatch];   // [2048]
+    std::vector<float> ba_chunk_;          // [kMaxBatch * 2048] pre-allocated ShortConv batch scratch
     std::vector<uint8_t> seen_bitset_;     // [kVocabSize / 8 = 16000 B]
+
+    int32_t prefill_span(Session &sess,
+                         const int32_t *ids,
+                         int N,
+                         const SamplingParams &samp,
+                         bool compute_logits,
+                         StepTiming *timing,
+                         const CheckpointDumper *dumper);
 
     void release_mmaps();
     void prepare_packed_weights();

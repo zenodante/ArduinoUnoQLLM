@@ -13,8 +13,12 @@ namespace lfm3 {
 
 namespace {
 
-constexpr char kCacheMagic[8] = {'L', 'F', 'M', '3', 'K', 'V', '0', '1'};
-constexpr uint32_t kCacheFormatVersion = 1;
+constexpr char kCacheMagic[8] = {'L', 'F', 'M', '3', 'K', 'V', '0', '2'};
+constexpr uint32_t kCacheFormatVersion = 2;
+
+inline KvPrecision normalize_kv_policy(KvPrecision p) {
+    return (p == KvPrecision::Q8_0) ? KvPrecision::GlobalQ8SwaFP16 : p;
+}
 
 inline uint64_t fnv1a_update(uint64_t h, const void *ptr, size_t nbytes) {
     const uint8_t *p = static_cast<const uint8_t *>(ptr);
@@ -60,6 +64,8 @@ struct CacheHeader {
     uint32_t compute_backend_id;
     uint32_t compute_math_version;
     uint32_t kv_precision;
+    int32_t kv_q8_threshold;
+    uint32_t sliding_always_fp16;
     uint64_t model_fingerprint;
     uint64_t template_hash;
     int32_t pos;
@@ -131,6 +137,8 @@ const char *Session::kv_mode_str() const {
 
 void Session::init(const ModelView &model, const SessionConfig &cfg) {
     cfg_ = cfg;
+    model_fingerprint_ = model.fingerprint();
+    template_hash_ = model.meta().chat_template_hash;
     if (cfg_.max_context < 1) cfg_.max_context = 4096;
     if (cfg_.max_context > int(model.meta().context_length)) {
         cfg_.max_context = int(model.meta().context_length);
@@ -158,13 +166,20 @@ void Session::init(const ModelView &model, const SessionConfig &cfg) {
         conv_stage_[size_t(ci)].assign(size_t(kMaxVerifyM) * kHiddenSize, 0.0f);
     }
 
-    // 2) Global KV staging
+    // 2) Global KV staging (precision-matched buffers: FP32 / FP16 / Q8_0)
+    const size_t st_elems = size_t(kMaxVerifyM) * kNumKvHeads * kHeadDim;
     for (int fi = 0; fi < kNumFullAttnLayers; ++fi) {
-        global_k_stage_[size_t(fi)].assign(size_t(kMaxVerifyM) * kNumKvHeads * kHeadDim, 0.0f);
-        global_v_stage_[size_t(fi)].assign(size_t(kMaxVerifyM) * kNumKvHeads * kHeadDim, 0.0f);
+        global_k_stage_f32_[size_t(fi)].assign(st_elems, 0.0f);
+        global_v_stage_f32_[size_t(fi)].assign(st_elems, 0.0f);
+        global_k_stage_f16_[size_t(fi)].assign(st_elems, 0);
+        global_v_stage_f16_[size_t(fi)].assign(st_elems, 0);
+        global_k_stage_q8_[size_t(fi)].assign(st_elems, 0);
+        global_v_stage_q8_[size_t(fi)].assign(st_elems, 0);
+        global_k_stage_q8_s_[size_t(fi)].assign(size_t(kMaxVerifyM) * 16, 0.0f);
+        global_v_stage_q8_s_[size_t(fi)].assign(size_t(kMaxVerifyM) * 16, 0.0f);
     }
 
-    // 3) Sliding Window KV ring (256 slots) & staging
+    // 3) Sliding Window KV ring (256 slots) & precision-matched staging
     swa_prec_ = (cfg_.kv_precision == KvPrecision::FP32) ? PagePrec::FP32 : PagePrec::FP16;
     const size_t swa_elems = size_t(kSlidingWindow) * kNumKvHeads * kHeadDim;
     for (int si = 0; si < kNumSlidingAttnLayers; ++si) {
@@ -179,8 +194,10 @@ void Session::init(const ModelView &model, const SessionConfig &cfg) {
             swa_k32_[size_t(si)].clear();
             swa_v32_[size_t(si)].clear();
         }
-        swa_k_stage_[size_t(si)].assign(size_t(kMaxVerifyM) * kNumKvHeads * kHeadDim, 0.0f);
-        swa_v_stage_[size_t(si)].assign(size_t(kMaxVerifyM) * kNumKvHeads * kHeadDim, 0.0f);
+        swa_k_stage_f32_[size_t(si)].assign(st_elems, 0.0f);
+        swa_v_stage_f32_[size_t(si)].assign(st_elems, 0.0f);
+        swa_k_stage_f16_[size_t(si)].assign(st_elems, 0);
+        swa_v_stage_f16_[size_t(si)].assign(st_elems, 0);
     }
 
     // 4) Dual RoPE inverse frequencies (computed in double, exact match to modeling_lfm3.py)
@@ -294,6 +311,7 @@ void Session::begin_stage(int M, const int32_t *token_ids) {
         throw std::runtime_error("verify stage exceeds max_context");
     }
     staged_m_ = M;
+    staged_global_prec_ = active_global_prec();
     for (int m = 0; m < M; ++m) staged_tokens_[size_t(m)] = token_ids[m];
 }
 
@@ -304,29 +322,55 @@ void Session::commit_stage(int n_accept, int32_t next_greedy_id) {
     if (n_accept > 0) {
         const int base_pos = pos_;
         ensure_global_capacity(base_pos + n_accept);
+        constexpr size_t kKvRowElems = size_t(kNumKvHeads * kHeadDim);
         for (int m = 0; m < n_accept; ++m) {
             const int abs_pos = base_pos + m;
             for (int ci = 0; ci < kNumConvLayers; ++ci) {
                 write_conv_committed(ci, abs_pos, conv_stage_[size_t(ci)].data() + size_t(m) * kHiddenSize);
             }
+            const int pi = abs_pos / kKvPageSize;
+            const int po = abs_pos % kKvPageSize;
+            const size_t dst_base = size_t(po) * kKvRowElems;
             for (int fi = 0; fi < kNumFullAttnLayers; ++fi) {
-                write_global_kv_committed(fi, abs_pos,
-                                          global_k_staged_ptr(fi, m),
-                                          global_v_staged_ptr(fi, m));
+                ensure_page_writable(fi, pi);
+                GlobalKvPage &pg = *global_pages_[size_t(fi)][size_t(pi)];
+                if (pg.prec != staged_global_prec_) {
+                    throw std::runtime_error("staged global KV precision mismatch on commit");
+                }
+                if (pg.prec == PagePrec::FP32) {
+                    std::memcpy(pg.k32.data() + dst_base, global_k_staged_f32_ptr(fi, m), kKvRowElems * sizeof(float));
+                    std::memcpy(pg.v32.data() + dst_base, global_v_staged_f32_ptr(fi, m), kKvRowElems * sizeof(float));
+                } else if (pg.prec == PagePrec::FP16) {
+                    std::memcpy(pg.k16.data() + dst_base, global_k_staged_fp16_ptr(fi, m), kKvRowElems * sizeof(uint16_t));
+                    std::memcpy(pg.v16.data() + dst_base, global_v_staged_fp16_ptr(fi, m), kKvRowElems * sizeof(uint16_t));
+                } else {
+                    std::memcpy(pg.k8.data() + dst_base, global_k_staged_q8_ptr(fi, m), kKvRowElems);
+                    std::memcpy(pg.k8_s.data() + size_t(po) * 16, global_k_staged_q8_scale_ptr(fi, m), 16 * sizeof(float));
+                    std::memcpy(pg.v8.data() + dst_base, global_v_staged_q8_ptr(fi, m), kKvRowElems);
+                    std::memcpy(pg.v8_s.data() + size_t(po) * 16, global_v_staged_q8_scale_ptr(fi, m), 16 * sizeof(float));
+                }
             }
+            const int swa_slot = abs_pos % kSlidingWindow;
+            const size_t swa_dst = size_t(swa_slot) * kKvRowElems;
             for (int si = 0; si < kNumSlidingAttnLayers; ++si) {
-                write_swa_kv_committed(si, abs_pos,
-                                       swa_k_staged_ptr(si, m),
-                                       swa_v_staged_ptr(si, m));
+                if (swa_prec_ == PagePrec::FP32) {
+                    std::memcpy(swa_k32_[size_t(si)].data() + swa_dst, swa_k_staged_f32_ptr(si, m), kKvRowElems * sizeof(float));
+                    std::memcpy(swa_v32_[size_t(si)].data() + swa_dst, swa_v_staged_f32_ptr(si, m), kKvRowElems * sizeof(float));
+                } else {
+                    std::memcpy(swa_k16_[size_t(si)].data() + swa_dst, swa_k_staged_fp16_ptr(si, m), kKvRowElems * sizeof(uint16_t));
+                    std::memcpy(swa_v16_[size_t(si)].data() + swa_dst, swa_v_staged_fp16_ptr(si, m), kKvRowElems * sizeof(uint16_t));
+                }
             }
             commit_token_id(abs_pos, staged_tokens_[size_t(m)]);
         }
         maybe_promote_global_q8(pos_);
-    }
-    if (next_greedy_id >= 0) {
+        if (next_greedy_id >= 0) {
+            set_last_greedy_state(next_greedy_id);
+        } else {
+            clear_last_greedy_state();
+        }
+    } else if (next_greedy_id >= 0) {
         set_last_greedy_state(next_greedy_id);
-    } else {
-        clear_last_greedy_state();
     }
     staged_m_ = 0;
 }
@@ -381,13 +425,35 @@ void Session::write_global_kv_committed(int fi, int abs_pos, const float *k512, 
 
 void Session::write_global_kv_staged(int fi, int m, const float *k512, const float *v512) {
     const size_t base = size_t(m) * (kNumKvHeads * kHeadDim);
-    std::memcpy(global_k_stage_[size_t(fi)].data() + base, k512, (kNumKvHeads * kHeadDim) * sizeof(float));
-    std::memcpy(global_v_stage_[size_t(fi)].data() + base, v512, (kNumKvHeads * kHeadDim) * sizeof(float));
+    if (staged_global_prec_ == PagePrec::FP32) {
+        std::memcpy(global_k_stage_f32_[size_t(fi)].data() + base, k512, (kNumKvHeads * kHeadDim) * sizeof(float));
+        std::memcpy(global_v_stage_f32_[size_t(fi)].data() + base, v512, (kNumKvHeads * kHeadDim) * sizeof(float));
+    } else if (staged_global_prec_ == PagePrec::FP16) {
+        uint16_t *kd = global_k_stage_f16_[size_t(fi)].data() + base;
+        uint16_t *vd = global_v_stage_f16_[size_t(fi)].data() + base;
+        for (int i = 0; i < kNumKvHeads * kHeadDim; ++i) {
+            kd[i] = scalar::f32_to_fp16(k512[i]);
+            vd[i] = scalar::f32_to_fp16(v512[i]);
+        }
+    } else {
+        quantize_q8_kv_vec(k512, global_k_stage_q8_[size_t(fi)].data() + base,
+                           global_k_stage_q8_s_[size_t(fi)].data() + size_t(m) * 16);
+        quantize_q8_kv_vec(v512, global_v_stage_q8_[size_t(fi)].data() + base,
+                           global_v_stage_q8_s_[size_t(fi)].data() + size_t(m) * 16);
+    }
 }
 
 const float *Session::read_global_k_f32(int fi, int abs_pos, float *tmp512, bool allow_staged) const {
     if (allow_staged && abs_pos >= pos_) {
-        return global_k_staged_ptr(fi, abs_pos - pos_);
+        const int m = abs_pos - pos_;
+        if (staged_global_prec_ == PagePrec::FP32) return global_k_staged_f32_ptr(fi, m);
+        if (staged_global_prec_ == PagePrec::FP16) {
+            const uint16_t *ks = global_k_staged_fp16_ptr(fi, m);
+            for (int i = 0; i < kNumKvHeads * kHeadDim; ++i) tmp512[i] = scalar::fp16_to_f32(ks[i]);
+            return tmp512;
+        }
+        dequantize_q8_kv_vec(global_k_staged_q8_ptr(fi, m), global_k_staged_q8_scale_ptr(fi, m), tmp512);
+        return tmp512;
     }
     const int pi = abs_pos / kKvPageSize;
     const int off = abs_pos % kKvPageSize;
@@ -404,7 +470,15 @@ const float *Session::read_global_k_f32(int fi, int abs_pos, float *tmp512, bool
 
 const float *Session::read_global_v_f32(int fi, int abs_pos, float *tmp512, bool allow_staged) const {
     if (allow_staged && abs_pos >= pos_) {
-        return global_v_staged_ptr(fi, abs_pos - pos_);
+        const int m = abs_pos - pos_;
+        if (staged_global_prec_ == PagePrec::FP32) return global_v_staged_f32_ptr(fi, m);
+        if (staged_global_prec_ == PagePrec::FP16) {
+            const uint16_t *vs = global_v_staged_fp16_ptr(fi, m);
+            for (int i = 0; i < kNumKvHeads * kHeadDim; ++i) tmp512[i] = scalar::fp16_to_f32(vs[i]);
+            return tmp512;
+        }
+        dequantize_q8_kv_vec(global_v_staged_q8_ptr(fi, m), global_v_staged_q8_scale_ptr(fi, m), tmp512);
+        return tmp512;
     }
     const int pi = abs_pos / kKvPageSize;
     const int off = abs_pos % kKvPageSize;
@@ -437,13 +511,26 @@ void Session::write_swa_kv_committed(int si, int abs_pos, const float *k512, con
 
 void Session::write_swa_kv_staged(int si, int m, const float *k512, const float *v512) {
     const size_t base = size_t(m) * (kNumKvHeads * kHeadDim);
-    std::memcpy(swa_k_stage_[size_t(si)].data() + base, k512, (kNumKvHeads * kHeadDim) * sizeof(float));
-    std::memcpy(swa_v_stage_[size_t(si)].data() + base, v512, (kNumKvHeads * kHeadDim) * sizeof(float));
+    if (swa_prec_ == PagePrec::FP32) {
+        std::memcpy(swa_k_stage_f32_[size_t(si)].data() + base, k512, (kNumKvHeads * kHeadDim) * sizeof(float));
+        std::memcpy(swa_v_stage_f32_[size_t(si)].data() + base, v512, (kNumKvHeads * kHeadDim) * sizeof(float));
+    } else {
+        uint16_t *kd = swa_k_stage_f16_[size_t(si)].data() + base;
+        uint16_t *vd = swa_v_stage_f16_[size_t(si)].data() + base;
+        for (int i = 0; i < kNumKvHeads * kHeadDim; ++i) {
+            kd[i] = scalar::f32_to_fp16(k512[i]);
+            vd[i] = scalar::f32_to_fp16(v512[i]);
+        }
+    }
 }
 
 const float *Session::read_swa_k_f32(int si, int abs_pos, float *tmp512, bool allow_staged) const {
     if (allow_staged && abs_pos >= pos_) {
-        return swa_k_staged_ptr(si, abs_pos - pos_);
+        const int m = abs_pos - pos_;
+        if (swa_prec_ == PagePrec::FP32) return swa_k_staged_f32_ptr(si, m);
+        const uint16_t *ks = swa_k_staged_fp16_ptr(si, m);
+        for (int i = 0; i < kNumKvHeads * kHeadDim; ++i) tmp512[i] = scalar::fp16_to_f32(ks[i]);
+        return tmp512;
     }
     const int slot = abs_pos % kSlidingWindow;
     const size_t base = size_t(slot) * (kNumKvHeads * kHeadDim);
@@ -455,7 +542,11 @@ const float *Session::read_swa_k_f32(int si, int abs_pos, float *tmp512, bool al
 
 const float *Session::read_swa_v_f32(int si, int abs_pos, float *tmp512, bool allow_staged) const {
     if (allow_staged && abs_pos >= pos_) {
-        return swa_v_staged_ptr(si, abs_pos - pos_);
+        const int m = abs_pos - pos_;
+        if (swa_prec_ == PagePrec::FP32) return swa_v_staged_f32_ptr(si, m);
+        const uint16_t *vs = swa_v_staged_fp16_ptr(si, m);
+        for (int i = 0; i < kNumKvHeads * kHeadDim; ++i) tmp512[i] = scalar::fp16_to_f32(vs[i]);
+        return tmp512;
     }
     const int slot = abs_pos % kSlidingWindow;
     const size_t base = size_t(slot) * (kNumKvHeads * kHeadDim);
@@ -546,6 +637,8 @@ size_t Session::state_bytes() const {
 
 SessionSnapshot Session::snapshot() const {
     SessionSnapshot s;
+    s.model_fingerprint = model_fingerprint_;
+    s.template_hash = template_hash_;
     s.pos = pos_;
     s.tokens = tokens_;
     s.last_greedy_id = last_greedy_id_;
@@ -553,7 +646,9 @@ SessionSnapshot Session::snapshot() const {
     s.compute_backend_id = compute_backend_id_;
     s.compute_math_version = compute_math_version_;
     s.kv_precision = cfg_.kv_precision;
+    s.kv_q8_threshold = cfg_.kv_q8_threshold;
     s.global_is_q8 = global_is_q8_;
+    s.rng = rng_;
     s.conv_hist = conv_hist_;
     s.swa_prec = swa_prec_;
     s.swa_k16 = swa_k16_;
@@ -565,6 +660,26 @@ SessionSnapshot Session::snapshot() const {
 }
 
 void Session::restore_snapshot(const SessionSnapshot &snap) {
+    if (snap.model_fingerprint != model_fingerprint_ || snap.template_hash != template_hash_) {
+        throw std::runtime_error("snapshot model fingerprint or template hash mismatch");
+    }
+    if (snap.pos < 0 || snap.pos > cfg_.max_context) {
+        throw std::runtime_error("snapshot pos out of session max_context");
+    }
+    if (snap.swa_prec != swa_prec_ ||
+        normalize_kv_policy(snap.kv_precision) != normalize_kv_policy(cfg_.kv_precision)) {
+        throw std::runtime_error("snapshot KV precision policy mismatch");
+    }
+    if (cfg_.kv_precision == KvPrecision::Auto && snap.kv_q8_threshold != cfg_.kv_q8_threshold) {
+        throw std::runtime_error("snapshot Auto KV Q8 threshold mismatch");
+    }
+    if (compute_backend_id_ != 0 && snap.compute_backend_id != 0 &&
+        snap.compute_backend_id != compute_backend_id_) {
+        throw std::runtime_error("snapshot compute backend mismatch");
+    }
+    if (snap.compute_math_version != compute_math_version_) {
+        throw std::runtime_error("snapshot compute math version mismatch");
+    }
     pos_ = snap.pos;
     staged_m_ = 0;
     tokens_ = snap.tokens;
@@ -573,6 +688,7 @@ void Session::restore_snapshot(const SessionSnapshot &snap) {
     compute_backend_id_ = snap.compute_backend_id;
     compute_math_version_ = snap.compute_math_version;
     global_is_q8_ = snap.global_is_q8;
+    rng_ = snap.rng;
     conv_hist_ = snap.conv_hist;
     swa_prec_ = snap.swa_prec;
     swa_k16_ = snap.swa_k16;
@@ -648,6 +764,8 @@ KvCacheSaveResult Session::save_cache(const ModelView &model,
     hdr.compute_backend_id = compute_backend_id_;
     hdr.compute_math_version = compute_math_version_;
     hdr.kv_precision = uint32_t(cfg_.kv_precision);
+    hdr.kv_q8_threshold = cfg_.kv_q8_threshold;
+    hdr.sliding_always_fp16 = cfg_.sliding_always_fp16 ? 1u : 0u;
     hdr.model_fingerprint = model.fingerprint();
     hdr.template_hash = model.meta().chat_template_hash;
     hdr.pos = pos_;
@@ -738,6 +856,32 @@ KvCacheLoadResult Session::load_cache(const ModelView &model,
         std::fclose(fp);
         res.reason = "sliding window precision mismatch";
         return res;
+    }
+    if (normalize_kv_policy(KvPrecision(hdr.kv_precision)) != normalize_kv_policy(cfg_.kv_precision)) {
+        std::fclose(fp);
+        res.reason = "global KV precision policy mismatch";
+        return res;
+    }
+    if (cfg_.kv_precision == KvPrecision::Auto) {
+        if (hdr.kv_q8_threshold != cfg_.kv_q8_threshold) {
+            std::fclose(fp);
+            res.reason = "Auto KV Q8 threshold mismatch";
+            return res;
+        }
+        const bool expected_q8 = (hdr.pos >= cfg_.kv_q8_threshold);
+        if ((hdr.global_is_q8 != 0) != expected_q8) {
+            std::fclose(fp);
+            res.reason = "Auto KV promoted state inconsistent with pos/threshold";
+            return res;
+        }
+    } else {
+        const bool expected_q8 = (cfg_.kv_precision == KvPrecision::Q8_0 ||
+                                  cfg_.kv_precision == KvPrecision::GlobalQ8SwaFP16);
+        if ((hdr.global_is_q8 != 0) != expected_q8) {
+            std::fclose(fp);
+            res.reason = "global Q8 flag mismatch with session policy";
+            return res;
+        }
     }
 
     const size_t payload_sz = size_t(fsz) - sizeof(CacheHeader);
@@ -834,6 +978,14 @@ KvCacheLoadResult Session::load_cache(const ModelView &model,
                 return res;
             }
             const PagePrec pprec = PagePrec(pprec_u8);
+            const PagePrec expected_page_prec =
+                (cfg_.kv_precision == KvPrecision::FP32)
+                    ? PagePrec::FP32
+                    : ((hdr.global_is_q8 != 0) ? PagePrec::Q8_0 : PagePrec::FP16);
+            if (pprec != expected_page_prec) {
+                res.reason = "global page precision inconsistent with header policy";
+                return res;
+            }
             const int valid = std::min(kKvPageSize, hdr.pos - int(pi) * kKvPageSize);
             const size_t elems = size_t(valid) * (kNumKvHeads * kHeadDim);
             auto pg = std::make_shared<GlobalKvPage>();

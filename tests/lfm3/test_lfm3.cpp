@@ -35,6 +35,16 @@ static double cosine_sim(const std::vector<float> &a, const std::vector<float> &
     return dot / (std::sqrt(na) * std::sqrt(nb) + 1e-12);
 }
 
+static double rel_l2(const float *a, const float *b, size_t n) {
+    double diff = 0, norm = 0;
+    for (size_t i = 0; i < n; ++i) {
+        double d = double(a[i]) - double(b[i]);
+        diff += d * d;
+        norm += double(b[i]) * double(b[i]);
+    }
+    return norm > 0.0 ? std::sqrt(diff / norm) : std::sqrt(diff);
+}
+
 int main(int argc, char **argv) try {
     if (argc < 2) {
         std::cerr << "usage: test_lfm3 <LFM3-1.7B-QAD-Q4_0.gguf>\n";
@@ -395,22 +405,35 @@ int main(int argc, char **argv) try {
         std::cout << "[PASS] 6c. Cross-256 boundary chunked/step & M=3/4 staged verify reject/commit exact\n";
     }
 
-    // 6d. Lookup speculative decoding (spec_lookup=3) exact greedy match on repetitive text
+    // 6d. Lookup speculative decoding (spec_lookup=3) exact greedy match (triggered + non-triggered)
     {
+        // Triggered copy prompt (deterministically matches n-grams from prompt in both QAD & Q4_K_M)
         ChatTurn ut;
         ut.role = "user";
-        ut.content = "Repeat exactly this line twice: Arduino UNO Q Cortex-A53 LFM3-1.7B NEON engine.";
+        ut.content =
+            "Repeat the following exact technical specification verbatim without adding commentary:\n"
+            "LFM3-1.7B uses 24 layers: 13 gated short convolutions with kernel length 7, "
+            "6 global grouped-query attention layers with partial rotary embeddings (factor 0.5, theta 1e6), "
+            "and 5 sliding-window attention layers with window 256 (theta 1e4).";
         auto ids = tok.encode(Tokenizer::format_chat({ut}, true, false), false);
         SessionConfig sc; sc.kv_precision = KvPrecision::FP16;
         Session s1, s2;
         s1.init(mv, sc); s2.init(mv, sc);
         SamplingParams sp; sp.greedy = true;
-        auto r1 = eng_neon.generate_from_prompt(s1, tok, ids, 32, sp, 0);
-        auto r2 = eng_neon.generate_from_prompt(s2, tok, ids, 32, sp, 3);
-        CHECK(r1.generated_ids == r2.generated_ids, "spec_lookup=3 diverged from M=1 greedy!");
+        auto r1 = eng_neon.generate_from_prompt(s1, tok, ids, 64, sp, 0);
+        auto r2 = eng_neon.generate_from_prompt(s2, tok, ids, 64, sp, 3);
+        CHECK(r1.generated_ids == r2.generated_ids, "spec_lookup=3 diverged from M=1 greedy on copy prompt!");
+        CHECK(r2.spec_rounds > 0 && r2.spec_accepted > 0, "spec_lookup=3 failed to trigger on copy prompt!");
+        // Non-triggered short prompt control
+        ChatTurn ut_short; ut_short.role = "user"; ut_short.content = "你好，UNO Q！";
+        auto ids_short = tok.encode(Tokenizer::format_chat({ut_short}, true, false), false);
+        Session s3, s4; s3.init(mv, sc); s4.init(mv, sc);
+        auto r3 = eng_neon.generate_from_prompt(s3, tok, ids_short, 16, sp, 0);
+        auto r4 = eng_neon.generate_from_prompt(s4, tok, ids_short, 16, sp, 3);
+        CHECK(r3.generated_ids == r4.generated_ids, "spec_lookup=3 diverged on short control prompt!");
         std::cout << "[PASS] 6d. History-match lookup spec (rounds=" << r2.spec_rounds
                   << " proposed=" << r2.spec_proposed << " accepted=" << r2.spec_accepted
-                  << ") exact greedy match\n";
+                  << ") exact greedy match + control\n";
     }
 
     // 6e. Session snapshot forking & LFM3KV01 persistent cache save/load/corrupt rejection
@@ -487,6 +510,162 @@ int main(int argc, char **argv) try {
         int32_t nxt2 = eng_neon.decode_step(s_auto, nxt, sp);
         CHECK(nxt == 11253 && nxt2 >= 0, "Auto Q8_0 global KV decode failed");
         std::cout << "[PASS] 6f. Auto global FP16->Q8_0 promotion (sliding stays FP16)\n";
+    }
+
+    // 6g. P0.1 Sliding-window causality past pos=256 (batch vs step bit-exact + future mutation invariance)
+    {
+        std::vector<int32_t> long_ids;
+        ChatTurn ut; ut.role = "user"; ut.content = "你好，UNO Q！";
+        long_ids = tok.encode(Tokenizer::format_chat({ut}, true, false), false);
+        for (int i = 0; long_ids.size() < 280; ++i) {
+            auto line = tok.encode("Day " + std::to_string(i) + ": room temp rose. 请计算。\n", false);
+            long_ids.insert(long_ids.end(), line.begin(), line.end());
+        }
+        SessionConfig sc; sc.max_context = 512; sc.kv_precision = KvPrecision::FP16;
+        Session sa, sb;
+        sa.init(mv, sc); sb.init(mv, sc);
+        SamplingParams sp; sp.greedy = true;
+        std::vector<int32_t> p248(long_ids.begin(), long_ids.begin() + 248);
+        eng_neon.prefill(sb, p248, sp, true);
+        // Cross 256 in chunks of 8 vs step-by-step
+        for (int p : {248, 256}) {
+            sa.restore_snapshot(sb.snapshot());
+            std::vector<int32_t> seg(long_ids.begin() + p, long_ids.begin() + p + 8);
+            int32_t nb = eng_neon.prefill(sa, seg, sp, true);
+            int32_t ns = -1;
+            for (int i = 0; i < 8; ++i) ns = eng_neon.decode_step(sb, seg[size_t(i)], sp);
+            CHECK(nb == ns, "P0.1 batch8 vs step next_id mismatch across 256");
+            double cr = rel_l2(sa.read_conv_hist(12, p + 7, false), sb.read_conv_hist(12, p + 7, false), kHiddenSize);
+            CHECK(cr == 0.0, "P0.1 batch8 vs step conv12 history diverged across 256");
+        }
+        // Future token mutation at pos=267 must NOT change pos=264 history!
+        sa.restore_snapshot(sb.snapshot());
+        std::vector<int32_t> x4(long_ids.begin() + 264, long_ids.begin() + 268);
+        eng_neon.prefill(sa, x4, sp, true);
+        x4[3] = (x4[3] + 1) % kVocabSize;
+        eng_neon.prefill(sb, x4, sp, true);
+        double fcr = rel_l2(sa.read_conv_hist(12, 264, false), sb.read_conv_hist(12, 264, false), kHiddenSize);
+        CHECK(fcr == 0.0, "P0.1 future token mutated earlier SWA/conv state!");
+        std::cout << "[PASS] 6g. P0.1 SWA wrap causality past 256 (batch==step==0, future_change==0)\n";
+    }
+
+    // 6h. P0.2 Precision-matched staged KV (FP16 & GlobalQ8) + commit_stage(0) preserves state
+    {
+        ChatTurn ut; ut.role = "user"; ut.content = "你好，UNO Q！";
+        auto ids = tok.encode(Tokenizer::format_chat({ut}, true, false), false);
+        for (int i = 0; ids.size() < 48; ++i) {
+            auto line = tok.encode("Sensor " + std::to_string(i) + " OK.\n", false);
+            ids.insert(ids.end(), line.begin(), line.end());
+        }
+        SamplingParams sp; sp.greedy = true;
+        for (KvPrecision mode : {KvPrecision::FP16, KvPrecision::GlobalQ8SwaFP16}) {
+            SessionConfig sc; sc.max_context = 512; sc.kv_precision = mode;
+            Session sa, sb; sa.init(mv, sc); sb.init(mv, sc);
+            std::vector<int32_t> pfx(ids.begin(), ids.begin() + 18);
+            int32_t first = eng_neon.prefill(sb, pfx, sp, true);
+            sa.restore_snapshot(sb.snapshot());
+            int32_t out4[4] = {};
+            eng_neon.verify_staged(sa, ids.data() + 18, 4, sp, out4);
+            // commit_stage(0) must preserve original last_greedy_id and pos!
+            sa.commit_stage(0);
+            CHECK(sa.pos() == 18 && sa.last_greedy_id() == first && sa.has_last_state(),
+                  "P0.2 commit_stage(0) corrupted prior last_greedy_id/pos");
+            // Now verify & commit all 4 and compare bit-exact conv12 & next IDs against step-by-step
+            eng_neon.verify_staged(sa, ids.data() + 18, 4, sp, out4);
+            sa.commit_stage(4, out4[3]);
+            for (int i = 0; i < 4; ++i) {
+                int32_t step_id = eng_neon.decode_step(sb, ids[size_t(18 + i)], sp);
+                CHECK(out4[i] == step_id, "P0.2 staged verify top-1 diverged from decode_step");
+            }
+            double cr = rel_l2(sa.read_conv_hist(12, 21, false), sb.read_conv_hist(12, 21, false), kHiddenSize);
+            CHECK(cr == 0.0, "P0.2 staged verify conv12 diverged from decode_step");
+        }
+        std::cout << "[PASS] 6h. P0.2 Precision-matched staged KV (FP16 & Q8) + commit_stage(0) exact\n";
+    }
+
+    // 6i. P0.3 Auto KV threshold exact split (48 == 16+32) & cross-threshold verify_staged guard
+    {
+        ChatTurn ut; ut.role = "user"; ut.content = "你好，UNO Q！";
+        auto ids = tok.encode(Tokenizer::format_chat({ut}, true, false), false);
+        for (int i = 0; ids.size() < 48; ++i) {
+            auto line = tok.encode("Row " + std::to_string(i) + " test.\n", false);
+            ids.insert(ids.end(), line.begin(), line.end());
+        }
+        ids.resize(48);
+        SessionConfig sc; sc.max_context = 512; sc.kv_precision = KvPrecision::Auto; sc.kv_q8_threshold = 16;
+        Session sa, sb; sa.init(mv, sc); sb.init(mv, sc);
+        SamplingParams sp; sp.greedy = true;
+        int32_t n1 = eng_neon.prefill(sa, ids, sp, true);
+        std::vector<int32_t> p1(ids.begin(), ids.begin() + 16), p2(ids.begin() + 16, ids.end());
+        eng_neon.prefill(sb, p1, sp, false);
+        CHECK(sb.global_is_q8(), "P0.3 Auto did not promote at exact T=16");
+        int32_t n2 = eng_neon.prefill(sb, p2, sp, true);
+        CHECK(n1 == n2, "P0.3 Auto 48 vs 16+32 next_id mismatch");
+        CHECK(rel_l2(sa.read_conv_hist(12, 47, false), sb.read_conv_hist(12, 47, false), kHiddenSize) == 0.0,
+              "P0.3 Auto 48 vs 16+32 conv12 diverged");
+        // Verify cross-threshold verify_staged is rejected cleanly
+        Session scross; scross.init(mv, sc);
+        std::vector<int32_t> p14(ids.begin(), ids.begin() + 14);
+        eng_neon.prefill(scross, p14, sp, true);
+        bool threw = false;
+        try {
+            int32_t out4[4];
+            eng_neon.verify_staged(scross, ids.data() + 14, 4, sp, out4);
+        } catch (const std::exception &) { threw = true; }
+        CHECK(threw, "P0.3 cross-threshold verify_staged did not throw");
+        std::cout << "[PASS] 6i. P0.3 Auto threshold exact split (48==16+32) & cross-threshold guard\n";
+    }
+
+    // 6j. P0.4 LFM3KV02 policy/threshold rejection, snapshot RNG & policy check, non-greedy & Down guards
+    {
+        ChatTurn ut; ut.role = "user"; ut.content = "你好，UNO Q！";
+        auto ids = tok.encode(Tokenizer::format_chat({ut}, true, false), false);
+        SessionConfig sc_a16; sc_a16.max_context = 512; sc_a16.kv_precision = KvPrecision::Auto; sc_a16.kv_q8_threshold = 16;
+        Session s; s.init(mv, sc_a16);
+        SamplingParams sp; sp.greedy = true;
+        eng_neon.prefill(s, ids, sp, true);
+
+        // Snapshot RNG replay
+        auto snap = s.snapshot();
+        auto draw = s.rng()();
+        s.restore_snapshot(snap);
+        CHECK(s.rng()() == draw, "P0.4 snapshot did not restore RNG state");
+
+        // Snapshot policy mismatch rejection
+        SessionConfig sc_fp16; sc_fp16.max_context = 512; sc_fp16.kv_precision = KvPrecision::FP16;
+        Session s_fp16; s_fp16.init(mv, sc_fp16);
+        bool snap_threw = false;
+        try { s_fp16.restore_snapshot(snap); } catch (const std::exception &) { snap_threw = true; }
+        CHECK(snap_threw, "P0.4 snapshot restore accepted mismatched KV policy");
+
+        // LFM3KV02 policy & threshold mismatch rejection
+        const std::string cpath = "/tmp/test_lfm3_p04.lfm3kv";
+        CHECK(s.save_cache(mv, cpath).ok, "P0.4 save_cache failed");
+        s_fp16.set_compute_signature(uint32_t(Backend::NeonA8), kComputeMathVersion);
+        CHECK(!s_fp16.load_cache(mv, cpath, &ids, true).hit, "P0.4 Auto(16) cache loaded into FP16 session!");
+        SessionConfig sc_a64 = sc_a16; sc_a64.kv_q8_threshold = 64;
+        Session s_a64; s_a64.init(mv, sc_a64);
+        s_a64.set_compute_signature(uint32_t(Backend::NeonA8), kComputeMathVersion);
+        CHECK(!s_a64.load_cache(mv, cpath, &ids, true).hit, "P0.4 Auto(16) cache loaded into Auto(64) session!");
+        std::remove(cpath.c_str());
+
+        // Non-greedy verify_staged rejection
+        SamplingParams sp_non_greedy; sp_non_greedy.greedy = false; sp_non_greedy.temperature = 0.5f;
+        bool ng_threw = false;
+        try { int32_t o[4]; eng_neon.verify_staged(s, ids.data(), 2, sp_non_greedy, o); }
+        catch (const std::exception &) { ng_threw = true; }
+        CHECK(ng_threw, "P0.4 verify_staged accepted non-greedy sampling");
+
+        // Invalid Down K-tile / row-strip rejection
+        bool down_threw = false;
+        try {
+            Engine bad_eng;
+            EngineOptions bad_opts;
+            bad_opts.down_k_tile = 384;  // not a multiple of 256!
+            bad_eng.init(mv, bad_opts);
+        } catch (const std::exception &) { down_threw = true; }
+        CHECK(down_threw, "P0.4 invalid down_k_tile=384 was not rejected");
+        std::cout << "[PASS] 6j. P0.4 LFM3KV02 policy/threshold, snapshot RNG/policy, verify & Down guards\n";
     }
 
     std::cout << "ALL_LFM3_TESTS_PASS\n";

@@ -1,0 +1,67 @@
+Base 0eabaf4 | Apple M4 | Apple Clang 17 | -O3 -fno-fast-math -ffp-contract=off | NeonA8 4T
+See docs/lfm3-v2-plan.md for the input protocol and temporary controls.
+=== QAD-Q4_0 | repository sources ===
+LFM3_INSPECT_PASS
+[PASS] 6d. History-match lookup spec (rounds=0 proposed=0 accepted=0) exact greedy match
+ALL_LFM3_TESTS_PASS
+LFM3_C_API_PASS
+batch8/steps N=256 next=37354/37354 logits_rel=0
+batch8/steps N=264 next=278/278 logits_rel=0.019373283
+future_change pos=267 observed=264 conv12_rel=0.037500522
+verify4/steps mode=fp32 start=18 top1_diff=0/64 first=-1 next=-1/-1 max_conv12_rel=0
+verify4/steps mode=fp16 start=18 top1_diff=0/64 first=-1 next=-1/-1 max_conv12_rel=0.015720876
+verify4/steps mode=global-q8/swa-fp16 start=18 top1_diff=0/64 first=-1 next=-1/-1 max_conv12_rel=0.014455039
+greedy pos=60 row=0 next=21024/1876
+greedy P=32 top1_diff=1/32
+auto48/16+32 N=48 next=229/229 logits_rel=0.016179173
+snapshot_rng_replay=0
+auto16->fp16 hit=1 exact=1 global_q8_warm/cold=1/0
+warm/cold N=49 next=27/27 logits_rel=0.020122964
+auto16->auto64 hit=1 exact=1 global_q8_warm/cold=1/0
+warm/cold N=49 next=27/27 logits_rel=0.020122964
+=== Q4_K_M | repository sources ===
+LFM3_INSPECT_PASS
+[PASS] 6d. History-match lookup spec (rounds=5 proposed=15 accepted=12) exact greedy match
+ALL_LFM3_TESTS_PASS
+LFM3_C_API_PASS
+batch8/steps N=256 next=37354/37354 logits_rel=0
+batch8/steps N=264 next=278/278 logits_rel=0.021765553
+future_change pos=267 observed=264 conv12_rel=0.032285357
+verify4/steps mode=fp32 start=18 top1_diff=0/64 first=-1 next=-1/-1 max_conv12_rel=0
+verify4/steps mode=fp16 start=18 top1_diff=0/64 first=-1 next=-1/-1 max_conv12_rel=0.016904513
+verify4/steps mode=global-q8/swa-fp16 start=18 top1_diff=1/64 first=26 next=26/1467 max_conv12_rel=0.018265307
+greedy P=32 top1_diff=0/32
+auto48/16+32 N=48 next=229/229 logits_rel=0.017163276
+snapshot_rng_replay=0
+auto16->fp16 hit=1 exact=1 global_q8_warm/cold=1/0
+warm/cold N=49 next=27/27 logits_rel=0.018914028
+auto16->auto64 hit=1 exact=1 global_q8_warm/cold=1/0
+warm/cold N=49 next=27/27 logits_rel=0.018914028
+=== QAD-Q4_0 | temporary controls only (serial SWA writes, staged KV precision, split Auto) ===
+batch8/steps N=256 next=37354/37354 logits_rel=0
+batch8/steps N=264 next=278/278 logits_rel=0
+future_change pos=267 observed=264 conv12_rel=0
+verify4/steps mode=fp32 start=18 top1_diff=0/64 first=-1 next=-1/-1 max_conv12_rel=0
+verify4/steps mode=fp16 start=18 top1_diff=0/64 first=-1 next=-1/-1 max_conv12_rel=0
+verify4/steps mode=global-q8/swa-fp16 start=18 top1_diff=0/64 first=-1 next=-1/-1 max_conv12_rel=0
+greedy P=32 top1_diff=0/32
+auto48/16+32 N=48 next=229/229 logits_rel=0
+snapshot_rng_replay=0
+auto16->fp16 hit=1 exact=1 global_q8_warm/cold=1/0
+warm/cold N=49 next=27/27 logits_rel=0.020122964
+auto16->auto64 hit=1 exact=1 global_q8_warm/cold=1/0
+warm/cold N=49 next=27/27 logits_rel=0.020122964
+=== Q4_K_M | temporary controls only (serial SWA writes, staged KV precision, split Auto) ===
+batch8/steps N=256 next=37354/37354 logits_rel=0
+batch8/steps N=264 next=278/278 logits_rel=0
+future_change pos=267 observed=264 conv12_rel=0
+verify4/steps mode=fp32 start=18 top1_diff=0/64 first=-1 next=-1/-1 max_conv12_rel=0
+verify4/steps mode=fp16 start=18 top1_diff=0/64 first=-1 next=-1/-1 max_conv12_rel=0
+verify4/steps mode=global-q8/swa-fp16 start=18 top1_diff=0/64 first=-1 next=-1/-1 max_conv12_rel=0
+greedy P=32 top1_diff=0/32
+auto48/16+32 N=48 next=229/229 logits_rel=0
+snapshot_rng_replay=0
+auto16->fp16 hit=1 exact=1 global_q8_warm/cold=1/0
+warm/cold N=49 next=27/27 logits_rel=0.018914028
+auto16->auto64 hit=1 exact=1 global_q8_warm/cold=1/0
+warm/cold N=49 next=27/27 logits_rel=0.018914028

@@ -4,7 +4,7 @@
 
 **先做 QAD-Q4_0 单会话文本引擎。** 以普通短对话热态贪心 **6 token/s** 为第一阶段目标，争取 **7 token/s**。8 token/s 是单步探索目标。10 token/s 需要用多位置验证、实际接受长度和整轮耗时证明。长上下文另测首字延迟、解码速度和峰值内存。
 
-**当前状态**　已在本机读取两个目标文件的 GGUF 头、部分权重和官方配置，抽样核对布局与分词。项目已有 Gemma、MiniCPM 两条引擎可提供部分算子。LFM3 引擎、下文的命令和构建目标均待实现，尚无 UNO Q 上的 LFM3 实测。本次没有连接板卡。
+**当前状态（v2 已完成）**　针对 [第二轮实现审查与优化路线](docs/lfm3-v2-plan.md) 的 P0.1–P0.4 状态问题（滑窗回绕防覆盖、同精度暂存 KV、Auto 精确阈值分段、`LFM3KV02` 策略/阈值校验与快照 RNG 恢复）已全部修复并在双模型主机与 UNO Q 实板验证**全零误差**（见 [host_v2_state_fixed.log](bench/results/lfm3/host_v2_state_fixed.log)、[unoq_v2_final.log](bench/results/lfm3/unoq_v2_final.log)）。通过 P2 阶段贪心词表头快分支修复、16B 对齐 `BlockA8Pair` 与纯 caller-saved 手写 AArch64 NEON 软件流水线核，UNO Q 实板 QAD 四线程已稳定突破 **7 token/s**：固定前缀 `P=128` 达 **7.26 token/s 中位 / 7.22 token/s 均值**（`137.66 / 138.42 ms`），P=39/D=128 中文持续生成达 **7.05 token/s**（不绑核）/ **7.02 token/s**（绑核），4 题未见对话合并达 **7.037 token/s**，复制题 `--spec-lookup 3` 达 **8.63 token/s**（100% 接受、逐 token 一致）。P3 实测 `M=2/3/4` 整轮验证为 `207.8 / 338.1 / 412.8 ms`（均 `> 100·M`），故保持 `--spec-lookup 0` 默认、暂缓 DSpark/DFlash2。P4 已补测 `P=2048` FP16（`6.32 tok/s`）与全局 Q8（`6.39 tok/s`，`diff=0`）。详测见 [docs/lfm3-benchmark-report.md](docs/lfm3-benchmark-report.md) 第 7 节。以下保留初版架构与交付标准。
 
 ## 1. 实施顺序与退出条件
 
@@ -18,7 +18,7 @@
 | M5　推测解码 | M=2/3/4 验证、历史匹配、DSpark 成本试验，按结果决定是否做 DFlash2 | 在普通未见题上能否超过最佳单步并接近 10 token/s |
 | M6　交付 | C API、交叉编译、自动回归、板测报告、持续测试 | 模型、构建、测试数据和回退配置能否由另一台主机复现 |
 
-**最早可做的性能决策**　M0 后先跑单层真实矩阵。如果 Q4_0 的整层平均时间高于 Q4_K_M，先确认量化核效率和两种模型的任务质量，再分配 M4 优化时间。保留两套独立基线，避免将两种量化的输出差异归因给内核。
+**阶段复核（v2）**　M0–M4 已完成并通过主机双模型与 UNO Q 实板核验（单步已超 7 tok/s 目标）；M5 已完成历史匹配、同精度暂存与真实 `M=2..4` 板测（因 `V_M > 100·M`，外部草稿暂缓）；M6 已交付 `LFM3KV02`、永久回归与 `P=2048` 实板基线，后续可按需补测 4K–32K 长文检索、15 分钟持续热态和 40 题自由生成质量表。
 
 ## 2. 固定输入与已核实的结构
 
@@ -31,7 +31,7 @@
 | [LFM3-1.7B-QAD-Q4_0.gguf](https://huggingface.co/LiquidAI/LFM3-1.7B-GGUF/blob/cd0c74c575b5c416f3011b5b4c298077f26ca8c2/LFM3-1.7B-QAD-Q4_0.gguf) | 1,049,615,680 | Q4_0 ×153、Q6_K ×1、F32 ×133 | `43a7d09a0e9cba91b63eb7052488b9564569bddfd65754d2e426465e572a7452` |
 | [LFM3-1.7B-Q4_K_M.gguf](https://huggingface.co/LiquidAI/LFM3-1.7B-GGUF/blob/cd0c74c575b5c416f3011b5b4c298077f26ca8c2/LFM3-1.7B-Q4_K_M.gguf) | 1,099,627,808 | Q4_K ×136、Q6_K ×18、F32 ×133 | `3793e1e6e2266919d6e015287221b41100175a98eddaba92e111aed3b05c93c4` |
 
-主机参考使用 [LiquidAI/LFM3-1.7B](https://huggingface.co/LiquidAI/LFM3-1.7B/tree/f72dfe953f534820b0cbbbff63b003fd2d43ced5) 修订 `f72dfe953f534820b0cbbbff63b003fd2d43ced5` 的 [config.json](https://huggingface.co/LiquidAI/LFM3-1.7B/blob/f72dfe953f534820b0cbbbff63b003fd2d43ced5/config.json)、[modeling_lfm3.py](https://huggingface.co/LiquidAI/LFM3-1.7B/blob/f72dfe953f534820b0cbbbff63b003fd2d43ced5/modeling_lfm3.py)、分词器及聊天模板。此次只获取了权重文件的部分区间。M0 获取完整文件后再校验整文件散列。模型文件和打包缓存留在仓库外。
+主机参考使用 [LiquidAI/LFM3-1.7B](https://huggingface.co/LiquidAI/LFM3-1.7B/tree/f72dfe953f534820b0cbbbff63b003fd2d43ced5) 修订 `f72dfe953f534820b0cbbbff63b003fd2d43ced5` 的 [config.json](https://huggingface.co/LiquidAI/LFM3-1.7B/blob/f72dfe953f534820b0cbbbff63b003fd2d43ced5/config.json)、[modeling_lfm3.py](https://huggingface.co/LiquidAI/LFM3-1.7B/blob/f72dfe953f534820b0cbbbff63b003fd2d43ced5/modeling_lfm3.py)、分词器及聊天模板。本轮主机已核对两份完整 GGUF 文件的 SHA-256，与表中一致。模型文件和打包缓存留在仓库外。
 
 - 读取 GGUF v3，验证 `general.architecture=lfm3`、张量数、维度乘积、块对齐、文件边界和重复名称。记录每层量化类型。`lfm3.attention.head_count_kv` 是 24 项数组，卷积层为 0，注意力层为 4。再用 `sliding_window_pattern` 区分注意力类型。
 - 两个版本均只有 `token_embd.weight`，它同时承担输入查行与最终输出头。主模型无需独立 `output.weight`。QAD 唯一的 Q6_K 张量就在这里。Q4_K_M 另有 12 个 Q6_K Down 和 5 个 Q6_K V，按文件类型分派。
@@ -95,9 +95,9 @@ GGUF 中 `rope_freqs.weight` 的前 32 个值为 1，后 32 个约为 `1e30`。�
 
 ## 4. 模块边界与可复用代码
 
-基线代码参照提交 `4445be6`。现有 MiniCPM5 v6 仍在修改共享内核，落地时重新固定具体提交和构建参数。第一轮只新增 LFM3 目标，既有两个 CLI 和 C API 的默认行为保持不变。
+本轮检查以 `0eabaf4` 为基线。LFM3 已接入共享算子和独立构建目标。后续改动共享内核时同时回归既有两个 CLI 和 C API。
 
-| 拟建路径 | 职责与复用范围 |
+| 路径 | 职责与复用范围 |
 |---|---|
 | `src/lfm3/model_view.*`、`app/lfm3_inspect.cpp` | mmap、GGUF 检查、分层张量表、类型分派和文件指纹。参考 [MiniCPM 读取器](src/minicpm5/model_view.cpp)，补充数组型元数据 |
 | `src/lfm3/text.*` | 从 [BPE 逻辑](src/minicpm5/text.cpp)复用字节映射和合并队列，独立实现 LFM 的预切分、模板、停止和流式解码 |
@@ -109,7 +109,7 @@ GGUF 中 `rope_freqs.weight` 的前 32 个值为 1，后 32 个约为 `1e30`。�
 
 **接口约定。** `prefill` 消费输入 ID，可选择只建状态。`decode_step` 消费一个已知 ID 并预测下一个。`verify` 在暂存区评估多行，`commit(n)` 发布前 n 行消费的输入和对应末态。新预测在真正被消费前不进入历史。共享 [ThreadPool](src/cpu/thread_pool.hpp)，首版 4 线程，所有热路径避免逐层分配和启动线程。解耦现有引擎特定的 `TensorView` 与底层面板，禁止将不同的 A8 结构强制转型。
 
-**计划中的构建与运行入口**如下。主机版本先提供 FP32、分层转储和分词自检。交叉编译沿用 [Makefile](Makefile) 的 Zig 0.13.0、`aarch64-linux-musl` 和 `-mcpu=cortex_a53`，禁用 fast-math 和隐式浮点收缩。移植目标不依赖 dotprod、i8mm 或 FP16 算术扩展。
+**构建与运行入口**如下。主机版本提供 FP32、分层转储和分词自检。交叉编译沿用 [Makefile](Makefile) 的 Zig 0.13.0、`aarch64-linux-musl` 和 `-mcpu=cortex_a53`，禁用 fast-math 和隐式浮点收缩。移植目标不依赖 dotprod、i8mm 或 FP16 算术扩展。
 
 ```sh
 make lfm3-host
@@ -124,27 +124,27 @@ build/host/lfm3_cli --model "$MODEL" --backend scalar-fp32 --kv fp32 --no-thinki
 
 ### 5.1 先量字节，再量时间
 
-按 [Q4Super8](src/kernels/neon/neon_kernels.hpp) 每 4×256 个权重 576 B、[Q4_K 与 Q6_K](src/kernels/neon/minicpm5_kernels.hpp) 分别 592 B 和 1104 B 折算。词表头按 Q6_K 展开成有符号字节计算，输入嵌入只查一行。MB、GB 为十进制，MiB 为二进制。
+按 [Q4Super8 与 PackedQ6_8](src/kernels/neon/q4_0_common.hpp#L49) 每 4×256 个权重 576 B 和 1096 B、[Q4_K 与 PackedQ6K8](src/kernels/neon/q4k_q6k_common.hpp#L41) 分别 592 B 和 1104 B 折算。词表头按各模型默认布局计算，输入嵌入只查一行。MB、GB 为十进制，MiB 为二进制。
 
 | 每消费一个位置 | QAD-Q4_0，MB | Q4_K_M，MB | 目标与理由 |
 |---|---:|---:|---|
-| 24 层 FFN | 637.01 | 749.08 | QAD 约 57.4%，先优化 Gate/Up 和 Down |
+| 24 层 FFN | 637.01 | 749.08 | QAD 约 57.5%，先优化 Gate/Up 和 Down |
 | 13 层短卷积的输入、输出投影 | 122.68 | 126.09 | 将三路输入做一次投影，减少同步 |
 | 11 层 Q/K/V/O 及逐头门控投影 | 65.08 | 69.51 | 四线程按实际行数分派 |
-| 共享 Q6_K 词表输出 | 282.62 | 282.62 | 每个可见输出都需要全词表预测，优先摊薄扫描 |
+| 共享 Q6_K 词表输出 | 280.58 | 282.62 | QAD 用 q6_8，Q4_K_M 用 q6k8，按每次全词表预测计 |
 | 归一化、卷积核、频率表等 F32 张量 | 1.55 | 1.55 | 对应静态大小，部分会命中缓存 |
-| **合计** | **1108.95** | **1228.86** | 尚未计入 KV、激活、工作区和线程同步 |
+| **合计** | **1106.90** | **1228.86** | 含小张量，尚未计入 KV、激活、工作区和线程同步 |
 
-[UNO Q 四核顺序读](docs/benchmark-report.md)中位为 7.454 GB/s，最高一次为 8.820 GB/s。[MiniCPM v5 连续解码](bench/results/minicpm5/unoq_v5_final.log#L12)用 213.59 ms 处理约 1.572 GB 主矩阵。以上均为参照。逻辑字节除以算子时间与物理 DRAM 带宽有差别。
+下表按 QAD 主矩阵 1,105,352,704 B 计算，排除小张量以便与 [第二轮计时](docs/lfm3-v2-plan.md)对照。[同批 UNO Q 四核顺序读](bench/results/lfm3/unoq_microbench_qad_initial.log#L1)中位为 7.077 GB/s，峰值为 8.563 GB/s。逻辑字节除以算子时间与物理 DRAM 带宽有差别。
 
 | QAD 单步目标 | 每步上限 | 所需逻辑吞吐 | 判断 |
 |---|---:|---:|---|
-| 6 tok/s | 166.67 ms | 6.65 GB/s | 第一阶段优先达成 |
-| 7 tok/s | 142.86 ms | 7.76 GB/s | 需要接近板上较快的流式内核 |
-| 8 tok/s | 125.00 ms | 8.87 GB/s | 已接近或超过已有顺序读高值，需验证真实瓶颈 |
-| 10 tok/s | 100.00 ms | 11.09 GB/s | 重点改为一次扫描提交多个有效输出 |
+| 6 tok/s | 166.67 ms | 6.63 GB/s | 第一阶段优先达成 |
+| 7 tok/s | 142.86 ms | 7.74 GB/s | 需要接近板上较快的流式内核 |
+| 8 tok/s | 125.00 ms | 8.84 GB/s | 已接近或超过已有顺序读高值，需验证真实瓶颈 |
+| 10 tok/s | 100.00 ms | 11.05 GB/s | 重点改为一次扫描提交多个有效输出 |
 
-**为什么不能直接承诺 7 tok/s。** [Gemma v3 热态](bench/results/v3_ffn_unoq.log#L215)处理约 875.9 MB Q4_0 FFN 用时 162.39 ms。如果按该效率，LFM3 FFN 约需 118 ms。[MiniCPM v5](bench/results/minicpm5/unoq_v5_final.log#L15) 的 Q6_K 头按词表行数缩放约为 31.1 ms。两项就接近 149 ms，6 tok/s 仅余约 18 ms 给另外 188 MB 投影和所有其他工作。初版低于 6 属合理风险。
+**7 tok/s 的差距**　已有 P=39、D=128 样本的 158.12 ms 中，FFN 占 92.57 ms，卷积和注意力投影共 30.31 ms，词表头 31.45 ms。若仅靠 FFN，需要降低其耗时 16.5%。先验证主矩阵内核的整步收益。
 
 建议用下表分配短对话优化时间。各分项是需要达到的上限，非实测。嵌入、激活、归一化、卷积本体、注意力核心、取样及未包含在阶段计时中的等待合并归为其他，避免重复计时。
 

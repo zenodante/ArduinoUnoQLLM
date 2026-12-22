@@ -35,6 +35,7 @@ struct TopCandidate {
 
 // --- Basic NEON primitives (reusing Gemma 4 & MiniCPM5 implementations) ---
 void quantize_a8(const float *x, BlockA8 *out, size_t k);
+void quantize_a8_pair(const float *x, BlockA8Pair *out, size_t k);
 void quantize_a8k(const float *x, BlockA8K *out, int n);
 void quantize_a8k2(const float *x, BlockA8K2 *out, int n);
 void quantize_a8k_both(const float *x, BlockA8K *out_a8, BlockA8K2 *out_a82, int n);
@@ -69,6 +70,7 @@ void extract_embed_q6k6(const PackedQ6K6 *panels, int cols, int32_t token_id, fl
 
 // --- Q4_0 NEON matvecs (reusing Gemma 4 kernels, extended to M=1..4 & prefill batch) ---
 void matvec_q4_super8_m1(const PackedQ4Super8 *W, int rows, int cols, const BlockA8 *x, float *y, ThreadPool &pool);
+void matvec_q4_super8_pair_m1(const PackedQ4Super8 *W, int rows, int cols, const BlockA8Pair *x, float *y, ThreadPool &pool);
 void matvec_q4_super8_m2(const PackedQ4Super8 *W, int rows, int cols,
                          const BlockA8 *x0, const BlockA8 *x1, float *y0, float *y1, ThreadPool &pool);
 void matvec_q4_super8_m3(const PackedQ4Super8 *W, int rows, int cols,
@@ -85,6 +87,10 @@ void matvec_qkvg_q4_super8_m1(const PackedQ4Super8 *Wq, const PackedQ4Super8 *Wk
                               const PackedQ4Super8 *Wv, const PackedQ4Super8 *Wg,
                               int cols, const BlockA8 *x,
                               float *yq, float *yk, float *yv, float *yg, ThreadPool &pool);
+void matvec_qkvg_q4_super8_pair_m1(const PackedQ4Super8 *Wq, const PackedQ4Super8 *Wk,
+                                   const PackedQ4Super8 *Wv, const PackedQ4Super8 *Wg,
+                                   int cols, const BlockA8Pair *x,
+                                   float *yq, float *yk, float *yv, float *yg, ThreadPool &pool);
 void matvec_qkvg_q4_super8_batch(const PackedQ4Super8 *Wq, const PackedQ4Super8 *Wk,
                                  const PackedQ4Super8 *Wv, const PackedQ4Super8 *Wg,
                                  int cols, int B, const BlockA8 *const *xs,
@@ -94,6 +100,8 @@ void matvec_qkvg_q4_super8_batch(const PackedQ4Super8 *Wq, const PackedQ4Super8 
 // Fused Gate+Up (PackedQ4Super8) + SiLU + inline BlockA8 quant (M=1..4 & prefill batch)
 void ffn_gate_up_silu_super8_m1(const PackedQ4Super8 *W_gu, int ffn_dim, int cols,
                                 const BlockA8 *x, BlockA8 *y_a8, ThreadPool &pool);
+void ffn_gate_up_silu_super8_pair_m1(const PackedQ4Super8 *W_gu, int ffn_dim, int cols,
+                                     const BlockA8Pair *x, BlockA8Pair *y_a8p, ThreadPool &pool);
 void ffn_gate_up_silu_super8_m2(const PackedQ4Super8 *W_gu, int ffn_dim, int cols,
                                 const BlockA8 *x0, const BlockA8 *x1,
                                 BlockA8 *y0_a8, BlockA8 *y1_a8, ThreadPool &pool);
@@ -109,6 +117,8 @@ void ffn_gate_up_silu_super8_prefill_batch(const PackedQ4Super8 *W_gu, int ffn_d
 // K-tiled Down projection for PackedQ4Super8 (M=1..4 & prefill batch)
 void ffn_down_ktiled_super8_m1(const PackedQ4Super8 *W, int rows, int cols, int row_strip, int k_tile,
                                const BlockA8 *x, float *y, ThreadPool &pool);
+void ffn_down_ktiled_super8_pair_m1(const PackedQ4Super8 *W, int rows, int cols, int row_strip, int k_tile,
+                                    const BlockA8Pair *x, float *y, ThreadPool &pool);
 void ffn_down_ktiled_super8_m2(const PackedQ4Super8 *W, int rows, int cols, int row_strip, int k_tile,
                                const BlockA8 *x0, const BlockA8 *x1, float *y0, float *y1, ThreadPool &pool);
 void ffn_down_ktiled_super8_m3(const PackedQ4Super8 *W, int rows, int cols, int row_strip, int k_tile,
@@ -182,6 +192,10 @@ void shortconv_fused_q4_super8_m1(const PackedQ4Super8 *W_bcx_interleaved,
                                   const float *conv_w_t, const float *h_ptrs[6],
                                   const BlockA8 *u_a8, float *a_out, BlockA8 *out_a8,
                                   ThreadPool &pool);
+void shortconv_fused_q4_super8_pair_m1(const PackedQ4Super8 *W_bcx_interleaved,
+                                       const float *conv_w_t, const float *h_ptrs[6],
+                                       const BlockA8Pair *u_a8p, float *a_out, BlockA8Pair *out_a8p,
+                                       ThreadPool &pool);
 
 // --- LFM3-specific NEON GQA-4 Attention (Global paged + Sliding 256-ring + per-head sigmoid gate) ---
 void gqa4_attention_single(const Session &sess, bool is_sliding, int type_idx, int abs_pos,

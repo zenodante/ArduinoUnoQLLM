@@ -11,7 +11,7 @@
 
 namespace lfm3 {
 
-constexpr uint32_t kComputeMathVersion = 1;
+constexpr uint32_t kComputeMathVersion = 2;
 constexpr int kKvPageSize = 256;
 constexpr int kMaxVerifyM = 4;
 
@@ -78,6 +78,8 @@ struct GlobalKvPage {
 // Immutable in-memory snapshot for safe arbitrary-position forking (LFM3_PLAN.md 6.3).
 // Shares committed full global KV pages via shared_ptr (copy-on-write on partial tail page).
 struct SessionSnapshot {
+    uint64_t model_fingerprint = 0;
+    uint64_t template_hash = 0;
     int pos = 0;
     std::vector<int32_t> tokens;
     int32_t last_greedy_id = -1;
@@ -85,7 +87,9 @@ struct SessionSnapshot {
     uint32_t compute_backend_id = 0;
     uint32_t compute_math_version = kComputeMathVersion;
     KvPrecision kv_precision = KvPrecision::Auto;
+    int kv_q8_threshold = 2048;
     bool global_is_q8 = false;
+    std::mt19937_64 rng{42};
 
     // Full copy of bounded ShortConv history (638 KB)
     std::array<std::vector<float>, kNumConvLayers> conv_hist;
@@ -162,14 +166,37 @@ public:
     void write_global_kv_staged(int fi, int m, const float *k512, const float *v512);
     const float *read_global_k_f32(int fi, int abs_pos, float *tmp512, bool allow_staged) const;
     const float *read_global_v_f32(int fi, int abs_pos, float *tmp512, bool allow_staged) const;
+    PagePrec active_global_prec() const {
+        if (cfg_.kv_precision == KvPrecision::FP32) return PagePrec::FP32;
+        return global_is_q8_ ? PagePrec::Q8_0 : PagePrec::FP16;
+    }
+    PagePrec staged_global_prec() const { return staged_global_prec_; }
     const GlobalKvPage *global_page(int fi, int page_idx) const {
         return global_pages_[size_t(fi)][size_t(page_idx)].get();
     }
-    const float *global_k_staged_ptr(int fi, int m) const {
-        return global_k_stage_[size_t(fi)].data() + size_t(m) * (kNumKvHeads * kHeadDim);
+    const float *global_k_staged_f32_ptr(int fi, int m) const {
+        return global_k_stage_f32_[size_t(fi)].data() + size_t(m) * (kNumKvHeads * kHeadDim);
     }
-    const float *global_v_staged_ptr(int fi, int m) const {
-        return global_v_stage_[size_t(fi)].data() + size_t(m) * (kNumKvHeads * kHeadDim);
+    const float *global_v_staged_f32_ptr(int fi, int m) const {
+        return global_v_stage_f32_[size_t(fi)].data() + size_t(m) * (kNumKvHeads * kHeadDim);
+    }
+    const uint16_t *global_k_staged_fp16_ptr(int fi, int m) const {
+        return global_k_stage_f16_[size_t(fi)].data() + size_t(m) * (kNumKvHeads * kHeadDim);
+    }
+    const uint16_t *global_v_staged_fp16_ptr(int fi, int m) const {
+        return global_v_stage_f16_[size_t(fi)].data() + size_t(m) * (kNumKvHeads * kHeadDim);
+    }
+    const int8_t *global_k_staged_q8_ptr(int fi, int m) const {
+        return global_k_stage_q8_[size_t(fi)].data() + size_t(m) * (kNumKvHeads * kHeadDim);
+    }
+    const float *global_k_staged_q8_scale_ptr(int fi, int m) const {
+        return global_k_stage_q8_s_[size_t(fi)].data() + size_t(m) * 16;
+    }
+    const int8_t *global_v_staged_q8_ptr(int fi, int m) const {
+        return global_v_stage_q8_[size_t(fi)].data() + size_t(m) * (kNumKvHeads * kHeadDim);
+    }
+    const float *global_v_staged_q8_scale_ptr(int fi, int m) const {
+        return global_v_stage_q8_s_[size_t(fi)].data() + size_t(m) * 16;
     }
 
     // --- Sliding Attention KV access (si in 0..4) ---
@@ -181,11 +208,17 @@ public:
     const uint16_t *swa_v_fp16_ptr(int si, int abs_pos, int kvh) const;
     const float *swa_k_fp32_ptr(int si, int abs_pos, int kvh) const;
     const float *swa_v_fp32_ptr(int si, int abs_pos, int kvh) const;
-    const float *swa_k_staged_ptr(int si, int m) const {
-        return swa_k_stage_[size_t(si)].data() + size_t(m) * (kNumKvHeads * kHeadDim);
+    const float *swa_k_staged_f32_ptr(int si, int m) const {
+        return swa_k_stage_f32_[size_t(si)].data() + size_t(m) * (kNumKvHeads * kHeadDim);
     }
-    const float *swa_v_staged_ptr(int si, int m) const {
-        return swa_v_stage_[size_t(si)].data() + size_t(m) * (kNumKvHeads * kHeadDim);
+    const float *swa_v_staged_f32_ptr(int si, int m) const {
+        return swa_v_stage_f32_[size_t(si)].data() + size_t(m) * (kNumKvHeads * kHeadDim);
+    }
+    const uint16_t *swa_k_staged_fp16_ptr(int si, int m) const {
+        return swa_k_stage_f16_[size_t(si)].data() + size_t(m) * (kNumKvHeads * kHeadDim);
+    }
+    const uint16_t *swa_v_staged_fp16_ptr(int si, int m) const {
+        return swa_v_stage_f16_[size_t(si)].data() + size_t(m) * (kNumKvHeads * kHeadDim);
     }
 
     // --- Dual RoPE tables (absolute position t, supports up to 262143) ---
@@ -228,6 +261,8 @@ public:
 
 private:
     SessionConfig cfg_{};
+    uint64_t model_fingerprint_ = 0;
+    uint64_t template_hash_ = 0;
     int pos_ = 0;
     bool global_is_q8_ = false;
     PagePrec swa_prec_ = PagePrec::FP16;
@@ -240,24 +275,33 @@ private:
 
     // Staging state for multi-token verify
     int staged_m_ = 0;
+    PagePrec staged_global_prec_ = PagePrec::FP16;
     std::array<int32_t, kMaxVerifyM> staged_tokens_{};
 
     // 1) ShortConv state: 13 layers x 6 slots x 2048 floats
     std::array<std::vector<float>, kNumConvLayers> conv_hist_{};
     std::array<std::vector<float>, kNumConvLayers> conv_stage_{};  // [4 * 2048]
 
-    // 2) Global Attention KV: 6 layers x paged vector of GlobalKvPage
+    // 2) Global Attention KV: 6 layers x paged vector of GlobalKvPage + precision-matched staging
     std::array<std::vector<std::shared_ptr<GlobalKvPage>>, kNumFullAttnLayers> global_pages_{};
-    std::array<std::vector<float>, kNumFullAttnLayers> global_k_stage_{};  // [4 * 512]
-    std::array<std::vector<float>, kNumFullAttnLayers> global_v_stage_{};  // [4 * 512]
+    std::array<std::vector<float>, kNumFullAttnLayers> global_k_stage_f32_{};     // [4 * 512]
+    std::array<std::vector<float>, kNumFullAttnLayers> global_v_stage_f32_{};     // [4 * 512]
+    std::array<std::vector<uint16_t>, kNumFullAttnLayers> global_k_stage_f16_{};  // [4 * 512]
+    std::array<std::vector<uint16_t>, kNumFullAttnLayers> global_v_stage_f16_{};  // [4 * 512]
+    std::array<std::vector<int8_t>, kNumFullAttnLayers> global_k_stage_q8_{};     // [4 * 512]
+    std::array<std::vector<float>, kNumFullAttnLayers> global_k_stage_q8_s_{};    // [4 * 16]
+    std::array<std::vector<int8_t>, kNumFullAttnLayers> global_v_stage_q8_{};     // [4 * 512]
+    std::array<std::vector<float>, kNumFullAttnLayers> global_v_stage_q8_s_{};    // [4 * 16]
 
-    // 3) Sliding Attention KV: 5 layers x 256-slot ring buffer
+    // 3) Sliding Attention KV: 5 layers x 256-slot ring buffer + precision-matched staging
     std::array<std::vector<uint16_t>, kNumSlidingAttnLayers> swa_k16_{};
     std::array<std::vector<uint16_t>, kNumSlidingAttnLayers> swa_v16_{};
     std::array<std::vector<float>, kNumSlidingAttnLayers> swa_k32_{};
     std::array<std::vector<float>, kNumSlidingAttnLayers> swa_v32_{};
-    std::array<std::vector<float>, kNumSlidingAttnLayers> swa_k_stage_{};  // [4 * 512]
-    std::array<std::vector<float>, kNumSlidingAttnLayers> swa_v_stage_{};  // [4 * 512]
+    std::array<std::vector<float>, kNumSlidingAttnLayers> swa_k_stage_f32_{};     // [4 * 512]
+    std::array<std::vector<float>, kNumSlidingAttnLayers> swa_v_stage_f32_{};     // [4 * 512]
+    std::array<std::vector<uint16_t>, kNumSlidingAttnLayers> swa_k_stage_f16_{};  // [4 * 512]
+    std::array<std::vector<uint16_t>, kNumSlidingAttnLayers> swa_v_stage_f16_{};  // [4 * 512]
 
     // 4) Dual RoPE tables
     int rope_table_len_ = 0;

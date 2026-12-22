@@ -1,0 +1,83 @@
+=== BOARD INFO ===
+Linux uno 7.2.11-arduino1+ #1 SMP PREEMPT Mon Nov  9 09:44:30 UTC 2026 aarch64 GNU/Linux
+1804800
+38000
+38300
+37700
+39600
+               total        used        free      shared  buff/cache   available
+Mem:            3667         370        1006          34        2366        3297
+Swap:           1833         134        1699
+=== 1. UNO Q P0 STATE CHECK (FINAL BINARY) ===
+batch8/steps N=256 next=37354/37354 logits_rel=0
+batch8/steps N=264 next=278/278 logits_rel=0
+future_change pos=267 observed=264 conv12_rel=0
+verify4/steps mode=fp32 start=18 top1_diff=0/64 first=-1 next=-1/-1 max_conv12_rel=0
+verify4/steps mode=fp16 start=18 top1_diff=0/64 first=-1 next=-1/-1 max_conv12_rel=0
+verify4/steps mode=global-q8/swa-fp16 start=18 top1_diff=0/64 first=-1 next=-1/-1 max_conv12_rel=0
+greedy P=32 top1_diff=0/32
+auto48/16+32 N=48 next=229/229 logits_rel=0
+snapshot_rng_replay=1
+auto16->fp16 hit=0 exact=0 global_q8_warm/cold=0/0
+auto16->auto64 hit=0 exact=0 global_q8_warm/cold=0/0
+=== 2. UNO Q SUSTAINED 128-TOK CHINESE DECODE (4T UNPINNED) ===
+嵌入式人工智能与边缘计算是现代智能设备的核心技术组合。它们的结合解决了传统云端处理的延迟和带宽瓶颈问题。
+
+**要点一：实时性与低功耗**  
+嵌入式AI模型（如轻量化神经网络）直接在设备端运行，实现毫秒级响应，适合自动驾驶、工业传感器等对实时性的需求。相比云端，边缘节点的功耗更低，延长了设备寿命。
+
+**要点二：数据本地化与隐私保护
+=== 3. UNO Q SUSTAINED 128-TOK CHINESE DECODE (4T PINNED) ===
+嵌入式人工智能与边缘计算是现代智能设备的核心技术组合。它们的结合解决了传统云端处理的延迟和带宽瓶颈问题。
+
+**要点一：实时性与低功耗**  
+嵌入式AI模型（如轻量化神经网络）直接在设备端运行，实现毫秒级响应，适合自动驾驶、工业传感器等对实时性的需求。相比云端，边缘节点的功耗更低，延长了设备寿命。
+
+**要点二：数据本地化与隐私保护
+=== 4. UNO Q 4-PROMPT UNSEEN CHAT SUITE (4T UNPINNED, MAX 64) ===
+--- 4a. ZH ---
+三点中文说明 SPI 和 I2C 总线在嵌入式系统中的核心区别：
+
+1. **通信方式与数据传输**  
+   - **SPI（Serial Peripheral Interface）**：采用串行通信，数据通过单根数据线（SDA）和时钟线
+--- 4b. EN ---
+A ring buffer stores incoming UART bytes in a fixed-size circular memory area, preventing data loss when the interrupt rate exceeds the buffer’s fill speed. It allows the interrupt handler to safely copy data into the buffer without overwriting unread bytes or causing overflow. The buffer also enables the main program to read data at a
+--- 4c. C CODE ---
+Here is a concise C function that computes an 8-bit CRC using the polynomial `0x07` (which corresponds to the CRC-8 polynomial `0x07` or `0b00000111`). This implementation uses the standard polynomial division method for CRC.
+
+```c
+#include <stdint.h>
+
+uint
+--- 4d. JSON ---
+```json
+{
+  "name": "Temperature Sensor",
+  "bus": "1-5-6",
+  "unit": "Celsius",
+  "min_c": -20,
+  "max_c": 60
+}
+```
+=== 5. UNO Q COPY TASK (M=1 vs LOOKUP k=3, 4T UNPINNED) ===
+--- 5a. M=1 ---
+1. Initialize GPIO pins and serial debug console at 115200 baud.
+2. Mount the read-only packed weight file and verify SHA-256 checksum.
+3. Configure four Cortex-A53 worker threads with fixed chunk prefill.
+4. Stream UTF-8 output tokens and report sustained decode latency.
+--- 5b. LOOKUP k=3 ---
+1. Initialize GPIO pins and serial debug console at 115200 baud.
+2. Mount the read-only packed weight file and verify SHA-256 checksum.
+3. Configure four Cortex-A53 worker threads with fixed chunk prefill.
+4. Stream UTF-8 output tokens and report sustained decode latency.
+=== 6. UNO Q P=2048 LONG CONTEXT (FINAL BINARY) ===
+P2048_DONE
+=== BOARD THERMAL/MEM AFTER ===
+1305600
+56900
+56900
+55300
+58800
+               total        used        free      shared  buff/cache   available
+Mem:            3667         343        1134          34        2265        3324
+Swap:           1833         137        1696

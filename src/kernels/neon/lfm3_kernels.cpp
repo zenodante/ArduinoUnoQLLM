@@ -208,6 +208,9 @@ static inline void scale_128(float *o, float s) {
 void quantize_a8(const float *x, BlockA8 *out, size_t k) {
     ::quant::neon::quantize_a8_neon(x, out, k);
 }
+void quantize_a8_pair(const float *x, BlockA8Pair *out, size_t k) {
+    ::quant::neon::quantize_a8_pair_neon(x, out, k);
+}
 void quantize_a8k(const float *x, BlockA8K *out, int n) {
     ::quant::neon::quantize_a8k_neon(x, out, n);
 }
@@ -373,6 +376,20 @@ void matvec_q4_super8_m1(const PackedQ4Super8 *W, int rows, int cols, const Bloc
     matvec_q4_super8_impl<1>(W, rows, cols, xs, ys, pool);
 }
 
+void matvec_q4_super8_pair_m1(const PackedQ4Super8 *W, int rows, int cols, const BlockA8Pair *x, float *y, ThreadPool &pool) {
+    const int n_sp = cols / 256;
+    const int groups = rows / 4;
+    pool.parallel_for([&](int tid, int nt) {
+        const int g0 = groups * tid / nt;
+        const int g1 = groups * (tid + 1) / nt;
+        for (int g = g0; g < g1; ++g) {
+            float32x4_t acc = vdupq_n_f32(0.0f);
+            ::quant::neon::kernel_q4_super8_accum_pair_m1(&W[size_t(g) * size_t(n_sp)], n_sp, x, acc);
+            vst1q_f32(y + g * 4, acc);
+        }
+    });
+}
+
 void matvec_q4_super8_m1_pf(const PackedQ4Super8 *W, int rows, int cols, const BlockA8 *x, float *y,
                             int prefetch_panels, ThreadPool &pool) {
     const BlockA8 *xs[1] = {x};
@@ -473,6 +490,42 @@ void matvec_qkvg_q4_super8_m1(const PackedQ4Super8 *Wq, const PackedQ4Super8 *Wk
     });
 }
 
+void matvec_qkvg_q4_super8_pair_m1(const PackedQ4Super8 *Wq, const PackedQ4Super8 *Wk,
+                                   const PackedQ4Super8 *Wv, const PackedQ4Super8 *Wg,
+                                   int cols, const BlockA8Pair *x,
+                                   float *yq, float *yk, float *yv, float *yg, ThreadPool &pool) {
+    const int n_sp = cols / 256;
+    const int gQ = (kNumQHeads * kHeadDim) / 4;
+    const int gK = (kNumKvHeads * kHeadDim) / 4;
+    const int gV = (kNumKvHeads * kHeadDim) / 4;
+    const int gG = kNumQHeads / 4;
+    const int g_total = gQ + gK + gV + gG;
+
+    pool.parallel_for([&](int tid, int nt) {
+        const int g0 = g_total * tid / nt;
+        const int g1 = g_total * (tid + 1) / nt;
+        for (int g = g0; g < g1; ++g) {
+            float32x4_t acc = vdupq_n_f32(0.0f);
+            if (g < gQ) {
+                ::quant::neon::kernel_q4_super8_accum_pair_m1(&Wq[size_t(g) * size_t(n_sp)], n_sp, x, acc);
+                vst1q_f32(yq + g * 4, acc);
+            } else if (g < gQ + gK) {
+                const int lg = g - gQ;
+                ::quant::neon::kernel_q4_super8_accum_pair_m1(&Wk[size_t(lg) * size_t(n_sp)], n_sp, x, acc);
+                vst1q_f32(yk + lg * 4, acc);
+            } else if (g < gQ + gK + gV) {
+                const int lg = g - gQ - gK;
+                ::quant::neon::kernel_q4_super8_accum_pair_m1(&Wv[size_t(lg) * size_t(n_sp)], n_sp, x, acc);
+                vst1q_f32(yv + lg * 4, acc);
+            } else {
+                const int lg = g - gQ - gK - gV;
+                ::quant::neon::kernel_q4_super8_accum_pair_m1(&Wg[size_t(lg) * size_t(n_sp)], n_sp, x, acc);
+                vst1q_f32(yg + lg * 4, acc);
+            }
+        }
+    });
+}
+
 void matvec_qkvg_q4_super8_batch(const PackedQ4Super8 *Wq, const PackedQ4Super8 *Wk,
                                  const PackedQ4Super8 *Wv, const PackedQ4Super8 *Wg,
                                  int cols, int B, const BlockA8 *const *xs,
@@ -559,6 +612,29 @@ void ffn_gate_up_silu_super8_m1(const PackedQ4Super8 *W_gu, int ffn_dim, int col
     ffn_gate_up_silu_super8_impl<1>(W_gu, ffn_dim, cols, xs, ys, pool);
 }
 
+void ffn_gate_up_silu_super8_pair_m1(const PackedQ4Super8 *W_gu, int ffn_dim, int cols,
+                                     const BlockA8Pair *x, BlockA8Pair *y_a8p, ThreadPool &pool) {
+    const int n_sp = cols / 256;
+    const int np_out = ffn_dim / 64;
+    pool.parallel_for([&](int tid, int nt) {
+        const int p0 = np_out * tid / nt;
+        const int p1 = np_out * (tid + 1) / nt;
+        alignas(16) float act[64];
+        for (int op = p0; op < p1; ++op) {
+            const int g_base = op * 16;
+            for (int t = 0; t < 16; ++t) {
+                const PackedQ4Super8 *tile = &W_gu[size_t((g_base + t) * 2) * size_t(n_sp)];
+                float32x4_t og = vdupq_n_f32(0.0f);
+                float32x4_t ou = vdupq_n_f32(0.0f);
+                ::quant::neon::kernel_q4_super8_accum_pair_m1(tile, n_sp, x, og);
+                ::quant::neon::kernel_q4_super8_accum_pair_m1(tile + n_sp, n_sp, x, ou);
+                vst1q_f32(act + t * 4, ::quant::neon::neon_silu_mul(og, ou));
+            }
+            ::quant::neon::quantize_a8_pair_neon(act, &y_a8p[op], 64);
+        }
+    });
+}
+
 void ffn_gate_up_silu_super8_m2(const PackedQ4Super8 *W_gu, int ffn_dim, int cols,
                                 const BlockA8 *x0, const BlockA8 *x1,
                                 BlockA8 *y0_a8, BlockA8 *y1_a8, ThreadPool &pool) {
@@ -597,23 +673,35 @@ void ffn_gate_up_silu_super8_prefill_batch(const PackedQ4Super8 *W_gu, int ffn_d
             const int g_base = ob * 8;
             for (int t = 0; t < 8; ++t) {
                 const PackedQ4Super8 *tile = &W_gu[size_t((g_base + t) * 2) * size_t(n_sp)];
+                float32x4_t og_all[16];
+                // L1-hot order: finish all B positions on gate strip (4.6 KiB) before loading up strip!
                 int b = 0;
                 for (; b + 2 <= B; b += 2) {
                     const BlockA8 *xp[2] = {xs[b], xs[b + 1]};
                     float32x4_t og[2] = {vdupq_n_f32(0.0f), vdupq_n_f32(0.0f)};
-                    float32x4_t ou[2] = {vdupq_n_f32(0.0f), vdupq_n_f32(0.0f)};
                     ::quant::neon::kernel_q4_super8_accum<2>(tile, n_sp, xp, og);
-                    ::quant::neon::kernel_q4_super8_accum<2>(tile + n_sp, n_sp, xp, ou);
-                    vst1q_f32(act[b] + t * 4, ::quant::neon::neon_silu_mul(og[0], ou[0]));
-                    vst1q_f32(act[b + 1] + t * 4, ::quant::neon::neon_silu_mul(og[1], ou[1]));
+                    og_all[b] = og[0];
+                    og_all[b + 1] = og[1];
                 }
                 if (b < B) {
                     const BlockA8 *xp[1] = {xs[b]};
                     float32x4_t og[1] = {vdupq_n_f32(0.0f)};
-                    float32x4_t ou[1] = {vdupq_n_f32(0.0f)};
                     ::quant::neon::kernel_q4_super8_accum<1>(tile, n_sp, xp, og);
+                    og_all[b] = og[0];
+                }
+                b = 0;
+                for (; b + 2 <= B; b += 2) {
+                    const BlockA8 *xp[2] = {xs[b], xs[b + 1]};
+                    float32x4_t ou[2] = {vdupq_n_f32(0.0f), vdupq_n_f32(0.0f)};
+                    ::quant::neon::kernel_q4_super8_accum<2>(tile + n_sp, n_sp, xp, ou);
+                    vst1q_f32(act[b] + t * 4, ::quant::neon::neon_silu_mul(og_all[b], ou[0]));
+                    vst1q_f32(act[b + 1] + t * 4, ::quant::neon::neon_silu_mul(og_all[b + 1], ou[1]));
+                }
+                if (b < B) {
+                    const BlockA8 *xp[1] = {xs[b]};
+                    float32x4_t ou[1] = {vdupq_n_f32(0.0f)};
                     ::quant::neon::kernel_q4_super8_accum<1>(tile + n_sp, n_sp, xp, ou);
-                    vst1q_f32(act[b] + t * 4, ::quant::neon::neon_silu_mul(og[0], ou[0]));
+                    vst1q_f32(act[b] + t * 4, ::quant::neon::neon_silu_mul(og_all[b], ou[0]));
                 }
             }
             for (int b = 0; b < B; ++b) {
@@ -667,6 +755,34 @@ void ffn_down_ktiled_super8_m1(const PackedQ4Super8 *W, int rows, int cols, int 
     const BlockA8 *xs[1] = {x};
     float *ys[1] = {y};
     ffn_down_ktiled_super8_impl<1>(W, rows, cols, row_strip, k_tile, xs, ys, pool);
+}
+
+void ffn_down_ktiled_super8_pair_m1(const PackedQ4Super8 *panels, int rows, int cols, int row_strip, int k_tile,
+                                    const BlockA8Pair *x, float *y, ThreadPool &pool) {
+    const int n_strips = rows / row_strip;
+    const int G = row_strip / 4;  // <= 16
+    const int n_ktiles = cols / k_tile;
+    const int SP = k_tile / 256;
+    const int PAIR_PER_KT = k_tile / 64;
+
+    pool.parallel_for([&](int tid, int nt) {
+        const int s0 = n_strips * tid / nt;
+        const int s1 = n_strips * (tid + 1) / nt;
+        for (int strip = s0; strip < s1; ++strip) {
+            alignas(64) float32x4_t acc[16];
+            for (int g = 0; g < G; ++g) acc[g] = vdupq_n_f32(0.0f);
+            const PackedQ4Super8 *p = &panels[size_t(strip) * size_t(n_ktiles) * size_t(G) * size_t(SP)];
+            for (int kt = 0; kt < n_ktiles; ++kt) {
+                const BlockA8Pair *xk = x + size_t(kt) * size_t(PAIR_PER_KT);
+                for (int g = 0; g < G; ++g) {
+                    ::quant::neon::kernel_q4_super8_accum_pair_m1(p, SP, xk, acc[g]);
+                    p += SP;
+                }
+            }
+            const int row_base = strip * row_strip;
+            for (int g = 0; g < G; ++g) vst1q_f32(y + row_base + g * 4, acc[g]);
+        }
+    });
 }
 
 void ffn_down_ktiled_super8_m2(const PackedQ4Super8 *W, int rows, int cols, int row_strip, int k_tile,
@@ -1060,7 +1176,7 @@ static int32_t lm_head_generic_m1(int vocab, bool greedy, int top_k,
         auto &ltop = locals[size_t(tid)].top;
         if (!greedy) ltop.reserve(size_t(top_k) + 1);
 
-        if (greedy && rep_penalty == 1.0f && !full_logits) {
+        if (greedy && !full_logits && (!seen_bitset || rep_penalty == 1.0f)) {
             for (int g = g0; g < g1; ++g) {
                 float vals[4];
                 eval4(g, vals);
@@ -1405,6 +1521,55 @@ void shortconv_fused_q4_super8_m1(const PackedQ4Super8 *W_bcx_interleaved,
     });
 }
 
+void shortconv_fused_q4_super8_pair_m1(const PackedQ4Super8 *W_bcx_interleaved,
+                                       const float *conv_w_t, const float *h_ptrs[6],
+                                       const BlockA8Pair *u_a8p, float *a_out, BlockA8Pair *out_a8p,
+                                       ThreadPool &pool) {
+    const int n_sp = kHiddenSize / 256;  // 8
+    const int np_out = kHiddenSize / 64; // 32
+    const bool full_hist = (h_ptrs[0] && h_ptrs[1] && h_ptrs[2] && h_ptrs[3] && h_ptrs[4] && h_ptrs[5]);
+
+    pool.parallel_for([&](int tid, int nt) {
+        const int p0 = np_out * tid / nt;
+        const int p1 = np_out * (tid + 1) / nt;
+        alignas(16) float y64[64];
+        for (int op = p0; op < p1; ++op) {
+            for (int t = 0; t < 16; ++t) {
+                const int c = op * 64 + t * 4;
+                const size_t tile_idx = size_t(op * 16 + t) * 3 * size_t(n_sp);
+                float32x4_t vb = vdupq_n_f32(0.0f);
+                float32x4_t vc = vdupq_n_f32(0.0f);
+                float32x4_t vx = vdupq_n_f32(0.0f);
+                ::quant::neon::kernel_q4_super8_accum_pair_m1(&W_bcx_interleaved[tile_idx + 0 * n_sp], n_sp, u_a8p, vb);
+                ::quant::neon::kernel_q4_super8_accum_pair_m1(&W_bcx_interleaved[tile_idx + 1 * n_sp], n_sp, u_a8p, vc);
+                ::quant::neon::kernel_q4_super8_accum_pair_m1(&W_bcx_interleaved[tile_idx + 2 * n_sp], n_sp, u_a8p, vx);
+
+                float32x4_t va = vmulq_f32(vb, vx);
+                vst1q_f32(a_out + c, va);
+                float32x4_t vs;
+                if (full_hist) {
+                    vs = vmulq_f32(vld1q_f32(conv_w_t + 0 * kHiddenSize + c), vld1q_f32(h_ptrs[0] + c));
+                    vs = vfmaq_f32(vs, vld1q_f32(conv_w_t + 1 * kHiddenSize + c), vld1q_f32(h_ptrs[1] + c));
+                    vs = vfmaq_f32(vs, vld1q_f32(conv_w_t + 2 * kHiddenSize + c), vld1q_f32(h_ptrs[2] + c));
+                    vs = vfmaq_f32(vs, vld1q_f32(conv_w_t + 3 * kHiddenSize + c), vld1q_f32(h_ptrs[3] + c));
+                    vs = vfmaq_f32(vs, vld1q_f32(conv_w_t + 4 * kHiddenSize + c), vld1q_f32(h_ptrs[4] + c));
+                    vs = vfmaq_f32(vs, vld1q_f32(conv_w_t + 5 * kHiddenSize + c), vld1q_f32(h_ptrs[5] + c));
+                    vs = vfmaq_f32(vs, vld1q_f32(conv_w_t + 6 * kHiddenSize + c), va);
+                } else {
+                    vs = vmulq_f32(vld1q_f32(conv_w_t + 6 * kHiddenSize + c), va);
+                    for (int j = 0; j < 6; ++j) {
+                        if (h_ptrs[j]) {
+                            vs = vfmaq_f32(vs, vld1q_f32(conv_w_t + j * kHiddenSize + c), vld1q_f32(h_ptrs[j] + c));
+                        }
+                    }
+                }
+                vst1q_f32(y64 + t * 4, vmulq_f32(vc, vs));
+            }
+            ::quant::neon::quantize_a8_pair_neon(y64, &out_a8p[op], 64);
+        }
+    });
+}
+
 // ============================================================================
 // LFM3 GQA-4 Attention (16 Q heads, 4 KV heads, head_dim=128, scale=1/sqrt(128))
 // Fuses per-head sigmoid(gate_logits16[h]) directly into output.
@@ -1443,10 +1608,28 @@ static inline void run_gqa4_group_range(const Session &sess, bool is_sliding, in
             float d4[4];
             if (allow_staged && p >= committed_pos) {
                 const int m = p - committed_pos;
-                const float *kp = is_sliding
-                                      ? (sess.swa_k_staged_ptr(type_idx, m) + kvh * 128)
-                                      : (sess.global_k_staged_ptr(type_idx, m) + kvh * 128);
-                dot_f32_4heads_128(q0, q1, q2, q3, kp, d4);
+                if (is_sliding) {
+                    if (sess.swa_prec() == PagePrec::FP32) {
+                        dot_f32_4heads_128(q0, q1, q2, q3,
+                                           sess.swa_k_staged_f32_ptr(type_idx, m) + kvh * 128, d4);
+                    } else {
+                        dot_fp16_4heads_128(q0, q1, q2, q3,
+                                            sess.swa_k_staged_fp16_ptr(type_idx, m) + kvh * 128, d4);
+                    }
+                } else {
+                    const PagePrec sprec = sess.staged_global_prec();
+                    if (sprec == PagePrec::FP16) {
+                        dot_fp16_4heads_128(q0, q1, q2, q3,
+                                            sess.global_k_staged_fp16_ptr(type_idx, m) + kvh * 128, d4);
+                    } else if (sprec == PagePrec::Q8_0) {
+                        dot_q8_4heads_128(q0, q1, q2, q3,
+                                          sess.global_k_staged_q8_ptr(type_idx, m) + kvh * 128,
+                                          sess.global_k_staged_q8_scale_ptr(type_idx, m) + kvh * 4, d4);
+                    } else {
+                        dot_f32_4heads_128(q0, q1, q2, q3,
+                                           sess.global_k_staged_f32_ptr(type_idx, m) + kvh * 128, d4);
+                    }
+                }
             } else if (is_sliding) {
                 if (sess.swa_prec() == PagePrec::FP32) {
                     dot_f32_4heads_128(q0, q1, q2, q3, sess.swa_k_fp32_ptr(type_idx, p, kvh), d4);
@@ -1509,10 +1692,28 @@ static inline void run_gqa4_group_range(const Session &sess, bool is_sliding, in
             const float w4[4] = {sc[0][i], sc[1][i], sc[2][i], sc[3][i]};
             if (allow_staged && p >= committed_pos) {
                 const int m = p - committed_pos;
-                const float *vp = is_sliding
-                                      ? (sess.swa_v_staged_ptr(type_idx, m) + kvh * 128)
-                                      : (sess.global_v_staged_ptr(type_idx, m) + kvh * 128);
-                accum_v_f32_4heads_128(vp, w4, out4[0], out4[1], out4[2], out4[3]);
+                if (is_sliding) {
+                    if (sess.swa_prec() == PagePrec::FP32) {
+                        accum_v_f32_4heads_128(sess.swa_v_staged_f32_ptr(type_idx, m) + kvh * 128,
+                                               w4, out4[0], out4[1], out4[2], out4[3]);
+                    } else {
+                        accum_v_fp16_4heads_128(sess.swa_v_staged_fp16_ptr(type_idx, m) + kvh * 128,
+                                                w4, out4[0], out4[1], out4[2], out4[3]);
+                    }
+                } else {
+                    const PagePrec sprec = sess.staged_global_prec();
+                    if (sprec == PagePrec::FP16) {
+                        accum_v_fp16_4heads_128(sess.global_v_staged_fp16_ptr(type_idx, m) + kvh * 128,
+                                                w4, out4[0], out4[1], out4[2], out4[3]);
+                    } else if (sprec == PagePrec::Q8_0) {
+                        accum_v_q8_4heads_128(sess.global_v_staged_q8_ptr(type_idx, m) + kvh * 128,
+                                              sess.global_v_staged_q8_scale_ptr(type_idx, m) + kvh * 4,
+                                              w4, out4[0], out4[1], out4[2], out4[3]);
+                    } else {
+                        accum_v_f32_4heads_128(sess.global_v_staged_f32_ptr(type_idx, m) + kvh * 128,
+                                               w4, out4[0], out4[1], out4[2], out4[3]);
+                    }
+                }
             } else if (is_sliding) {
                 if (sess.swa_prec() == PagePrec::FP32) {
                     accum_v_f32_4heads_128(sess.swa_v_fp32_ptr(type_idx, p, kvh), w4,
