@@ -1,0 +1,114 @@
+=== Board State Before ===
+1612800
+38000
+               total        used        free      shared  buff/cache   available
+Mem:            3667         348        2066          34        1328        3319
+Swap:           1833         139        1693
+=== 1. Warmup + Microbench 4T --pin (final tuned) ===
+[stats] load=7193.41 ms (pack=6468.13 ms, 1054.15 MiB) tok=0.10 ms prompt=12 (restored=0) prefill=3407.55 ms (3.52 tok/s) ttft=3408.43 ms first_vis=3408.45 ms gen=8 decode=1060.88 ms (6.60 tok/s, 151.55 ms/tok) kv=auto(fp16) state=6.11 MiB
+=== LFM3 Microbench: LFM3 1.7B QAD (Q4_0) threads=4 iters=15 ===
+FFN Gate+Up+SiLU Super8 (2048->7680x2)   M=1 med=  2.784 ms  ( 17.69 MB,   6.35 GB/s)
+FFN Gate+Up+SiLU Super8 (2048->7680x2)   M=2 med=  3.425 ms  ( 17.69 MB,   5.17 GB/s)
+FFN Gate+Up+SiLU Super8 (2048->7680x2)   M=4 med=  6.780 ms  ( 17.69 MB,   2.61 GB/s)
+FFN Down Raw Q4_0 A8 (7680->2048)        M=1 med=  5.752 ms  (  8.85 MB,   1.54 GB/s)
+FFN Down PackedQ4_4 72B (7680->2048)     M=1 med=  3.603 ms  (  8.85 MB,   2.46 GB/s)
+FFN Down Super8 untiled pf=0             M=1 med=  2.345 ms  (  8.85 MB,   3.77 GB/s)
+FFN Down Super8 untiled pf=1             M=1 med=  1.764 ms  (  8.85 MB,   5.02 GB/s)
+FFN Down Super8 untiled pf=2             M=1 med=  1.594 ms  (  8.85 MB,   5.55 GB/s)
+FFN Down Super8 untiled pf=4             M=1 med=  1.594 ms  (  8.85 MB,   5.55 GB/s)
+FFN Down Super8 K-tile=512               M=1 med=  1.262 ms  (  8.85 MB,   7.01 GB/s)
+FFN Down Super8 K-tile=1536              M=1 med=  1.238 ms  (  8.85 MB,   7.15 GB/s)
+FFN Down Super8 K-tile=1536              M=2 med=  1.608 ms  (  8.85 MB,   5.50 GB/s)
+ShortConv in_proj Super8 (2048->6144)    M=1 med=  1.000 ms  (  7.08 MB,   7.07 GB/s)
+ShortConv FUSED in+conv+A8 (2048->6144)  M=1 med=  1.060 ms  (  7.08 MB,   6.68 GB/s)
+Matvec Super8 (2048->2048)               M=1 med=  0.341 ms  (  2.36 MB,   6.92 GB/s)
+Matvec Super8 K/V (2048->512)            M=1 med=  0.073 ms  (  0.59 MB,   8.03 GB/s)
+LM Head Raw GGUF Q6_K (2048->128000)     M=1 med=169.204 ms  (215.04 MB,   1.27 GB/s)
+LM Head Gemma PackedQ6_8 1096B           M=1 med= 31.534 ms  (280.58 MB,   8.90 GB/s)
+LM Head Gemma PackedQ6_8 1096B           M=2 med= 50.197 ms  (280.58 MB,   5.59 GB/s)
+LM Head Gemma PackedQ6_8 1096B           M=4 med= 86.305 ms  (280.58 MB,   3.25 GB/s)
+LM Head MiniCPM PackedQ6K8 1104B         M=1 med= 30.525 ms  (282.62 MB,   9.26 GB/s)
+LM Head MiniCPM PackedQ6K8 1104B         M=2 med= 46.428 ms  (282.62 MB,   6.09 GB/s)
+LM Head Compact PackedQ6K6 848B          M=1 med= 43.804 ms  (217.09 MB,   4.96 GB/s)
+=== 2. E2E Single-Step Decoding A/B (4T --pin, mmap pack-cache for q6_8) ===
+--- 2a. QAD default (q6_8, ktiled=1536, fuse_conv=ON, 4T --pin) ---
+我是LFM（Liquid Foundation Model），由Liquid AI构建，专注于高效、可在设备上运行的基础模型。[stats] load=625.27 ms (pack=0.23 ms, 1054.15 MiB) tok=0.32 ms prompt=21 (restored=0) prefill=1898.20 ms (11.06 tok/s) ttft=1898.78 ms first_vis=1898.79 ms gen=33 decode=5219.72 ms (6.13 tok/s, 163.12 ms/tok) kv=auto(fp16) state=6.11 MiB
+[profile decode ms/tok] total=162.84 ffn=96.21 conv_proj=21.05 attn_proj=10.23 lm_head=32.91 other=2.44
+
+--- 2b. QAD repeat run (check thermal/stability) ---
+我是LFM（Liquid Foundation Model），由Liquid AI构建，专注于高效、可在设备上运行的基础模型。[stats] load=618.61 ms (pack=0.15 ms, 1054.15 MiB) tok=0.32 ms prompt=21 (restored=0) prefill=1861.11 ms (11.28 tok/s) ttft=1861.92 ms first_vis=1861.93 ms gen=33 decode=5414.79 ms (5.91 tok/s, 169.21 ms/tok) kv=auto(fp16) state=6.11 MiB
+[profile decode ms/tok] total=168.89 ffn=99.31 conv_proj=21.93 attn_proj=10.86 lm_head=34.16 other=2.63
+
+--- 2c. QAD head=q6k8 (4T --pin) ---
+我是LFM（Liquid Foundation Model），由Liquid AI构建，专注于高效、可在设备上运行的基础模型。[stats] load=2914.92 ms (pack=2297.26 ms, 1056.10 MiB) tok=0.46 ms prompt=21 (restored=0) prefill=1780.34 ms (11.80 tok/s) ttft=1780.92
+ ms first_vis=1780.94 ms gen=33 decode=5335.04 ms (6.00 tok/s, 166.72 ms/tok) kv=auto(fp16) state=6.11 MiB
+[profile decode ms/tok] total=166.42 ffn=98.63 conv_proj=21.41 attn_proj=10.68 lm_head=33.11 other=2.59
+--- 2d. QAD head=q6k6 (4T --pin) ---
+我是LFM（Liquid Foundation Model），由Liquid AI构建，专注于高效、可在设备上运行的基础模型。[stats] load=2607.16 ms (pack=1990.94 ms, 993.60 MiB) tok=0.33 ms prompt=21 (restored=0) prefill=1734.76 ms (12.11 tok/s) ttft=1735.34
+ ms first_vis=1735.35 ms gen=33 decode=5718.62 ms (5.60 tok/s, 178.71 ms/tok) kv=auto(fp16) state=6.11 MiB
+[profile decode ms/tok] total=178.39 ffn=98.69 conv_proj=21.38 attn_proj=10.70 lm_head=44.73 other=2.90
+--- 2e. QAD head=raw (4T --pin) ---
+我是LFM（Liquid Foundation Model），由Liquid AI构建，专注于高效、可在设备上运行的基础模型。[stats] load=2105.92 ms (pack=1489.31 ms, 786.57 MiB) tok=0.37 ms prompt=21 (restored=0) prefill=1868.65 ms (11.24 tok/s) ttft=1869.26 ms first_vis=1869.28 ms gen=33 decode=9472.70 ms (3.38 tok/s, 296.02 ms/tok) kv=auto(fp16) state=6.11 MiB
+[profile decode ms/tok] total=295.62 ffn=102.23 conv_proj=23.79 attn_proj=10.62 lm_head=156.24 other=2.73
+
+--- 2f. QAD --no-fuse-conv (4T --pin) ---
+我是LFM（Liquid Foundation Model），由Liquid AI构建，专注于高效、可在设备上运行的基础模型。[stats] load=11034.16 ms (pack=10370.71 ms, 1054.15 MiB) tok=0.40 ms prompt=21 (restored=0) prefill=3460.65 ms (6.07 tok/s) ttft=3461.24 ms first_vis=3461.26 ms gen=33 decode=5224.47 ms (6.13 tok/s, 163.26 ms/tok) kv=auto(fp16) state=6.11 MiB
+[profile decode ms/tok] total=162.95 ffn=95.08 conv_proj=19.67 attn_proj=10.06 lm_head=32.46 other=5.68
+
+--- 2g. QAD --no-ktiled-down (4T --pin) ---
+我是LFM（Liquid Foundation Model），由Liquid AI构建，专注于高效、可在设备上运行的基础模型。[stats] load=4231.55 ms (pack=3575.51 ms, 1054.15 MiB) tok=0.47 ms prompt=21 (restored=0) prefill=1757.56 ms (11.95 tok/s) ttft=1758.19
+ ms first_vis=1758.21 ms gen=33 decode=5400.18 ms (5.93 tok/s, 168.76 ms/tok) kv=auto(fp16) state=6.11 MiB
+[profile decode ms/tok] total=168.45 ffn=100.38 conv_proj=21.89 attn_proj=10.65 lm_head=32.86 other=2.67
+--- 2h. QAD --down-ktile 512 (4T --pin) ---
+我是LFM（Liquid Foundation Model），由Liquid AI构建，专注于高效、可在设备上运行的基础模型。[stats] load=2802.21 ms (pack=2185.05 ms, 1054.15 MiB) tok=0.32 ms prompt=21 (restored=0) prefill=1725.66 ms (12.17 tok/s) ttft=1726.24
+ ms first_vis=1726.25 ms gen=33 decode=5358.77 ms (5.97 tok/s, 167.46 ms/tok) kv=auto(fp16) state=6.11 MiB
+[profile decode ms/tok] total=167.17 ffn=99.08 conv_proj=21.85 attn_proj=10.94 lm_head=32.73 other=2.57
+--- 2i. QAD --kv q8 (4T --pin) ---
+我是LFM（Liquid Foundation Model），由Liquid AI构建，专注于高效、可在设备上运行的基础模型。[stats] load=28261.06 ms (pack=27643.89 ms, 1054.15 MiB) tok=0.29 ms prompt=21 (restored=0) prefill=3431.92 ms (6.12 tok/s) ttft=3432.54
+ ms first_vis=3432.55 ms gen=33 decode=5221.37 ms (6.13 tok/s, 163.17 ms/tok) kv=global-q8/swa-fp16 state=4.80 MiB
+[profile decode ms/tok] total=162.87 ffn=95.90 conv_proj=20.89 attn_proj=10.66 lm_head=32.72 other=2.70
+--- 2j. QAD official --sample (temp=0.1,top_k=50,rep=1.1) ---
+我是LFM（Liquid Foundation Model），由Liquid AI构建，专注于高效、可在设备上运行的基础模型。[stats] load=619.24 ms (pack=0.15 ms, 1054.15 MiB) tok=0.30 ms prompt=21 (restored=0) prefill=1855.74 ms (11.32 tok/s) ttft=1856.31 ms first_vis=1856.32 ms gen=33 decode=5281.91 ms (6.06 tok/s, 165.06 ms/tok) kv=auto(fp16) state=6.11 MiB
+[profile decode ms/tok] total=164.76 ffn=96.59 conv_proj=20.84 attn_proj=11.14 lm_head=33.18 other=3.02
+
+--- 2k. QAD 1T --pin ---
+我是LFM（Liquid Foundation Model），由Liquid AI构建，专注于高效、可在设备上运行的基础[stats] load=615.79 ms (pack=0.14 ms, 1054.15 MiB) tok=0.31 ms prompt=21 (restored=0) prefill=6768.65 ms (3.10 tok/s) ttft=6769.23 ms first_vis=6769.25 ms gen=32 decode=19178.53 ms (1.62 tok/s, 618.66 ms/tok) kv=auto(fp16) state=6.11 MiB
+[profile decode ms/tok] total=618.61 ffn=364.87 conv_proj=77.07 attn_proj=37.48 lm_head=134.66 other=4.52
+模型
+=== 3. Prefill Chunking & Tail Pruning (P~128..323, 4T --pin) ===
+--- 3a. Prefill chunk=1 --no-prune-tail ---
+The user asks: "Explain how hybrid ShortConv and grouped-query attention language[stats] load=660.17 ms (pack=0.16 ms, 1054.15 MiB) tok=0.69 ms prompt=168 (restored=0) prefill=21010.91 ms (8.00 tok/s) ttft=21011.52 ms first_vis=21011.53 ms gen=16 decode=2420.79 ms (6.20 tok/s, 161.39 ms/tok) kv=auto(fp16) state=6.11 MiB
+ models
+--- 3b. Prefill chunk=8 --no-prune-tail ---
+The user asks: "Explain how hybrid ShortConv and grouped-query attention language[stats] load=645.80 ms (pack=0.18 ms, 1054.15 MiB) tok=0.70 ms prompt=168 (restored=0) prefill=14746.26 ms (11.39 tok/s) ttft=14746.86 ms models
+ first_vis=14746.87 ms gen=16 decode=2430.12 ms (6.17 tok/s, 162.01 ms/tok) kv=auto(fp16) state=6.11 MiB
+--- 3c. Prefill chunk=8 prune (default) + KV save ---
+[kv-save] ok=1 tokens=168 bytes=5325550 (43.49 ms)
+The user asks: "Explain how hybrid ShortConv and grouped-query attention language[stats] load=617.36 ms (pack=0.15 ms, 1054.15 MiB) tok=0.76 ms prompt=168 (restored=0) prefill=13619.60 ms (12.34 tok/s) ttft=13620.22 ms first_vis=13665.44 ms gen=16 decode=2330.45 ms (6.44 models
+ tok/s, 155.36 ms/tok) kv=auto(fp16) state=6.11 MiB
+--- 3d. Prefill KV cache exact hit reload ---
+[kv-load] hit=1 exact=1 restored=168/168 (42.85 ms)
+The user asks: "Explain how hybrid ShortConv and grouped-query attention language[stats] load=615.65 ms (pack=0.15 ms, 1054.15 MiB) tok=0.75 ms prompt=168 (restored=168) prefill=0.00 ms (0.00 tok/s) ttft=0.01 ms first_vis=0.02 ms gen=16 decode=2479.92 ms (6.05 tok/s, 165.33 ms/tok) kv=auto(fp16) state=6.11 MiB
+ models
+=== 4. Speculative Lookup (--spec-lookup 3) on Copy Task ===
+--- 4a. Copy task M=1 (no spec) ---
+The user is asking for a verbatim repeat of a technical specification. I will provide it exactly as given, without adding any commentary.</think>LFM3-1.7B uses 24 layers: 13 gated short convolutions with kernel length 7, 6 global grouped-query attention layers[stats] load=620.82 ms (pack=0.15 ms, 1054.15 MiB) tok=0.55 ms prompt=118 (restored=0) prefill=9612.31 ms (12.28 tok/s) ttft=9612.89 ms with
+ first_vis=9612.90 ms gen=64 decode=9989.52 ms (6.31 tok/s, 158.56 ms/tok) kv=auto(fp16) state=6.11 MiB
+--- 4b. Copy task --spec-lookup 3 (M<=4) ---
+The user is asking for a verbatim repeat of a technical specification. I will provide it exactly as given, without adding any commentary.</think>LFM3-1.7B uses 24 layers: 13 gated short convolutions with kernel length 7, 6 global grouped[stats] load=657.52 ms (pack=0.16 ms, 1054.15 MiB) tok=0.58 ms prompt=118 (restored=0) prefill=9699.61 ms (12.17 tok/s)-query attention layers with
+ ttft=9700.21 ms first_vis=9700.22 ms gen=64 decode=9161.34 ms (6.88 tok/s, 145.42 ms/tok) kv=auto(fp16) state=6.11 MiB
+[spec] rounds=9 proposed=27 accepted=24 accept_rate=88.9%
+=== 5. Long-Length Decode (D=128) & Board State After ===
+嵌入式人工智能与边缘计算是现代智能设备的核心技术组合。它们的结合解决了传统云端处理的延迟和带宽瓶颈问题。
+
+**要点一：实时性与低功耗**  
+嵌入式AI模型（如轻量化神经网络）直接在设备端运行，实现毫秒级响应，适合自动驾驶、工业传感器等对实时性的需求。相比云端，边缘节点的功耗更低，延长了设备寿命。
+
+**要点二：数据本地化与隐私[stats] load=保护
+657.96 ms (pack=0.15 ms, 1054.15 MiB) tok=0.40 ms prompt=39 (restored=0) prefill=3290.33 ms (11.85 tok/s) ttft=3290.94 ms first_vis=3440.28 ms gen=128 decode=20081.36 ms (6.32 tok/s, 158.12 ms/tok) kv=auto(fp16) state=6.11 MiB
+[profile decode ms/tok] total=157.84 ffn=92.57 conv_proj=20.16 attn_proj=10.15 lm_head=31.45 other=3.51
+1305600
+63500
+               total        used        free      shared  buff/cache   available
+Mem:            3667         336        1080          34        2326        3331
+Swap:           1833         142        1691

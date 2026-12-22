@@ -11,6 +11,7 @@ BUILD_HOST := build/host
 BUILD_A53 := build/a53
 TMP_STAGE := /tmp/e2b_a53_stage
 MINICPM5_STAGE := /tmp/minicpm5_a53_stage
+LFM3_STAGE := /tmp/lfm3_a53_stage
 
 COMMON_SRCS := src/e2b/model_view.cpp src/e2b/text.cpp
 ENGINE_SRCS := $(COMMON_SRCS) src/e2b/session.cpp src/e2b/assistant.cpp src/e2b/vision.cpp src/e2b/forward.cpp src/kernels/neon/neon_kernels.cpp
@@ -22,7 +23,16 @@ MINICPM5_COMMON_SRCS := src/minicpm5/model_view.cpp src/minicpm5/text.cpp
 MINICPM5_ENGINE_SRCS := $(MINICPM5_COMMON_SRCS) src/minicpm5/session.cpp src/minicpm5/forward.cpp src/kernels/neon/minicpm5_kernels.cpp
 MINICPM5_LIB_SRCS := $(MINICPM5_ENGINE_SRCS) src/minicpm5/c_api.cpp
 
-.PHONY: all host a53 minicpm5 minicpm5-host minicpm5-a53 clean
+LFM3_COMMON_HDRS := src/kernels/scalar/dequant.hpp src/kernels/scalar/minicpm5_quant.hpp src/kernels/scalar/lfm3_quant.hpp \
+                    src/lfm3/model_view.hpp src/lfm3/text.hpp
+LFM3_COMMON_SRCS := src/lfm3/model_view.cpp src/lfm3/text.cpp
+LFM3_HDRS := $(LFM3_COMMON_HDRS) src/cpu/thread_pool.hpp \
+             src/kernels/neon/q4_0_common.hpp src/kernels/neon/q4k_q6k_common.hpp src/kernels/neon/lfm3_kernels.hpp \
+             src/lfm3/session.hpp src/lfm3/forward.hpp src/lfm3/c_api.h
+LFM3_ENGINE_SRCS := $(LFM3_COMMON_SRCS) src/lfm3/session.cpp src/lfm3/forward.cpp src/kernels/neon/lfm3_kernels.cpp
+LFM3_LIB_SRCS := $(LFM3_ENGINE_SRCS) src/lfm3/c_api.cpp
+
+.PHONY: all host a53 minicpm5 minicpm5-host minicpm5-a53 lfm3 lfm3-host lfm3-a53 test-lfm3 clean
 
 all: host a53
 
@@ -111,6 +121,57 @@ test-minicpm5: $(BUILD_HOST)/test_minicpm5 $(BUILD_HOST)/v4_check $(BUILD_HOST)/
 		$(BUILD_HOST)/v4_check "$(MODEL)" && \
 		$(BUILD_HOST)/test_minicpm5 "$(MODEL)" && \
 		$(BUILD_HOST)/test_minicpm5_c_api "$(MODEL)"; \
+	fi
+
+lfm3: lfm3-host lfm3-a53
+
+lfm3-host: $(BUILD_HOST)/lfm3_inspect $(BUILD_HOST)/lfm3_cli $(BUILD_HOST)/liblfm3.a $(BUILD_HOST)/lfm3_microbench
+
+lfm3-a53: $(BUILD_A53)/lfm3_inspect $(BUILD_A53)/lfm3_cli $(BUILD_A53)/liblfm3.a $(BUILD_A53)/lfm3_microbench
+
+$(BUILD_HOST)/lfm3_inspect: app/lfm3_inspect.cpp $(LFM3_COMMON_SRCS) $(LFM3_COMMON_HDRS) | $(BUILD_HOST)
+	$(HOST_CXX) $(HOST_CXXFLAGS) $(REF_FLAGS) app/lfm3_inspect.cpp $(LFM3_COMMON_SRCS) -o $@
+
+$(BUILD_A53)/lfm3_inspect: app/lfm3_inspect.cpp $(LFM3_COMMON_SRCS) $(LFM3_COMMON_HDRS) | $(BUILD_A53)
+	mkdir -p $(LFM3_STAGE) && $(TARGET_CXX) $(TARGET_CXXFLAGS) $(REF_FLAGS) app/lfm3_inspect.cpp $(LFM3_COMMON_SRCS) -o $(LFM3_STAGE)/lfm3_inspect && cp $(LFM3_STAGE)/lfm3_inspect $@
+
+$(BUILD_HOST)/lfm3_cli: app/lfm3_cli.cpp $(LFM3_ENGINE_SRCS) $(LFM3_HDRS) | $(BUILD_HOST)
+	$(HOST_CXX) $(HOST_CXXFLAGS) $(REF_FLAGS) app/lfm3_cli.cpp $(LFM3_ENGINE_SRCS) -o $@
+
+$(BUILD_A53)/lfm3_cli: app/lfm3_cli.cpp $(LFM3_ENGINE_SRCS) $(LFM3_HDRS) | $(BUILD_A53)
+	mkdir -p $(LFM3_STAGE) && $(TARGET_CXX) $(TARGET_CXXFLAGS) $(REF_FLAGS) app/lfm3_cli.cpp $(LFM3_ENGINE_SRCS) -o $(LFM3_STAGE)/lfm3_cli && cp $(LFM3_STAGE)/lfm3_cli $@
+
+$(BUILD_HOST)/lfm3_microbench: bench/lfm3_microbench.cpp $(LFM3_COMMON_SRCS) src/lfm3/session.cpp src/kernels/neon/lfm3_kernels.cpp $(LFM3_HDRS) | $(BUILD_HOST)
+	$(HOST_CXX) $(HOST_CXXFLAGS) $(REF_FLAGS) bench/lfm3_microbench.cpp $(LFM3_COMMON_SRCS) src/lfm3/session.cpp src/kernels/neon/lfm3_kernels.cpp -o $@
+
+$(BUILD_A53)/lfm3_microbench: bench/lfm3_microbench.cpp $(LFM3_COMMON_SRCS) src/lfm3/session.cpp src/kernels/neon/lfm3_kernels.cpp $(LFM3_HDRS) | $(BUILD_A53)
+	mkdir -p $(LFM3_STAGE) && $(TARGET_CXX) $(TARGET_CXXFLAGS) $(REF_FLAGS) bench/lfm3_microbench.cpp $(LFM3_COMMON_SRCS) src/lfm3/session.cpp src/kernels/neon/lfm3_kernels.cpp -o $(LFM3_STAGE)/lfm3_microbench && cp $(LFM3_STAGE)/lfm3_microbench $@
+
+$(BUILD_HOST)/liblfm3.a: $(LFM3_LIB_SRCS) $(LFM3_HDRS) | $(BUILD_HOST)
+	mkdir -p $(LFM3_STAGE)/obj_host
+	rm -f $(LFM3_STAGE)/obj_host/*.o
+	for f in $(LFM3_LIB_SRCS); do $(HOST_CXX) $(HOST_CXXFLAGS) $(REF_FLAGS) -c $$f -o $(LFM3_STAGE)/obj_host/$$(basename $$f .cpp).o; done
+	ar rcs $@ $(LFM3_STAGE)/obj_host/*.o
+
+$(BUILD_A53)/liblfm3.a: $(LFM3_LIB_SRCS) $(LFM3_HDRS) | $(BUILD_A53)
+	mkdir -p $(LFM3_STAGE)/obj_a53
+	rm -f $(LFM3_STAGE)/obj_a53/*.o
+	for f in $(LFM3_LIB_SRCS); do $(TARGET_CXX) -std=c++17 -O3 -Wall -Wextra -Isrc -pthread $(REF_FLAGS) -c $$f -o $(LFM3_STAGE)/obj_a53/$$(basename $$f .cpp).o; done
+	$(ZIG) ar rcs $(LFM3_STAGE)/liblfm3.a $(LFM3_STAGE)/obj_a53/*.o && cp $(LFM3_STAGE)/liblfm3.a $@
+
+$(BUILD_HOST)/test_lfm3: tests/lfm3/test_lfm3.cpp $(BUILD_HOST)/liblfm3.a | $(BUILD_HOST)
+	$(HOST_CXX) $(HOST_CXXFLAGS) $(REF_FLAGS) tests/lfm3/test_lfm3.cpp $(BUILD_HOST)/liblfm3.a -o $@
+
+$(BUILD_HOST)/test_lfm3_c_api: tests/lfm3/test_c_api.c $(BUILD_HOST)/liblfm3.a | $(BUILD_HOST)
+	clang -std=c11 -O2 -Wall -Wextra -Isrc tests/lfm3/test_c_api.c $(BUILD_HOST)/liblfm3.a -lc++ -pthread -lm -o $@
+
+test-lfm3: $(BUILD_HOST)/lfm3_inspect $(BUILD_HOST)/test_lfm3 $(BUILD_HOST)/test_lfm3_c_api
+	@if [ -z "$(MODEL)" ]; then \
+		echo "Built LFM3 host tests. Run with: make test-lfm3 MODEL=/path/to/LFM3-1.7B-QAD-Q4_0.gguf"; \
+	else \
+		$(BUILD_HOST)/lfm3_inspect --model "$(MODEL)" --check-tensors --check-tokenizer && \
+		$(BUILD_HOST)/test_lfm3 "$(MODEL)" && \
+		$(BUILD_HOST)/test_lfm3_c_api "$(MODEL)"; \
 	fi
 
 clean:

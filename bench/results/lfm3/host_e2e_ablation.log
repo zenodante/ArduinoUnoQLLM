@@ -1,0 +1,103 @@
+=== LFM3 Host E2E Ablation Suite (2026-12-22 04:53:33) ===
+
+--- QAD-Q4_0 default (q6_8, 4T, P18/D64) (exit=0, wall=2012.6 ms) ---
+[stats] load=1350.65 ms (pack=1316.10 ms, 1054.15 MiB) tok=0.02 ms prompt=21 (restored=0) prefill=124.63 ms (168.50 tok/s) ttft=124.65 ms first_vis=124.65 ms gen=33 decode=522.92 ms (61.20 tok/s, 16.34 ms/tok) kv=auto(fp16) state=6.11 MiB
+[profile decode ms/tok] total=16.33 ffn=9.35 conv_proj=1.90 attn_proj=0.99 lm_head=3.93 other=0.16
+OUTPUT: 我是LFM（Liquid Foundation Model），由Liquid AI构建，专注于高效、可在设备上运行的基础模型。
+
+--- QAD-Q4_0 1T (q6_8, P18/D64) (exit=0, wall=1741.5 ms) ---
+[stats] load=364.06 ms (pack=333.85 ms, 1054.15 MiB) tok=0.01 ms prompt=21 (restored=0) prefill=407.18 ms (51.57 tok/s) ttft=407.20 ms first_vis=407.20 ms gen=33 decode=957.21 ms (33.43 tok/s, 29.91 ms/tok) kv=auto(fp16) state=6.11 MiB
+[profile decode ms/tok] total=29.91 ffn=18.65 conv_proj=3.59 attn_proj=1.89 lm_head=5.59 other=0.18
+OUTPUT: 我是LFM（Liquid Foundation Model），由Liquid AI构建，专注于高效、可在设备上运行的基础模型。
+
+--- QAD-Q4_0 head=q6k8 (4T) (exit=0, wall=780.2 ms) ---
+[stats] load=140.10 ms (pack=109.64 ms, 1056.10 MiB) tok=0.02 ms prompt=21 (restored=0) prefill=117.76 ms (178.33 tok/s) ttft=117.78 ms first_vis=117.78 ms gen=33 decode=509.46 ms (62.81 tok/s, 15.92 ms/tok) kv=auto(fp16) state=6.11 MiB
+[profile decode ms/tok] total=15.91 ffn=9.07 conv_proj=1.80 attn_proj=0.95 lm_head=3.97 other=0.13
+OUTPUT: 我是LFM（Liquid Foundation Model），由Liquid AI构建，专注于高效、可在设备上运行的基础模型。
+
+--- QAD-Q4_0 head=q6k6 (4T) (exit=0, wall=763.8 ms) ---
+[stats] load=149.44 ms (pack=118.93 ms, 993.60 MiB) tok=0.02 ms prompt=21 (restored=0) prefill=121.71 ms (172.54 tok/s) ttft=121.73 ms first_vis=121.73 ms gen=33 decode=480.32 ms (66.62 tok/s, 15.01 ms/tok) kv=auto(fp16) state=6.11 MiB
+[profile decode ms/tok] total=15.00 ffn=9.07 conv_proj=1.80 attn_proj=0.94 lm_head=3.07 other=0.13
+OUTPUT: 我是LFM（Liquid Foundation Model），由Liquid AI构建，专注于高效、可在设备上运行的基础模型。
+
+--- QAD-Q4_0 head=raw (4T) (exit=0, wall=773.9 ms) ---
+[stats] load=100.09 ms (pack=70.02 ms, 786.57 MiB) tok=0.02 ms prompt=21 (restored=0) prefill=121.44 ms (172.92 tok/s) ttft=121.46 ms first_vis=121.46 ms gen=33 decode=540.56 ms (59.20 tok/s, 16.89 ms/tok) kv=auto(fp16) state=6.11 MiB
+[profile decode ms/tok] total=16.89 ffn=9.05 conv_proj=1.79 attn_proj=0.94 lm_head=4.96 other=0.14
+OUTPUT: 我是LFM（Liquid Foundation Model），由Liquid AI构建，专注于高效、可在设备上运行的基础模型。
+
+--- QAD-Q4_0 --no-fuse-conv (4T) (exit=0, wall=817.4 ms) ---
+[stats] load=176.24 ms (pack=143.20 ms, 1054.15 MiB) tok=0.03 ms prompt=21 (restored=0) prefill=117.16 ms (179.25 tok/s) ttft=117.18 ms first_vis=117.18 ms gen=33 decode=510.73 ms (62.66 tok/s, 15.96 ms/tok) kv=auto(fp16) state=6.11 MiB
+[profile decode ms/tok] total=15.95 ffn=9.09 conv_proj=1.78 attn_proj=0.95 lm_head=3.97 other=0.17
+OUTPUT: 我是LFM（Liquid Foundation Model），由Liquid AI构建，专注于高效、可在设备上运行的基础模型。
+
+--- QAD-Q4_0 --no-ktiled-down (4T) (exit=0, wall=811.3 ms) ---
+[stats] load=172.89 ms (pack=141.80 ms, 1054.15 MiB) tok=0.02 ms prompt=21 (restored=0) prefill=117.10 ms (179.33 tok/s) ttft=117.12 ms first_vis=117.12 ms gen=33 decode=508.18 ms (62.97 tok/s, 15.88 ms/tok) kv=auto(fp16) state=6.11 MiB
+[profile decode ms/tok] total=15.88 ffn=9.07 conv_proj=1.79 attn_proj=0.95 lm_head=3.94 other=0.13
+OUTPUT: 我是LFM（Liquid Foundation Model），由Liquid AI构建，专注于高效、可在设备上运行的基础模型。
+
+--- QAD-Q4_0 --down-ktile 512 (4T) (exit=0, wall=810.0 ms) ---
+[stats] load=172.64 ms (pack=142.18 ms, 1054.15 MiB) tok=0.03 ms prompt=21 (restored=0) prefill=116.53 ms (180.22 tok/s) ttft=116.54 ms first_vis=116.54 ms gen=33 decode=508.14 ms (62.97 tok/s, 15.88 ms/tok) kv=auto(fp16) state=6.11 MiB
+[profile decode ms/tok] total=15.87 ffn=9.08 conv_proj=1.79 attn_proj=0.95 lm_head=3.92 other=0.13
+OUTPUT: 我是LFM（Liquid Foundation Model），由Liquid AI构建，专注于高效、可在设备上运行的基础模型。
+
+--- QAD-Q4_0 --kv fp16 vs q8 (kv=q8) (exit=0, wall=810.5 ms) ---
+[stats] load=172.24 ms (pack=141.19 ms, 1054.15 MiB) tok=0.02 ms prompt=21 (restored=0) prefill=116.98 ms (179.52 tok/s) ttft=116.99 ms first_vis=117.00 ms gen=33 decode=508.15 ms (62.97 tok/s, 15.88 ms/tok) kv=global-q8/swa-fp16 state=4.80 MiB
+OUTPUT: 我是LFM（Liquid Foundation Model），由Liquid AI构建，专注于高效、可在设备上运行的基础模型。
+
+--- QAD-Q4_0 official --sample (temp=0.1,top_k=50,rep=1.1) (exit=0, wall=815.6 ms) ---
+[stats] load=171.76 ms (pack=140.82 ms, 1054.15 MiB) tok=0.03 ms prompt=21 (restored=0) prefill=117.66 ms (178.48 tok/s) ttft=117.68 ms first_vis=117.68 ms gen=33 decode=513.13 ms (62.36 tok/s, 16.04 ms/tok) kv=auto(fp16) state=6.11 MiB
+OUTPUT: 我是LFM（Liquid Foundation Model），由Liquid AI构建，专注于高效、可在设备上运行的基础模型。
+
+--- QAD-Q4_0 --thinking mode (exit=0, wall=1766.7 ms) ---
+[stats] load=172.16 ms (pack=141.13 ms, 1054.15 MiB) tok=0.01 ms prompt=20 (restored=0) prefill=111.62 ms (179.18 tok/s) ttft=111.63 ms first_vis=0.00 ms gen=96 decode=1469.87 ms (64.63 tok/s, 15.47 ms/tok) kv=auto(fp16) state=6.11 MiB
+OUTPUT: We need to compute 17 * 23. This is a simple multiplication. Let's do it step by step.\n\n17 * 23 = 17 * (20 + 3) = 17*20 + 17*3 = 340 + 51 = 391.\n\nAlternatively, 17*23 = 17* (10+10+3) = 170+170+51 = 391. Or just multiply: 17*23 =
+
+--- Q4_K_M default (q6k8, 4T, P18/D64) (exit=0, wall=882.5 ms) ---
+[stats] load=178.84 ms (pack=147.36 ms, 1170.45 MiB) tok=0.02 ms prompt=21 (restored=0) prefill=124.11 ms (169.20 tok/s) ttft=124.13 ms first_vis=124.13 ms gen=33 decode=565.31 ms (56.61 tok/s, 17.67 ms/tok) kv=auto(fp16) state=6.11 MiB
+[profile decode ms/tok] total=17.66 ffn=10.67 conv_proj=1.83 attn_proj=1.03 lm_head=3.95 other=0.18
+OUTPUT: 我是LFM（Liquid Foundation Model），由Liquid AI构建，专注于高效、可在设备端运行的基础模型。
+
+--- Q4_K_M head=q6k6 (4T) (exit=0, wall=849.7 ms) ---
+[stats] load=174.31 ms (pack=142.24 ms, 1107.95 MiB) tok=0.02 ms prompt=21 (restored=0) prefill=120.81 ms (173.82 tok/s) ttft=120.83 ms first_vis=120.83 ms gen=33 decode=537.00 ms (59.59 tok/s, 16.78 ms/tok) kv=auto(fp16) state=6.11 MiB
+[profile decode ms/tok] total=16.78 ffn=10.66 conv_proj=1.83 attn_proj=1.02 lm_head=3.08 other=0.18
+OUTPUT: 我是LFM（Liquid Foundation Model），由Liquid AI构建，专注于高效、可在设备端运行的基础模型。
+
+--- QAD-Q4_0 Prefill ~250 tok chunk=1 no-prune (exit=0, wall=4215.4 ms) ---
+[stats] load=174.00 ms (pack=143.18 ms, 1054.15 MiB) tok=0.06 ms prompt=323 (restored=0) prefill=3791.94 ms (85.18 tok/s) ttft=3791.96 ms first_vis=3791.96 ms gen=16 decode=236.55 ms (63.41 tok/s, 15.77 ms/tok) kv=auto(fp16) state=9.11 MiB
+OUTPUT: The user asks: "Explain how hybrid ShortConv and grouped-query attention language models
+
+--- QAD-Q4_0 Prefill ~250 tok chunk=4 prune (exit=0, wall=2183.6 ms) ---
+[stats] load=173.00 ms (pack=141.99 ms, 1054.15 MiB) tok=0.07 ms prompt=323 (restored=0) prefill=1761.90 ms (183.33 tok/s) ttft=1761.91 ms first_vis=1761.92 ms gen=16 decode=235.49 ms (63.70 tok/s, 15.70 ms/tok) kv=auto(fp16) state=9.11 MiB
+OUTPUT: The user asks: "Explain how hybrid ShortConv and grouped-query attention language models
+
+--- QAD-Q4_0 Prefill ~250 tok chunk=8 no-prune (exit=0, wall=2304.3 ms) ---
+[stats] load=171.00 ms (pack=140.63 ms, 1054.15 MiB) tok=0.07 ms prompt=323 (restored=0) prefill=1883.84 ms (171.46 tok/s) ttft=1883.85 ms first_vis=1883.86 ms gen=16 decode=236.50 ms (63.43 tok/s, 15.77 ms/tok) kv=auto(fp16) state=9.11 MiB
+OUTPUT: The user asks: "Explain how hybrid ShortConv and grouped-query attention language models
+
+--- QAD-Q4_0 Prefill ~250 tok chunk=8 prune (exit=0, wall=2158.4 ms) ---
+[stats] load=174.60 ms (pack=142.19 ms, 1054.15 MiB) tok=0.07 ms prompt=323 (restored=0) prefill=1732.13 ms (186.48 tok/s) ttft=1732.14 ms first_vis=1732.15 ms gen=16 decode=238.74 ms (62.83 tok/s, 15.92 ms/tok) kv=auto(fp16) state=9.11 MiB
+OUTPUT: The user asks: "Explain how hybrid ShortConv and grouped-query attention language models
+
+--- QAD-Q4_0 Prefill ~250 tok chunk=16 prune (exit=0, wall=2147.1 ms) ---
+[stats] load=174.32 ms (pack=142.71 ms, 1054.15 MiB) tok=0.06 ms prompt=323 (restored=0) prefill=1721.42 ms (187.64 tok/s) ttft=1721.44 ms first_vis=1721.44 ms gen=16 decode=238.39 ms (62.92 tok/s, 15.89 ms/tok) kv=auto(fp16) state=9.11 MiB
+OUTPUT: The user asks: "Explain how hybrid ShortConv and grouped-query attention language models
+
+--- QAD-Q4_0 Copy task no-spec (M=1) (exit=0, wall=2051.1 ms) ---
+[stats] load=175.77 ms (pack=143.14 ms, 1054.15 MiB) tok=0.05 ms prompt=118 (restored=0) prefill=630.81 ms (187.06 tok/s) ttft=630.82 ms first_vis=630.83 ms gen=80 decode=1231.68 ms (64.14 tok/s, 15.59 ms/tok) kv=auto(fp16) state=6.11 MiB
+OUTPUT: The user is asking for a verbatim repeat of a technical specification. I will provide it exactly as given, without adding any commentary.</think>LFM3-1.7B uses 24 layers: 13 gated short convolutions with kernel length 7, 6 global grouped-qu
+
+--- QAD-Q4_0 Copy task --spec-lookup 3 (M<=4) (exit=0, wall=1743.9 ms) ---
+[stats] load=173.18 ms (pack=141.45 ms, 1054.15 MiB) tok=0.06 ms prompt=118 (restored=0) prefill=633.71 ms (186.21 tok/s) ttft=633.72 ms first_vis=633.73 ms gen=80 decode=923.35 ms (85.56 tok/s, 11.69 ms/tok) kv=auto(fp16) state=6.11 MiB
+[spec] rounds=11 proposed=32 accepted=29 accept_rate=90.6%
+OUTPUT: The user is asking for a verbatim repeat of a technical specification. I will provide it exactly as given, without adding any commentary.</think>LFM3-1.7B uses 24 layers: 13 gated short convolutions with kernel length 7, 6 global grouped-qu
+
+--- Pack cache cold build + KV save (exit=0, wall=3900.0 ms) ---
+[kv-save] ok=1 tokens=323 bytes=7230816 (9.49 ms)
+[stats] load=585.09 ms (pack=552.39 ms, 1054.15 MiB) tok=0.06 ms prompt=323 (restored=0) prefill=3178.82 ms (101.61 tok/s) ttft=3178.84 ms first_vis=3188.35 ms gen=8 decode=109.73 ms (63.79 tok/s, 15.68 ms/tok) kv=auto(fp16) state=9.11 MiB
+OUTPUT: The user asks: "Explain how hybrid
+
+--- Pack cache mmap reload + KV load (exit=0, wall=176.4 ms) ---
+[kv-load] hit=1 exact=1 restored=323/323 (8.34 ms)
+[stats] load=36.29 ms (pack=3.91 ms, 1054.15 MiB) tok=0.07 ms prompt=323 (restored=323) prefill=0.00 ms (0.00 tok/s) ttft=0.00 ms first_vis=0.00 ms gen=8 decode=122.65 ms (57.07 tok/s, 17.52 ms/tok) kv=auto(fp16) state=9.11 MiB
+OUTPUT: The user asks: "Explain how hybrid
+

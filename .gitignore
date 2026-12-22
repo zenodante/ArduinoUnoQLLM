@@ -9,6 +9,8 @@ build/
 *.safetensors
 *.safetensors.part
 *.bin
+*.lfm3pk
+*.lfm3kv
 *.tmp
 
 # Reference dumps & temp artifacts

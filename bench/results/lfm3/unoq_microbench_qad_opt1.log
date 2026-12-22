@@ -1,0 +1,31 @@
+=== UNO Q microbench 4T --pin (after pf=0 + M=4 opt) ===
+=== LFM3 Microbench: LFM3 1.7B QAD (Q4_0) threads=4 iters=15 ===
+FFN Gate+Up+SiLU Super8 (2048->7680x2)   M=1 med=  7.654 ms  ( 17.69 MB,   2.31 GB/s)
+FFN Gate+Up+SiLU Super8 (2048->7680x2)   M=2 med=  4.983 ms  ( 17.69 MB,   3.55 GB/s)
+FFN Gate+Up+SiLU Super8 (2048->7680x2)   M=4 med= 17.044 ms  ( 17.69 MB,   1.04 GB/s)
+FFN Down Raw Q4_0 A8 (7680->2048)        M=1 med=  3.038 ms  (  8.85 MB,   2.91 GB/s)
+FFN Down PackedQ4_4 72B (7680->2048)     M=1 med=  1.637 ms  (  8.85 MB,   5.41 GB/s)
+FFN Down Super8 untiled pf=0             M=1 med=  1.324 ms  (  8.85 MB,   6.68 GB/s)
+FFN Down Super8 untiled pf=1             M=1 med=  1.688 ms  (  8.85 MB,   5.24 GB/s)
+FFN Down Super8 untiled pf=2             M=1 med=  1.568 ms  (  8.85 MB,   5.64 GB/s)
+FFN Down Super8 untiled pf=4             M=1 med=  1.622 ms  (  8.85 MB,   5.46 GB/s)
+FFN Down Super8 K-tile=512               M=1 med=  1.303 ms  (  8.85 MB,   6.79 GB/s)
+FFN Down Super8 K-tile=1536              M=1 med=  1.255 ms  (  8.85 MB,   7.05 GB/s)
+FFN Down Super8 K-tile=1536              M=2 med=  1.622 ms  (  8.85 MB,   5.46 GB/s)
+ShortConv in_proj Super8 (2048->6144)    M=1 med=  1.407 ms  (  7.08 MB,   5.03 GB/s)
+ShortConv FUSED in+conv+A8 (2048->6144)  M=1 med=  2.209 ms  (  7.08 MB,   3.20 GB/s)
+Matvec Super8 (2048->2048)               M=1 med=  0.351 ms  (  2.36 MB,   6.72 GB/s)
+Matvec Super8 K/V (2048->512)            M=1 med=  0.073 ms  (  0.59 MB,   8.04 GB/s)
+LM Head Raw GGUF Q6_K (2048->128000)     M=1 med=169.551 ms  (215.04 MB,   1.27 GB/s)
+LM Head Gemma PackedQ6_8 1096B           M=1 med= 31.955 ms  (280.58 MB,   8.78 GB/s)
+LM Head Gemma PackedQ6_8 1096B           M=2 med= 51.571 ms  (280.58 MB,   5.44 GB/s)
+LM Head Gemma PackedQ6_8 1096B           M=4 med= 88.708 ms  (280.58 MB,   3.16 GB/s)
+LM Head MiniCPM PackedQ6K8 1104B         M=1 med= 31.373 ms  (282.62 MB,   9.01 GB/s)
+LM Head MiniCPM PackedQ6K8 1104B         M=2 med= 47.985 ms  (282.62 MB,   5.89 GB/s)
+LM Head Compact PackedQ6K6 848B          M=1 med= 44.490 ms  (217.09 MB,   4.88 GB/s)
+=== UNO Q CLI 4T --pin --profile (default) ===
+我是LFM（Liquid Foundation Model），由Liquid AI构建，专注于高效、可在设备上运行的基础模型。
+=== UNO Q CLI 4T --pin --profile (--no-ktiled-down) ===
+我是LFM（Liquid Foundation Model），由Liquid AI构建，专注于高效、可在设备上运行的基础模型。
+=== UNO Q CLI 4T --pin --profile (--no-fuse-conv --no-ktiled-down) ===
+我是LFM（Liquid Foundation Model），由Liquid AI构建，专注于高效、可在设备上运行的基础模型。

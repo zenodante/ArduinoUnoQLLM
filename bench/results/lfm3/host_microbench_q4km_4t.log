@@ -1,0 +1,10 @@
+=== LFM3 Microbench: LFM3 1.7B (Q4_K_M) threads=4 iters=15 ===
+FFN Gate+Up+SiLU Q4K4 (2048->7680x2)     M=1 med=  0.179 ms  ( 18.19 MB, 101.34 GB/s)
+FFN Down Q6K8 (7680->2048, L0)           M=1 med=  0.087 ms  ( 16.96 MB, 195.47 GB/s)
+LM Head Raw GGUF Q6_K (2048->128000)     M=1 med=  4.852 ms  (215.04 MB,  44.32 GB/s)
+LM Head Gemma PackedQ6_8 1096B           M=1 med=  3.800 ms  (280.58 MB,  73.84 GB/s)
+LM Head Gemma PackedQ6_8 1096B           M=2 med=  3.875 ms  (280.58 MB,  72.41 GB/s)
+LM Head Gemma PackedQ6_8 1096B           M=4 med=  4.736 ms  (280.58 MB,  59.24 GB/s)
+LM Head MiniCPM PackedQ6K8 1104B         M=1 med=  3.840 ms  (282.62 MB,  73.61 GB/s)
+LM Head MiniCPM PackedQ6K8 1104B         M=2 med=  3.830 ms  (282.62 MB,  73.79 GB/s)
+LM Head Compact PackedQ6K6 848B          M=1 med=  2.891 ms  (217.09 MB,  75.09 GB/s)

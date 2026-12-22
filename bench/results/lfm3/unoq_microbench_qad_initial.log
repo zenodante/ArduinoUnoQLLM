@@ -1,0 +1,56 @@
+=== mem_bw check ===
+threads,total_mib,median_ms,min_ms,max_ms,median_gb_s,peak_gb_s,checksum_ok
+1,256,158.229,150.480,162.643,1.697,1.784,1
+2,256,58.953,55.591,63.054,4.553,4.829,1
+3,256,40.991,38.690,47.024,6.549,6.938,1
+4,256,37.931,31.348,48.677,7.077,8.563,1
+=== UNO Q microbench 4T --pin ===
+=== LFM3 Microbench: LFM3 1.7B QAD (Q4_0) threads=4 iters=15 ===
+FFN Gate+Up+SiLU Super8 (2048->7680x2)   M=1 med=  3.303 ms  ( 17.69 MB,   5.36 GB/s)
+FFN Gate+Up+SiLU Super8 (2048->7680x2)   M=2 med=  3.644 ms  ( 17.69 MB,   4.86 GB/s)
+FFN Gate+Up+SiLU Super8 (2048->7680x2)   M=4 med=  9.163 ms  ( 17.69 MB,   1.93 GB/s)
+FFN Down Raw Q4_0 A8 (7680->2048)        M=1 med=  3.032 ms  (  8.85 MB,   2.92 GB/s)
+FFN Down PackedQ4_4 72B (7680->2048)     M=1 med=  1.632 ms  (  8.85 MB,   5.42 GB/s)
+FFN Down Super8 untiled pf=0             M=1 med=  1.337 ms  (  8.85 MB,   6.62 GB/s)
+FFN Down Super8 untiled pf=1             M=1 med=  1.668 ms  (  8.85 MB,   5.31 GB/s)
+FFN Down Super8 untiled pf=2             M=1 med=  1.569 ms  (  8.85 MB,   5.64 GB/s)
+FFN Down Super8 untiled pf=4             M=1 med=  1.610 ms  (  8.85 MB,   5.49 GB/s)
+FFN Down Super8 K-tile=512               M=1 med=  1.599 ms  (  8.85 MB,   5.53 GB/s)
+FFN Down Super8 K-tile=1536              M=1 med=  1.596 ms  (  8.85 MB,   5.54 GB/s)
+FFN Down Super8 K-tile=1536              M=2 med=  1.801 ms  (  8.85 MB,   4.91 GB/s)
+ShortConv in_proj Super8 (2048->6144)    M=1 med=  1.280 ms  (  7.08 MB,   5.53 GB/s)
+ShortConv FUSED in+conv+A8 (2048->6144)  M=1 med=  1.377 ms  (  7.08 MB,   5.14 GB/s)
+Matvec Super8 (2048->2048)               M=1 med=  0.418 ms  (  2.36 MB,   5.64 GB/s)
+Matvec Super8 K/V (2048->512)            M=1 med=  0.076 ms  (  0.59 MB,   7.75 GB/s)
+LM Head Raw GGUF Q6_K (2048->128000)     M=1 med=169.391 ms  (215.04 MB,   1.27 GB/s)
+LM Head Gemma PackedQ6_8 1096B           M=1 med= 32.042 ms  (280.58 MB,   8.76 GB/s)
+LM Head Gemma PackedQ6_8 1096B           M=2 med= 52.383 ms  (280.58 MB,   5.36 GB/s)
+LM Head Gemma PackedQ6_8 1096B           M=4 med= 98.054 ms  (280.58 MB,   2.86 GB/s)
+LM Head MiniCPM PackedQ6K8 1104B         M=1 med= 32.483 ms  (282.62 MB,   8.70 GB/s)
+LM Head MiniCPM PackedQ6K8 1104B         M=2 med= 48.218 ms  (282.62 MB,   5.86 GB/s)
+LM Head Compact PackedQ6K6 848B          M=1 med= 44.805 ms  (217.09 MB,   4.85 GB/s)
+=== UNO Q microbench 1T --pin ===
+=== LFM3 Microbench: LFM3 1.7B QAD (Q4_0) threads=1 iters=10 ===
+FFN Gate+Up+SiLU Super8 (2048->7680x2)   M=1 med= 12.809 ms  ( 17.69 MB,   1.38 GB/s)
+FFN Gate+Up+SiLU Super8 (2048->7680x2)   M=2 med= 15.742 ms  ( 17.69 MB,   1.12 GB/s)
+FFN Gate+Up+SiLU Super8 (2048->7680x2)   M=4 med= 35.371 ms  ( 17.69 MB,   0.50 GB/s)
+FFN Down Raw Q4_0 A8 (7680->2048)        M=1 med= 12.394 ms  (  8.85 MB,   0.71 GB/s)
+FFN Down PackedQ4_4 72B (7680->2048)     M=1 med=  6.653 ms  (  8.85 MB,   1.33 GB/s)
+FFN Down Super8 untiled pf=0             M=1 med=  5.116 ms  (  8.85 MB,   1.73 GB/s)
+FFN Down Super8 untiled pf=1             M=1 med=  6.631 ms  (  8.85 MB,   1.33 GB/s)
+FFN Down Super8 untiled pf=2             M=1 med=  6.212 ms  (  8.85 MB,   1.42 GB/s)
+FFN Down Super8 untiled pf=4             M=1 med=  6.198 ms  (  8.85 MB,   1.43 GB/s)
+FFN Down Super8 K-tile=512               M=1 med=  6.363 ms  (  8.85 MB,   1.39 GB/s)
+FFN Down Super8 K-tile=1536              M=1 med=  6.316 ms  (  8.85 MB,   1.40 GB/s)
+FFN Down Super8 K-tile=1536              M=2 med=  7.789 ms  (  8.85 MB,   1.14 GB/s)
+ShortConv in_proj Super8 (2048->6144)    M=1 med=  4.906 ms  (  7.08 MB,   1.44 GB/s)
+ShortConv FUSED in+conv+A8 (2048->6144)  M=1 med=  5.572 ms  (  7.08 MB,   1.27 GB/s)
+Matvec Super8 (2048->2048)               M=1 med=  1.678 ms  (  2.36 MB,   1.41 GB/s)
+Matvec Super8 K/V (2048->512)            M=1 med=  0.309 ms  (  0.59 MB,   1.91 GB/s)
+LM Head Raw GGUF Q6_K (2048->128000)     M=1 med=688.004 ms  (215.04 MB,   0.31 GB/s)
+LM Head Gemma PackedQ6_8 1096B           M=1 med=135.429 ms  (280.58 MB,   2.07 GB/s)
+LM Head Gemma PackedQ6_8 1096B           M=2 med=201.936 ms  (280.58 MB,   1.39 GB/s)
+LM Head Gemma PackedQ6_8 1096B           M=4 med=342.420 ms  (280.58 MB,   0.82 GB/s)
+LM Head MiniCPM PackedQ6K8 1104B         M=1 med=143.240 ms  (282.62 MB,   1.97 GB/s)
+LM Head MiniCPM PackedQ6K8 1104B         M=2 med=182.666 ms  (282.62 MB,   1.55 GB/s)
+LM Head Compact PackedQ6K6 848B          M=1 med=201.690 ms  (217.09 MB,   1.08 GB/s)
