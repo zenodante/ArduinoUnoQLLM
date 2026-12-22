@@ -18,6 +18,7 @@ Measured on real UNO Q hardware (4 threads, FP16 KV cache, `C=1024`, pinned offi
 | Prompt-lookup speculative (`k=1`, repetitive text) | **4.617 tok/s** | 346.5 ms/round (`100%` acc) | **4.62×** |
 | **Long-context 32K (`--ctx 32768`, default `--kv auto`, `kv_len=32,700`)** | **1.540 tok/s** | 633.35 ms/tok (`114.38 MiB` KV) | **+16–33% vs FP16 KV** |
 | Prefill (128 / 512 tokens, L14-pruned chunked) | **20.60 / 20.36 tok/s** | 6.21 s / 25.15 s | — |
+| **Flash KV Cache Load (`--kv-cache` / `--kv-load`, 598-tok prefix)** | **27.7 ms load** (`9.88 MiB`) | `39.4 s → 0.028 s` (**1,422×**) | **0.00 ms** prefill on exact hit |
 
 - **Memory**: `VmRSS ≈ 1.52–1.56 GiB` at `C=1024` (**`MemAvailable ≈ 3.17–3.27 GiB`**), and **`1.59 GiB` `VmRSS` / `3.08 GiB` `MemAvailable`** at full **32K context** (`--kv q8`, `114.38 MiB` KV vs `198.38 MiB` FP16), `0 B` swap growth across 5-minute continuous soak (`2.96 tok/s` sustained avg, `76.1 °C` peak vs `90 °C` throttle trip, locked at `2.016 GHz`).
 - **Accuracy**:
@@ -43,7 +44,10 @@ Measured on real UNO Q hardware (4 threads, FP16 KV cache, `C=1024`, pinned offi
 - **Google Gemma 4 E2B Assistant MTP** (`src/e2b/assistant.*`):
   - Native zero-dependency safetensors loader + 4-layer 256-dim BF16 NEON path reusing target Layer 13/14 KV caches, with explicit prefetching and `--warm` arena residency (`8.5–11.3 ms/draft` on UNO Q).
   - Lossless 2,048-cluster × 128-row reordered BF16 output table (top-32 clusters = 2 MiB/step), zero-hurt `LookupDraft` (`ng >= 3`, `margin < 3.0`) hybrid rescue, and confidence-gated dynamic `k=1/2` (`--draft-k 2 --draft-min-gap 4.0`).
-- **Clean C11 static library API** (`src/e2b/c_api.h`, `build/a53/libe2b.a`) with streaming UTF-8 callbacks.
+- **Flash KV cache & session swap (`--kv-cache`, `--kv-load`, `--kv-save`, C11 `e2b_session_{save,load}_kv`)** (`src/e2b/session.*`):
+  - Checksummed atomic binary format (`E2BKV001`, 64-bit model fingerprint + fast word-level payload hash) serializing only the live `[0..pos)` global KV and logical chronological local sliding window (works across different `--ctx`/`--chunk` settings and converts seamlessly between FP16 and `Q8_0`).
+  - Supports **0-token instant resume** (`last_x_norm[0]` + `last_greedy_id` restored for Assistant MTP too) on exact prompt hits (`1,786 ms → 1.8 ms`, **992× faster TTFT**) and **shared system/document prefix reuse** across different user questions (`598-tok` doc `39.4 s → 27.7 ms`, **1,422×** prefill load speedup, 100% SHA-256 bit-exact).
+- **Clean C11 static library API** (`src/e2b/c_api.h`, `build/a53/libe2b.a`) with streaming UTF-8 callbacks and flash KV save/load swap.
 
 ## Quick Start
 
@@ -103,6 +107,26 @@ curl -fL -C - -o gemma-4-E2B-assistant.safetensors \
   --q4-cache q4_panels_v3.bin \
   --threads 4 --ctx 32768 --warm \
   --prompt "Summarize the key architecture trade-offs of running Gemma 4 E2B at 32K context on Cortex-A53." --max-tokens 128
+
+# Flash KV cache for repeated prompts (0-token instant resume on hit, SHA-256 bit-exact with Assistant)
+./e2b_cli gemma-4-E2B_q4_0-it.gguf \
+  --head-cache head_q6_8.bin --q4-cache q4_panels_v3.bin \
+  --assistant gemma-4-E2B-assistant.safetensors --assistant-cache assistant_clusters.bin \
+  --kv-cache prompt.kv --threads 4 --ctx 4096 --warm \
+  --prompt "Write a concise C function to parse an integer from a string without atoi." --max-tokens 64
+
+# Pre-bake a long system/document KV prefix once, then query with different questions from flash (~28 ms load vs ~40 s prefill)
+./e2b_cli gemma-4-E2B_q4_0-it.gguf \
+  --head-cache head_q6_8.bin --q4-cache q4_panels_v3.bin \
+  --threads 4 --ctx 4096 --warm --system "<long document or system instructions>" \
+  --max-tokens 0 --kv-save sys_doc.kv
+
+./e2b_cli gemma-4-E2B_q4_0-it.gguf \
+  --head-cache head_q6_8.bin --q4-cache q4_panels_v3.bin \
+  --assistant gemma-4-E2B-assistant.safetensors --assistant-cache assistant_clusters.bin \
+  --threads 4 --ctx 4096 --warm --kv-load sys_doc.kv \
+  --system "<long document or system instructions>" \
+  --prompt "What CPU frequency does Arduino UNO Q run at?" --max-tokens 64
 ```
 
 ## Project Layout

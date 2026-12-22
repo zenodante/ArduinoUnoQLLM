@@ -1,5 +1,6 @@
 #include "e2b/c_api.h"
 
+#include <algorithm>
 #include <cstdio>
 #include <cstring>
 #include <exception>
@@ -142,6 +143,48 @@ void e2b_session_destroy(e2b_session_t *session) {
     delete session;
 }
 
+int e2b_session_save_kv(e2b_engine_t *engine,
+                        const e2b_session_t *session,
+                        const char *path,
+                        char *err_buf, size_t err_buf_len) {
+    try {
+        if (!engine || !session || !path) {
+            write_err(err_buf, err_buf_len, "invalid arguments");
+            return -1;
+        }
+        auto r = session->session.save_kv_cache(engine->model, path);
+        if (!r.ok) {
+            write_err(err_buf, err_buf_len, r.error.c_str());
+            return -1;
+        }
+        return r.saved_tokens;
+    } catch (const std::exception &e) {
+        write_err(err_buf, err_buf_len, e.what());
+        return -1;
+    }
+}
+
+int e2b_session_load_kv(e2b_engine_t *engine,
+                        e2b_session_t *session,
+                        const char *path,
+                        char *err_buf, size_t err_buf_len) {
+    try {
+        if (!engine || !session || !path) {
+            write_err(err_buf, err_buf_len, "invalid arguments");
+            return -1;
+        }
+        auto r = session->session.load_kv_cache(engine->model, path, nullptr, true);
+        if (!r.hit) {
+            write_err(err_buf, err_buf_len, r.reason.c_str());
+            return -1;
+        }
+        return r.restored_tokens;
+    } catch (const std::exception &e) {
+        write_err(err_buf, err_buf_len, e.what());
+        return -1;
+    }
+}
+
 int e2b_generate_chat(e2b_engine_t *engine,
                       e2b_session_t *session,
                       const char *system_prompt,
@@ -171,8 +214,27 @@ int e2b_generate_chat(e2b_engine_t *engine,
         std::string prompt_str = e2b::Tokenizer::format_chat(turns, true, false);
         auto ids = engine->tokenizer.encode(prompt_str, false);
 
-        session->session.reset();
-        int32_t next_id = engine->engine.prefill(session->session, ids, sp, true);
+        int32_t next_id = -1;
+        const int cur_pos = session->session.pos();
+        const auto &cur_toks = session->session.tokens();
+        bool reused_prefix = false;
+        if (cur_pos > 0 && cur_pos <= int(ids.size()) && int(cur_toks.size()) >= cur_pos &&
+            std::equal(cur_toks.begin(), cur_toks.begin() + cur_pos, ids.begin())) {
+            reused_prefix = true;
+            if (cur_pos == int(ids.size()) && sp.greedy && session->session.has_last_state()) {
+                next_id = session->session.last_greedy_id();
+            } else if (cur_pos < int(ids.size())) {
+                std::vector<int32_t> suffix(ids.begin() + cur_pos, ids.end());
+                next_id = engine->engine.prefill(session->session, suffix, sp, true);
+            } else {
+                session->session.reset();
+                reused_prefix = false;
+            }
+        }
+        if (!reused_prefix) {
+            if (session->session.pos() != 0) session->session.reset();
+            next_id = engine->engine.prefill(session->session, ids, sp, true);
+        }
         if (max_tokens <= 0 || engine->tokenizer.is_stop_token(next_id)) return 0;
 
         e2b::Utf8StreamDecoder dec(engine->tokenizer, true);

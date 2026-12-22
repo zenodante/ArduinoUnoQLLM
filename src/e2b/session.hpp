@@ -3,6 +3,7 @@
 #include <array>
 #include <cstdint>
 #include <random>
+#include <string>
 #include <vector>
 
 #include "e2b/model_view.hpp"
@@ -24,6 +25,27 @@ struct SessionConfig {
     uint64_t seed = 42;
 };
 
+struct KvCacheSaveResult {
+    bool ok = false;
+    int saved_tokens = 0;
+    size_t bytes_written = 0;
+    double save_ms = 0.0;
+    std::string mode;
+    std::string error;
+};
+
+struct KvCacheLoadResult {
+    bool hit = false;
+    bool exact_hit = false;
+    int restored_tokens = 0;
+    int cached_tokens = 0;
+    int32_t last_greedy_id = -1;
+    size_t bytes_read = 0;
+    double load_ms = 0.0;
+    std::string mode;
+    std::string reason;
+};
+
 // Holds all per-conversation mutable state:
 // - 15 physical KV caches (12 local sliding-window ring buffers, 3 global linear buffers)
 // - Precomputed RoPE sin/cos tables for local (D=256) and global (D=512, 64 rot pairs)
@@ -34,7 +56,33 @@ public:
     void reset();
 
     int pos() const { return pos_; }
-    void set_pos(int p) { pos_ = p; }
+    void set_pos(int p) {
+        if (p < 0) p = 0;
+        const bool rollback = (p < pos_);
+        pos_ = p;
+        if (rollback && int(tokens_.size()) > pos_) tokens_.resize(size_t(pos_));
+        if (pos_ == 0) {
+            tokens_.clear();
+            has_last_state_ = false;
+            last_greedy_id_ = -1;
+        }
+    }
+    void record_token(int abs_pos, int32_t token_id) {
+        if (abs_pos < 0) return;
+        if (abs_pos >= int(tokens_.size())) tokens_.resize(size_t(abs_pos + 1), -1);
+        tokens_[size_t(abs_pos)] = token_id;
+    }
+    const std::vector<int32_t> &tokens() const { return tokens_; }
+    void set_last_greedy_state(int32_t next_id) {
+        last_greedy_id_ = next_id;
+        has_last_state_ = (next_id >= 0);
+    }
+    void clear_last_greedy_state() {
+        last_greedy_id_ = -1;
+        has_last_state_ = false;
+    }
+    bool has_last_state() const { return has_last_state_; }
+    int32_t last_greedy_id() const { return last_greedy_id_; }
     int max_context() const { return cfg_.max_context; }
     int max_chunk() const { return cfg_.max_chunk; }
     int local_ring_cap() const { return local_ring_cap_; }
@@ -88,6 +136,19 @@ public:
 
     size_t kv_bytes() const;
 
+    // Flash KV cache / swap: atomic save & verified load (supports exact & prefix match across
+    // different --ctx/--chunk settings and seamless FP16 <-> Q8_0 conversion).
+    static uint64_t model_fingerprint(const ModelView &model);
+    KvCacheSaveResult save_kv_cache(const ModelView &model,
+                                    const std::string &path,
+                                    int hidden_slot = 0,
+                                    int32_t override_last_greedy_id = -1,
+                                    bool include_last_state = true) const;
+    KvCacheLoadResult load_kv_cache(const ModelView &model,
+                                    const std::string &path,
+                                    const std::vector<int32_t> *target_ids = nullptr,
+                                    bool allow_exact_last_state = true);
+
     std::mt19937_64 &rng() { return rng_; }
 
     // Reusable single-token decode scratch buffers (avoid allocations in hot path)
@@ -131,6 +192,10 @@ private:
     int promoted_at_pos_ = -1;
     double promote_ms_ = 0.0;
     int rope_table_len_ = 0;
+    int sliding_window_ = 512;
+    std::vector<int32_t> tokens_;
+    int32_t last_greedy_id_ = -1;
+    bool has_last_state_ = false;
     std::array<KvLayer, 15> kv_{};
     std::vector<float> rope_local_cos_;
     std::vector<float> rope_local_sin_;
@@ -148,6 +213,7 @@ private:
     std::mt19937_64 rng_{42};
 
     void alloc_global_fp16(int cap);
+    void alloc_global_q8(int cap);
     void fill_local_rope(int abs_pos) const;
     void fill_global_rope(int abs_pos) const;
 };

@@ -1324,6 +1324,7 @@ int32_t Engine::prefill(Session &sess,
     auto t_total = Clock::now();
     const int n = int(ids.size());
     const int start_pos = sess.pos();
+    for (int i = 0; i < n; ++i) sess.record_token(start_pos + i, ids[size_t(i)]);
     const bool prune = opts_.prune_prefill_l14 && !(dumper && dumper->enabled);
 
     if (!prune) {
@@ -1435,6 +1436,10 @@ int32_t Engine::prefill(Session &sess,
     int32_t next_id = -1;
     if (compute_logits) {
         next_id = run_lm_head(sess, sess.x.data(), samp, timing, dumper);
+        if (samp.greedy) sess.set_last_greedy_state(next_id);
+        else sess.clear_last_greedy_state();
+    } else {
+        sess.clear_last_greedy_state();
     }
     if (timing) timing->total_ms += ms_since(t_total);
     return next_id;
@@ -1448,6 +1453,7 @@ int32_t Engine::decode_step(Session &sess, int32_t token_id,
     sess.ensure_kv_capacity(sess.pos() + 1, sess.pos());
     auto t_total = Clock::now();
     const int abs_pos = sess.pos();
+    sess.record_token(abs_pos, token_id);
 
     auto t0 = Clock::now();
     compute_ple_range(token_id, 0, 35, sess.x.data(), sess.ple.data(), true);
@@ -1459,6 +1465,8 @@ int32_t Engine::decode_step(Session &sess, int32_t token_id,
     }
     sess.set_pos(abs_pos + 1);
     int32_t next_id = run_lm_head(sess, sess.x.data(), samp, timing, nullptr);
+    if (samp.greedy) sess.set_last_greedy_state(next_id);
+    else sess.clear_last_greedy_state();
     if (timing) timing->total_ms += ms_since(t_total);
     return next_id;
 }
@@ -1492,6 +1500,7 @@ void Engine::verify_step(Session &sess, const int32_t *tokens, int M,
 
     auto t_total = Clock::now();
     const int abs_pos0 = sess.pos();
+    for (int m = 0; m < M; ++m) sess.record_token(abs_pos0 + m, tokens[m]);
 
     std::array<float, 1536> xs[3];
     std::vector<float> ples[3];

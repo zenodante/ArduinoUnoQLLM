@@ -70,6 +70,9 @@ int main(int argc, char **argv) try {
                   << "  --chunk <B>               Prefill chunk size (default 16)\n"
                   << "  --kv <auto|fp16|q8|fp32>  KV precision (default auto: FP16 < threshold, Q8_0 >= threshold)\n"
                   << "  --kv-q8-threshold <N>     Auto-switch threshold in tokens (default 2048)\n"
+                  << "  --kv-cache <path>         Flash prompt KV cache (auto-loads matching prefix, saves after prefill)\n"
+                  << "  --kv-load <path>          Read-only load KV prefix/session from flash\n"
+                  << "  --kv-save <path>          Save KV state to flash (after prefill if --max-tokens 0, else after decode)\n"
                   << "  --backend <scalar|neon_fp32|neon_a8> (default neon_a8)\n"
                   << "  --no-unpack-head          Disable Q6<8> +96 MiB head packing\n"
                   << "  --head-cache <path>       Optional mmap sidecar file for Q6<8> head\n"
@@ -103,6 +106,9 @@ int main(int argc, char **argv) try {
     std::string q4_cache;
     std::string assistant_path;
     std::string assistant_cache;
+    std::string kv_cache_path;
+    std::string kv_load_path;
+    std::string kv_save_path;
     int max_tokens = 64;
     int ctx = 1024;
     int threads = 4;
@@ -147,6 +153,9 @@ int main(int argc, char **argv) try {
             else if (kv == "fp16") kv_prec = KvPrecision::FP16;
             else throw std::runtime_error("unknown --kv precision: " + kv);
         } else if (a == "--kv-q8-threshold") kv_q8_threshold = std::stoi(next());
+        else if (a == "--kv-cache") kv_cache_path = next();
+        else if (a == "--kv-load") kv_load_path = next();
+        else if (a == "--kv-save") kv_save_path = next();
         else if (a == "--backend") {
             std::string b = next();
             if (b == "scalar") backend = Backend::ScalarFP32;
@@ -196,8 +205,15 @@ int main(int argc, char **argv) try {
     double load_ms = std::chrono::duration<double, std::milli>(Clock::now() - t_load0).count();
 
     std::vector<int32_t> input_ids;
+    bool prefix_only_bake = false;
     if (!ids_str.empty()) {
         input_ids = parse_ids(ids_str);
+    } else if (!system_prompt.empty() && prompt.empty() && max_tokens == 0) {
+        // Pre-baking a reusable system/document KV prefix without appending an empty user turn
+        std::vector<ChatTurn> turns = {{"system", system_prompt}};
+        std::string formatted = Tokenizer::format_chat(turns, false, false);
+        input_ids = tok.encode(formatted, false);
+        prefix_only_bake = true;
     } else {
         if (prompt.empty()) prompt = "Hello, Arduino!";
         std::vector<ChatTurn> turns;
@@ -524,14 +540,76 @@ int main(int argc, char **argv) try {
 
     CheckpointDumper dumper{dump_dir, !dump_dir.empty()};
     StepTiming t_prefill{};
-    int32_t next_id = engine.prefill(sess, input_ids, samp, true, &t_prefill, &dumper);
+    KvCacheLoadResult kv_lr{};
+    const std::string &load_path = !kv_load_path.empty() ? kv_load_path : kv_cache_path;
+    if (!load_path.empty() && !dumper.enabled) {
+        kv_lr = sess.load_kv_cache(mv, load_path, &input_ids, samp.greedy && !prefix_only_bake);
+        if (kv_lr.hit) {
+            std::cerr << "[kv-cache] HIT path=" << load_path
+                      << " restored=" << kv_lr.restored_tokens << "/" << input_ids.size()
+                      << " (cached=" << kv_lr.cached_tokens << ", exact=" << (kv_lr.exact_hit ? 1 : 0)
+                      << ", mode=" << kv_lr.mode << ", read=" << std::fixed << std::setprecision(2)
+                      << (double(kv_lr.bytes_read) / (1024.0 * 1024.0)) << " MiB, load="
+                      << std::setprecision(1) << kv_lr.load_ms << " ms)\n";
+        } else {
+            std::cerr << "[kv-cache] MISS path=" << load_path << " reason=" << kv_lr.reason << "\n";
+        }
+    }
 
-    std::cerr << "[prefill] tokens=" << input_ids.size()
-              << " total=" << std::fixed << std::setprecision(2) << t_prefill.total_ms << " ms"
-              << " (" << (double(input_ids.size()) * 1000.0 / t_prefill.total_ms) << " tok/s)"
-              << " first_id=" << next_id << "\n";
+    int32_t next_id = -1;
+    const int prefill_skipped = kv_lr.hit ? kv_lr.restored_tokens : 0;
+    const bool want_logits = !prefix_only_bake;
+    if (kv_lr.hit && kv_lr.exact_hit && want_logits) {
+        next_id = kv_lr.last_greedy_id;
+        std::cerr << "[prefill] tokens=0 (cached=" << prefill_skipped
+                  << ") total=0.00 ms first_id=" << next_id << "\n";
+    } else if (prefill_skipped < int(input_ids.size())) {
+        std::vector<int32_t> suffix(input_ids.begin() + prefill_skipped, input_ids.end());
+        next_id = engine.prefill(sess, suffix, samp, want_logits, &t_prefill, &dumper);
+        std::cerr << "[prefill] tokens=" << suffix.size();
+        if (prefill_skipped > 0) std::cerr << " (cached=" << prefill_skipped << ")";
+        std::cerr << " total=" << std::fixed << std::setprecision(2) << t_prefill.total_ms << " ms";
+        if (t_prefill.total_ms > 0.0) {
+            std::cerr << " (" << (double(suffix.size()) * 1000.0 / t_prefill.total_ms) << " tok/s)";
+        }
+        std::cerr << " first_id=" << next_id << "\n";
+    } else {
+        std::cerr << "[prefill] tokens=0 (cached=" << prefill_skipped << ") total=0.00 ms\n";
+    }
 
-    if (max_tokens <= 0) return 0;
+    if (!kv_cache_path.empty() && (!kv_lr.hit || !kv_lr.exact_hit || kv_lr.restored_tokens < int(input_ids.size()))) {
+        auto sr = sess.save_kv_cache(mv, kv_cache_path, 0,
+                                     (want_logits && samp.greedy) ? next_id : -1,
+                                     want_logits && samp.greedy);
+        if (sr.ok) {
+            std::cerr << "[kv-cache] SAVED path=" << kv_cache_path
+                      << " tokens=" << sr.saved_tokens << " mode=" << sr.mode
+                      << " size=" << std::fixed << std::setprecision(2)
+                      << (double(sr.bytes_written) / (1024.0 * 1024.0)) << " MiB save="
+                      << std::setprecision(1) << sr.save_ms << " ms\n";
+        } else {
+            std::cerr << "[kv-cache] SAVE_FAILED path=" << kv_cache_path << " err=" << sr.error << "\n";
+        }
+    }
+
+    if (max_tokens <= 0) {
+        if (!kv_save_path.empty()) {
+            auto sr = sess.save_kv_cache(mv, kv_save_path, 0,
+                                         (want_logits && samp.greedy) ? next_id : -1,
+                                         want_logits && samp.greedy);
+            if (sr.ok) {
+                std::cerr << "[kv-save] SAVED path=" << kv_save_path
+                          << " tokens=" << sr.saved_tokens << " mode=" << sr.mode
+                          << " size=" << std::fixed << std::setprecision(2)
+                          << (double(sr.bytes_written) / (1024.0 * 1024.0)) << " MiB save="
+                          << std::setprecision(1) << sr.save_ms << " ms\n";
+            } else {
+                std::cerr << "[kv-save] SAVE_FAILED path=" << kv_save_path << " err=" << sr.error << "\n";
+                return 1;
+            }
+        }
+        return 0;
+    }
 
     Utf8StreamDecoder stream(tok, true);
     std::vector<int32_t> history = input_ids;
@@ -707,6 +785,18 @@ int main(int argc, char **argv) try {
                   << " (kv=" << std::fixed << std::setprecision(2)
                   << (double(sess.kv_bytes()) / (1024.0 * 1024.0))
                   << " MiB, promote=" << std::setprecision(1) << sess.promote_ms() << " ms)\n";
+    }
+    if (!kv_save_path.empty()) {
+        auto sr = sess.save_kv_cache(mv, kv_save_path, hidden_slot, -1, false);
+        if (sr.ok) {
+            std::cerr << "[kv-save] SAVED session path=" << kv_save_path
+                      << " tokens=" << sr.saved_tokens << " mode=" << sr.mode
+                      << " size=" << std::fixed << std::setprecision(2)
+                      << (double(sr.bytes_written) / (1024.0 * 1024.0)) << " MiB save="
+                      << std::setprecision(1) << sr.save_ms << " ms\n";
+        } else {
+            std::cerr << "[kv-save] SAVE_FAILED path=" << kv_save_path << " err=" << sr.error << "\n";
+        }
     }
     print_linux_mem_thermal(std::cerr, "after_decode");
     return 0;

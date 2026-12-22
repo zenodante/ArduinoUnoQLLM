@@ -60,6 +60,17 @@ void e2b_session_reset(e2b_session_t *session);
 int e2b_session_pos(const e2b_session_t *session);
 void e2b_session_destroy(e2b_session_t *session);
 
+// Flash KV cache / swap: save or restore full session KV cache + token history atomically.
+// Returns number of saved/restored tokens (>= 0), or -1 on error.
+int e2b_session_save_kv(e2b_engine_t *engine,
+                        const e2b_session_t *session,
+                        const char *path,
+                        char *err_buf, size_t err_buf_len);
+int e2b_session_load_kv(e2b_engine_t *engine,
+                        e2b_session_t *session,
+                        const char *path,
+                        char *err_buf, size_t err_buf_len);
+
 // Single-turn text chat convenience API with streaming UTF-8 callback.
 // Returns number of generated tokens (>= 0), or -1 on error.
 int e2b_generate_chat(e2b_engine_t *engine,

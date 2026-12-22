@@ -1,0 +1,75 @@
+=== 1. Pre-bake ~600-token System Document (FP16) to UNO Q eMMC Flash ===
+[init] load=1109.1 ms, warm_hot=304.3 ms
+[engine] init_pack=0.3 ms, kv=18.38 MiB (auto:fp16, q8>=2048)
+[after_init] VmRSS:	 1556040 kB | MemAvailable:    3332936 kB | SwapFree:        1744148 kB/SwapTotal:       1877852 kB | freq=2016000 | cpu_temp=38000
+[prefill] tokens=598 total=39396.08 ms (15.18 tok/s) first_id=-1
+[kv-save] SAVED path=/home/arduino/e2b/test_sys_fp16.kv tokens=598 mode=fp16 size=9.88 MiB save=31.5 ms
+=== 2. Reuse Flash KV for Q1 (with Assistant dyn k=1/2) ===
+[init] load=1008.4 ms, warm_hot=330.8 ms
+[engine] init_pack=0.3 ms, kv=18.38 MiB (auto:fp16, q8>=2048), assistant_init=0.6 ms (draft_k=2)
+[after_init] VmRSS:	 1709112 kB | MemAvailable:    3332564 kB | SwapFree:        1744148 kB/SwapTotal:       1877852 kB | freq=2016000 | cpu_temp=46200
+[kv-cache] HIT path=/home/arduino/e2b/test_sys_fp16.kv restored=598/622 (cached=598, exact=0, mode=fp16, read=9.88 MiB, load=27.7 ms)
+[prefill] tokens=24 (cached=598) total=1931.82 ms (12.42 tok/s) first_id=818
+[decode] emitted=18 rounds=9 tok/s=3.579 round_p50=494.45 ms round_p95=637.01 ms
+[breakdown ms/round] ple=19.27 attn_proj=70.94 attn_core=90.53 ffn=236.17 ple_inj=24.85 lm_head=63.74
+[ffn-split ms/round] gu_L0-14=45.75 down_L0-14=26.88 gu_L15-34=102.88 down_L15-34=58.86 other=1.57
+[assistant] rounds=9 proposed=12 accepted=9 accept_rate=75.0% avg_commit=1.89 draft_ms/round=21.77
+[after_decode] VmRSS:	 1722372 kB | MemAvailable:    3334040 kB | SwapFree:        1744148 kB/SwapTotal:       1877852 kB | freq=2016000 | cpu_temp=61000
+=== 3. Reuse Same Flash KV for Q2 (different question, Assistant dyn k=1/2) ===
+[init] load=942.9 ms, warm_hot=331.0 ms
+[engine] init_pack=0.4 ms, kv=18.38 MiB (auto:fp16, q8>=2048), assistant_init=0.7 ms (draft_k=2)
+[after_init] VmRSS:	 1709112 kB | MemAvailable:    3307364 kB | SwapFree:        1744148 kB/SwapTotal:       1877852 kB | freq=2016000 | cpu_temp=48400
+[kv-cache] HIT path=/home/arduino/e2b/test_sys_fp16.kv restored=598/621 (cached=598, exact=0, mode=fp16, read=9.88 MiB, load=31.2 ms)
+[prefill] tokens=23 (cached=598) total=1950.12 ms (11.79 tok/s) first_id=818
+[decode] emitted=16 rounds=6 tok/s=4.543 round_p50=555.65 ms round_p95=641.73 ms
+[breakdown ms/round] ple=16.41 attn_proj=73.67 attn_core=96.80 ffn=245.76 ple_inj=23.55 lm_head=69.65
+[ffn-split ms/round] gu_L0-14=40.86 down_L0-14=25.82 gu_L15-34=108.64 down_L15-34=68.39 other=1.78
+[assistant] rounds=6 proposed=10 accepted=10 accept_rate=100.0% avg_commit=2.50 draft_ms/round=23.92
+[after_decode] VmRSS:	 1722400 kB | MemAvailable:    3312280 kB | SwapFree:        1744148 kB/SwapTotal:       1877852 kB | freq=2016000 | cpu_temp=61300
+=== 4. Pre-bake Same ~600-token System Document in Q8_0 (smaller flash file) + Reload ===
+[init] load=946.2 ms, warm_hot=299.1 ms
+[engine] init_pack=0.2 ms, kv=114.38 MiB (q8)
+[after_init] VmRSS:	 1627796 kB | MemAvailable:    3233336 kB | SwapFree:        1744144 kB/SwapTotal:       1877852 kB | freq=2016000 | cpu_temp=48700
+[prefill] tokens=598 total=37983.47 ms (15.74 tok/s) first_id=-1
+[kv-save] SAVED path=/home/arduino/e2b/test_sys_q8.kv tokens=598 mode=q8 size=8.35 MiB save=18.2 ms
+[init] load=974.7 ms, warm_hot=769.0 ms
+[engine] init_pack=0.3 ms, kv=18.38 MiB (auto:fp16, q8>=2048), assistant_init=0.6 ms (draft_k=2)
+[after_init] VmRSS:	 1709224 kB | MemAvailable:    3336932 kB | SwapFree:        1744136 kB/SwapTotal:       1877852 kB | freq=2016000 | cpu_temp=50600
+[kv-cache] HIT path=/home/arduino/e2b/test_sys_q8.kv restored=598/622 (cached=598, exact=0, mode=q8, read=8.35 MiB, load=191.8 ms)
+[prefill] tokens=24 (cached=598) total=2345.77 ms (10.23 tok/s) first_id=818
+[decode] emitted=18 rounds=8 tok/s=3.685 round_p50=571.10 ms round_p95=627.48 ms
+[breakdown ms/round] ple=26.58 attn_proj=76.26 attn_core=86.93 ffn=272.21 ple_inj=26.47 lm_head=67.07
+[ffn-split ms/round] gu_L0-14=40.88 down_L0-14=24.27 gu_L15-34=129.09 down_L15-34=76.06 other=1.65
+[assistant] rounds=8 proposed=12 accepted=10 accept_rate=83.3% avg_commit=2.12 draft_ms/round=20.63
+[after_decode] VmRSS:	 1820692 kB | MemAvailable:    3248104 kB | SwapFree:        1743388 kB/SwapTotal:       1877852 kB | freq=2016000 | cpu_temp=63500
+=== 5. Exact Repeated Prompt (--kv-cache) Cold vs Hot Hit + SHA-256 Verification ===
+--- Cold run ---
+[init] load=995.1 ms, warm_hot=324.8 ms
+[engine] init_pack=0.3 ms, kv=12.38 MiB (auto:fp16), assistant_init=0.6 ms (draft_k=2)
+[after_init] VmRSS:	 1698336 kB | MemAvailable:    3344324 kB | SwapFree:        1743404 kB/SwapTotal:       1877852 kB | freq=2016000 | cpu_temp=50300
+[kv-cache] MISS path=/home/arduino/e2b/test_exact.kv reason=not_found
+[prefill] tokens=29 total=1786.04 ms (16.24 tok/s) first_id=8291
+[kv-cache] SAVED path=/home/arduino/e2b/test_exact.kv tokens=29 mode=fp16 size=0.52 MiB save=2.1 ms
+[decode] emitted=48 rounds=28 tok/s=4.499 round_p50=341.72 ms round_p95=461.00 ms
+[breakdown ms/round] ple=8.40 attn_proj=51.36 attn_core=15.84 ffn=202.59 ple_inj=21.04 lm_head=57.78
+[ffn-split ms/round] gu_L0-14=34.73 down_L0-14=19.33 gu_L15-34=95.25 down_L15-34=51.69 other=1.37
+[assistant] rounds=27 proposed=29 accepted=19 accept_rate=65.5% avg_commit=1.68 draft_ms/round=16.28
+[after_decode] VmRSS:	 1712836 kB | MemAvailable:    3353824 kB | SwapFree:        1743404 kB/SwapTotal:       1877852 kB | freq=2016000 | cpu_temp=64800
+--- Hot flash hit ---
+[init] load=959.1 ms, warm_hot=324.6 ms
+[engine] init_pack=0.3 ms, kv=12.38 MiB (auto:fp16), assistant_init=0.6 ms (draft_k=2)
+[after_init] VmRSS:	 1698336 kB | MemAvailable:    3338136 kB | SwapFree:        1743404 kB/SwapTotal:       1877852 kB | freq=2016000 | cpu_temp=53100
+[kv-cache] HIT path=/home/arduino/e2b/test_exact.kv restored=29/29 (cached=29, exact=1, mode=fp16, read=0.52 MiB, load=1.8 ms)
+[prefill] tokens=0 (cached=29) total=0.00 ms first_id=8291
+[decode] emitted=48 rounds=28 tok/s=4.413 round_p50=341.12 ms round_p95=477.72 ms
+[breakdown ms/round] ple=9.39 attn_proj=53.44 attn_core=16.51 ffn=204.36 ple_inj=21.16 lm_head=58.21
+[ffn-split ms/round] gu_L0-14=37.03 down_L0-14=20.42 gu_L15-34=94.11 down_L15-34=51.24 other=1.34
+[assistant] rounds=27 proposed=29 accepted=19 accept_rate=65.5% avg_commit=1.68 draft_ms/round=17.50
+[after_decode] VmRSS:	 1712488 kB | MemAvailable:    3345472 kB | SwapFree:        1743404 kB/SwapTotal:       1877852 kB | freq=2016000 | cpu_temp=67000
+--- SHA-256 (cold vs hot exact hit with Assistant) ---
+2858d91f16e81a2bf5ae319e922e64ced88d2cff1e6e3307bd6ff978ba1a1e99  /tmp/kv_exact_cold.txt
+2858d91f16e81a2bf5ae319e922e64ced88d2cff1e6e3307bd6ff978ba1a1e99  /tmp/kv_exact_hot.txt
+=== 6. Flash File Sizes ===
+-rw-rw-r-- 1 arduino arduino 529K Dec 22 00:57 /home/arduino/e2b/test_exact.kv
+-rw-rw-r-- 1 arduino arduino 9.9M Dec 22 00:56 /home/arduino/e2b/test_sys_fp16.kv
+-rw-rw-r-- 1 arduino arduino 8.4M Dec 22 00:57 /home/arduino/e2b/test_sys_q8.kv

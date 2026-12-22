@@ -168,6 +168,25 @@
 | `--ctx 32768` · `kv_len=32,700`（超长预填充直接升级） | **18.38 MiB** | `auto:q8` (`114.38 MiB`) | **136.6 ms** (`pos=0`) | **1.540 tok/s** (`633.4 ms`) | 3.06 GiB | `56.0 °C`, `2.016 GHz` |
 | `--ctx 32768 --kv-q8-threshold 48` + Assistant (`CODE`, 64 tok) | **6.66 MiB** | `auto:q8` (`114.38 MiB`) | **111.2 ms** (`pos=48`) | **4.657 tok/s** (`k=0`: `3.506`) | 3.08 GiB | `k=0` 与 `dyn k=1/2` SHA-256 **100% 一致** |
 
+### 3.6 KV 闪存缓存与会话交换（Flash KV Cache / Swap）实测
+
+为避免重复性预填充（重复系统提示词、长文档多轮问答或 4 GB 板上多会话切换）反复消耗数十秒 CPU 预填充时间，在 [src/e2b/session.cpp](../src/e2b/session.cpp)、[app/e2b_cli.cpp](../app/e2b_cli.cpp) 与 [src/e2b/c_api.h](../src/e2b/c_api.h) 中实现了基于闪存的原子 KV 缓存与交换机制（完整板端日志见 [bench/results/kv_flash_cache_unoq.log](../bench/results/kv_flash_cache_unoq.log)）：
+
+- **二进制格式 `E2BKV001`**：包含 64 位模型指纹（防止错载其他模型权重）、按逻辑时间序保存的局部滑窗 KV（跨不同 `--ctx`/`--chunk` 参数无缝加载）、仅保存有效 `[0..pos)` 长度的全局 KV（支持 FP16 / `Q8_0` / FP32 加载时自动互转）、可选末位 `last_x_norm` + `last_greedy_id`（支持完全命中时 **0-token 预填充 + Assistant 首步即推测**），以及 64 位流式负载校验和与临时文件原子 `rename`（断电/损坏文件自动拒绝并安全回退）。
+- **三种使用模式**：`--kv-cache <path>`（自动读取最长有效前缀 + 预填充后原子落盘）、`--kv-load <path>`（只读共享长系统提示词/文档前缀）、`--kv-save <path>`（`--max-tokens 0` 离线预烘焙，或解码后保存完整会话以供闪存交换），C11 接口同步提供 `e2b_session_save_kv` / `e2b_session_load_kv`。
+
+#### UNO Q 实机 eMMC 闪存缓存对比（4 核 `2.016 GHz`, `--warm`）
+
+| 场景 | 闪存文件大小 | 冷预填充耗时 | 落盘耗时 | 闪存加载耗时 | 增量后缀预填充 | 首字延迟提速 / 等价性 |
+|---|---:|---:|---:|---:|---:|---|
+| 598 tok 长系统文档预烘焙 (FP16) | 9.88 MiB | 39,396.1 ms | **31.5 ms** | — | — | `max-tokens 0` 跳过 L15-34 与输出头 |
+| 复用于新问题 Q1 (+24 tok, Assistant) | 9.88 MiB | ~41.3 s | — | **27.7 ms** | 1,931.8 ms | KV 加载 **1,422×** / 端到端 TTFT **21.1×** (`3.579 tok/s`) |
+| 复用于新问题 Q2 (+23 tok, Assistant) | 9.88 MiB | ~41.3 s | — | **31.2 ms** | 1,950.1 ms | 同一份闪存 KV 零修改复用 (`4.543 tok/s`, 100% 接受率) |
+| 598 tok 长系统文档 (`Q8_0` 闪存文件) | **8.35 MiB** | 37,983.5 ms | **18.2 ms** | 191.8 ms\* | 2,345.8 ms | `Q8_0` 文件更小（32K 省 42%），加载后 `3.685 tok/s` |
+| 29 tok 重复提示词精确命中 (`--kv-cache`, Assistant) | 0.52 MiB | 1,786.0 ms | **2.1 ms** | **1.8 ms** | **0.00 ms (0 tok)** | TTFT **992×**，冷/热输出 SHA-256 **100% 一致** (`2858d91f...`) |
+
+> \* 注：`Q8_0` 加载测试中目标会话为 `--ctx 32768 --kv auto`，`191.8 ms` 中包含一次性向 Linux 预分配 `108 MiB` 32K 全局 `Q8_0` 缓冲的时间；实际 8.35 MiB 读盘与校验仅 ~20 ms。
+
 ---
 
 ## 4. 内存预算与持续稳定性测试 (M4)
@@ -219,7 +238,16 @@ scp build/a53/e2b_cli build/a53/e2b_inspect build/a53/mem_bw arduino@<UNO_Q_IP>:
   --threads 4 --ctx 32768 --warm \
   --prompt "Summarize the key architecture trade-offs of running Gemma 4 E2B at 32K context on Cortex-A53." --max-tokens 128
 
-# 6. 板端 15 分钟完整稳定性长测命令
+# 6. KV 闪存缓存（重复提示词 0-token 秒开；或 --max-tokens 0 --kv-save 预烘焙长系统文档供 --kv-load 复用）
+~/e2b/bin/e2b_cli ~/e2b/gemma-4-E2B_q4_0-it.gguf \
+  --head-cache ~/e2b/head_q6_8.bin \
+  --q4-cache ~/e2b/q4_panels_v3.bin \
+  --assistant ~/e2b/gemma-4-E2B-assistant.safetensors \
+  --assistant-cache ~/e2b/assistant_clusters.bin \
+  --kv-cache ~/e2b/prompt.kv --threads 4 --ctx 4096 --warm \
+  --prompt "Write a concise C function to parse an integer from a string without atoi." --max-tokens 64
+
+# 7. 板端 15 分钟完整稳定性长测命令
 ~/e2b/bin/e2b_cli ~/e2b/gemma-4-E2B_q4_0-it.gguf \
   --head-cache ~/e2b/head_q6_8.bin \
   --q4-cache ~/e2b/q4_panels_v3.bin \
