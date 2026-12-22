@@ -12,7 +12,7 @@ BUILD_A53 := build/a53
 TMP_STAGE := /tmp/e2b_a53_stage
 
 COMMON_SRCS := src/e2b/model_view.cpp src/e2b/text.cpp
-ENGINE_SRCS := $(COMMON_SRCS) src/e2b/session.cpp src/e2b/assistant.cpp src/e2b/forward.cpp src/kernels/neon/neon_kernels.cpp
+ENGINE_SRCS := $(COMMON_SRCS) src/e2b/session.cpp src/e2b/assistant.cpp src/e2b/vision.cpp src/e2b/forward.cpp src/kernels/neon/neon_kernels.cpp
 LIB_SRCS := $(ENGINE_SRCS) src/e2b/c_api.cpp
 
 .PHONY: all host a53 clean

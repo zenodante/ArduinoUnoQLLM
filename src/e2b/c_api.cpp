@@ -41,6 +41,7 @@ e2b_engine_config_t e2b_default_engine_config(void) {
     c.q4_cache_path = nullptr;
     c.assistant_path = nullptr;
     c.assistant_cache_path = nullptr;
+    c.mmproj_path = nullptr;
     return c;
 }
 
@@ -91,6 +92,7 @@ e2b_engine_t *e2b_engine_create(const char *gguf_path,
         if (c.q4_cache_path) opts.q4_cache_path = c.q4_cache_path;
         if (c.assistant_path) opts.assistant_path = c.assistant_path;
         if (c.assistant_cache_path) opts.assistant_cache_path = c.assistant_cache_path;
+        if (c.mmproj_path) opts.mmproj_path = c.mmproj_path;
 
         h->engine.init(h->model, opts);
         return h;
@@ -272,6 +274,201 @@ int e2b_generate_chat(e2b_engine_t *engine,
                     e2b::LookupDraft ld{k_eff, 3, 8};
                     nd = ld.propose(history, cur, dtoks);
                 }
+            }
+            if (nd > 0) {
+                int M = 1 + nd;
+                int32_t batch[3] = {cur, dtoks[0], dtoks[1]};
+                int32_t tnext[3]{};
+                int pos0 = session->session.pos();
+                engine->engine.verify_step(session->session, batch, M, sp, tnext);
+                history.push_back(cur);
+                int acc = 0;
+                bool done = false;
+                for (int d = 0; d < nd; ++d) {
+                    if (engine->tokenizer.is_stop_token(tnext[d])) {
+                        session->session.set_pos(pos0 + 1 + d);
+                        hidden_slot = d;
+                        done = true;
+                        break;
+                    }
+                    next_id = tnext[d];
+                    if (!emit(next_id) || generated >= max_tokens) {
+                        session->session.set_pos(pos0 + 1 + d);
+                        hidden_slot = d;
+                        done = true;
+                        break;
+                    }
+                    if (next_id == dtoks[d]) {
+                        ++acc;
+                        history.push_back(next_id);
+                    } else {
+                        session->session.set_pos(pos0 + 1 + d);
+                        hidden_slot = d;
+                        break;
+                    }
+                }
+                if (done) break;
+                if (acc == nd) {
+                    hidden_slot = nd;
+                    if (engine->tokenizer.is_stop_token(tnext[nd])) {
+                        session->session.set_pos(pos0 + M);
+                        break;
+                    }
+                    if (generated < max_tokens) {
+                        next_id = tnext[nd];
+                        if (!emit(next_id)) break;
+                    }
+                }
+            } else {
+                history.push_back(cur);
+                next_id = engine->engine.decode_step(session->session, cur, sp);
+                hidden_slot = 0;
+                if (engine->tokenizer.is_stop_token(next_id)) break;
+                if (!emit(next_id)) break;
+            }
+        }
+        std::string rem = dec.flush();
+        if (cb && !rem.empty()) cb(rem.data(), rem.size(), -1, user_data);
+        return generated;
+    } catch (const std::exception &e) {
+        write_err(err_buf, err_buf_len, e.what());
+        return -1;
+    }
+}
+
+int e2b_generate_chat_with_image(e2b_engine_t *engine,
+                                 e2b_session_t *session,
+                                 const char *system_prompt,
+                                 const char *user_prompt,
+                                 const char *image_path,
+                                 int vision_tokens,
+                                 int max_tokens,
+                                 const e2b_sampling_config_t *samp,
+                                 e2b_token_cb cb,
+                                 void *user_data,
+                                 char *err_buf, size_t err_buf_len) {
+    try {
+        if (!engine || !session || !user_prompt) {
+            write_err(err_buf, err_buf_len, "invalid arguments");
+            return -1;
+        }
+        if (!image_path || image_path[0] == '\0') {
+            return e2b_generate_chat(engine, session, system_prompt, user_prompt,
+                                     max_tokens, samp, cb, user_data, err_buf, err_buf_len);
+        }
+        if (!engine->engine.has_vision()) {
+            write_err(err_buf, err_buf_len, "vision encoder not loaded (set mmproj_path)");
+            return -1;
+        }
+        const int tier = (vision_tokens > 0) ? vision_tokens : 280;
+        if (!e2b::is_valid_vision_tokens(tier)) {
+            write_err(err_buf, err_buf_len, "vision_tokens must be one of {70, 140, 280, 560, 1120}");
+            return -1;
+        }
+        e2b_sampling_config_t sc = samp ? *samp : e2b_default_sampling_config();
+        e2b::SamplingParams sp;
+        sp.greedy = sc.greedy != 0;
+        sp.temperature = sc.temperature;
+        sp.top_k = sc.top_k;
+        sp.top_p = sc.top_p;
+
+        auto meta = engine->engine.vision().probe_image(image_path, tier);
+        std::string ustr(user_prompt);
+        std::string img_block = "<|image>";
+        for (int s = 0; s < meta.n_soft_tokens; ++s) img_block += "<|image|>";
+        img_block += "<image|>";
+        size_t pos_tag = ustr.find("<|image|>");
+        if (pos_tag != std::string::npos) {
+            ustr.replace(pos_tag, 9, img_block);
+        } else {
+            ustr = img_block + ustr;
+        }
+
+        std::vector<e2b::ChatTurn> turns;
+        if (system_prompt && system_prompt[0] != '\0') turns.push_back({"system", system_prompt});
+        turns.push_back({"user", ustr});
+        std::string prompt_str = e2b::Tokenizer::format_chat(turns, true, false);
+        auto ids = engine->tokenizer.encode(prompt_str, false);
+
+        constexpr int32_t kImageTokId = 258880;
+        std::vector<int32_t> match_ids = ids;
+        int span_start = -1, span_end = -1;
+        int slot = 0;
+        for (int i = 0; i < int(ids.size()); ++i) {
+            if (ids[size_t(i)] == kImageTokId) {
+                if (span_start < 0) span_start = i;
+                span_end = i + 1;
+                match_ids[size_t(i)] = e2b::VisionEncoder::pseudo_token_id(meta.image_key_hash, slot++);
+            }
+        }
+
+        int32_t next_id = -1;
+        const int cur_pos = session->session.pos();
+        const auto &cur_toks = session->session.tokens();
+        int prefix_skip = 0;
+        if (cur_pos > 0 && cur_pos <= int(match_ids.size()) && int(cur_toks.size()) >= cur_pos &&
+            std::equal(cur_toks.begin(), cur_toks.begin() + cur_pos, match_ids.begin())) {
+            prefix_skip = cur_pos;
+        } else if (cur_pos != 0) {
+            session->session.reset();
+        }
+
+        if (prefix_skip == int(ids.size()) && sp.greedy && session->session.has_last_state()) {
+            next_id = session->session.last_greedy_id();
+        } else {
+            if (prefix_skip == int(ids.size())) {
+                session->session.reset();
+                prefix_skip = 0;
+            }
+            e2b::VisionEncodeResult vres{};
+            bool encoded = false;
+            if (span_end > prefix_skip) {
+                vres = engine->engine.encode_image(image_path, tier);
+                encoded = true;
+            }
+            std::vector<int32_t> suffix(ids.begin() + prefix_skip, ids.end());
+            e2b::MultimodalPrefill mm;
+            mm.token_embeds.assign(suffix.size(), nullptr);
+            mm.record_ids.assign(match_ids.begin() + prefix_skip, match_ids.end());
+            if (encoded) {
+                for (int i = 0; i < int(suffix.size()); ++i) {
+                    int abs_i = prefix_skip + i;
+                    if (ids[size_t(abs_i)] == kImageTokId) {
+                        int s_idx = abs_i - span_start;
+                        mm.token_embeds[size_t(i)] = vres.embeddings.data() + size_t(s_idx) * 1536;
+                    }
+                }
+            }
+            next_id = engine->engine.prefill(session->session, suffix, sp, true, nullptr, nullptr, &mm);
+        }
+
+        if (max_tokens <= 0 || engine->tokenizer.is_stop_token(next_id)) return 0;
+
+        e2b::Utf8StreamDecoder dec(engine->tokenizer, true);
+        std::vector<int32_t> history = ids;
+        int generated = 0;
+        auto emit = [&](int32_t tid) -> bool {
+            ++generated;
+            std::string piece = dec.push(tid);
+            if (cb && !piece.empty()) {
+                if (cb(piece.data(), piece.size(), tid, user_data) != 0) return false;
+            }
+            return true;
+        };
+        if (!emit(next_id)) return generated;
+        const int raw_draft_k = (sc.draft_k < 0) ? (engine->engine.has_assistant() ? 2 : 0) : sc.draft_k;
+        const int clamped_draft_k = std::max(0, std::min(raw_draft_k, 2));
+        int hidden_slot = 0;
+        while (generated < max_tokens && session->session.pos() < session->session.max_context()) {
+            int32_t cur = next_id;
+            int32_t dtoks[2]{};
+            int nd = 0;
+            const int rem_out = max_tokens - generated;
+            const int rem_ctx = session->session.max_context() - session->session.pos();
+            if (engine->engine.has_assistant() && clamped_draft_k > 0 && sp.greedy) {
+                const int k_eff = std::max(0, std::min({clamped_draft_k, rem_out - 1, rem_ctx - 1}));
+                if (k_eff > 0) nd = engine->engine.draft_assistant(session->session, cur, hidden_slot,
+                                                                   k_eff, dtoks, 4.0f, &history);
             }
             if (nd > 0) {
                 int M = 1 + nd;

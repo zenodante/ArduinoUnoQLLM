@@ -187,6 +187,25 @@
 
 > \* 注：`Q8_0` 加载测试中目标会话为 `--ctx 32768 --kv auto`，`191.8 ms` 中包含一次性向 Linux 预分配 `108 MiB` 32K 全局 `Q8_0` 缓冲的时间；实际 8.35 MiB 读盘与校验仅 ~20 ms。
 
+### 3.7 Gemma 4 E2B 原生图像编码器（本地图片 + 视觉 Token 档位）实测
+
+在 [src/e2b/vision.hpp](../src/e2b/vision.hpp)、[src/e2b/vision.cpp](../src/e2b/vision.cpp) 与 [src/e2b/forward.cpp](../src/e2b/forward.cpp) 中原生接入 Google 官方 `gemma-4-E2B-it-mmproj.gguf`（SHA-256 `021059cce659fe7f9170d5599761d7bbaf644b798dab9503aca30dc43e6beb14`）视觉分支，零外部动态库依赖（内嵌公有领域单头文件 [third_party/stb_image.h](../third_party/stb_image.h) 解码 JPG/PNG/BMP/PPM/TGA + 抗锯齿双三次缩放）：
+
+- **视觉 Token 档位参数 `--vision-tokens <70|140|280|560|1120>`**（默认 `280`）：严格遵循 Gemma 4 纵横比保持缩放（`patch_size=16, pooling_kernel_size=3`，48 px 对齐），支持 `70`（板端极速）、`140`（均衡）、`280`（官方标准）及 `560/1120`（高精度文档 OCR）五档动态切换。
+- **低内存 + L1 分块 NEON ViT**：仅按需 mmap 视觉张量（~290 MiB，584 MiB 音频权重零换入，`vision_init = 4.6–14.0 ms`）；16 层 ViT 采用 L1D 16 KiB 分块 `4×4` NEON FP32 GEMM（直读 BF16 权重、`Gemma4ClippableLinear` 限幅）、2D 轴向 NEOX RoPE（`rope_theta=100`）与在线 Softmax FlashAttention（即使 `1120` 档仅需 `< 256 KiB` 注意力临时缓冲）。
+- **与闪存 KV 缓存联动**：在启动 ViT 前先极速探测图片尺寸与字节哈希（`< 1 ms`）；命中闪存 KV 时**完全跳过整个 ViT 编码器与图像 prefill**，且更换不同图片时自动通过负伪 Token ID 哈希失效，防止误用旧图缓存。
+
+#### UNO Q 实机多档位与图像闪存 KV 复用结果（`640×480` PNG，含红圆/蓝方与文字 `UNO Q 2026`，完整日志见 [bench/results/vision_unoq.log](../bench/results/vision_unoq.log)）
+
+| 模式 / 视觉 Token 档位 | 缩放尺寸 | Patches → 软 Token | ViT 编码耗时 | Prefill 耗时 | Assistant 解码速度 | 剩余内存 / 温度 | 识别结果 |
+|---|---|---:|---:|---:|---:|---:|---|
+| `--vision-tokens 70`（极速档） | `432×336` | `567 → 63` | **21.63 s** | **6.56 s** | **4.019 tok/s** | 3.19 GiB / 61.9 °C | 红圆 + 蓝方 + **`UNO Q 2026`** |
+| `--vision-tokens 140`（均衡档） | `624×480` | `1,170 → 130` | **49.08 s** | **9.92 s** | **4.097 tok/s** | 3.18 GiB / 66.3 °C | 红圆 + 蓝方 + **`UNO Q 2026`** |
+| `--vision-tokens 280`（标准档） | `912×672` | `2,394 → 266` | **137.42 s** | **19.65 s** | **3.928 tok/s** | 3.17 GiB / 71.4 °C | 红圆 + 蓝方 + **`UNO Q 2026`** |
+| `tier=140` 预烘焙至闪存 KV (`2.39 MiB`) | `624×480` | `1,170 → 130` | 49.29 s | 8.22 s (`save=11.8 ms`) | — | 3.17 GiB / 58.5 °C | 仅编码一次，落盘 `2.39 MiB` |
+| **闪存复用 · 追问 Q1（识别文字）** | 缓存命中 | `136/153` 复用 | **0 ms（跳过 ViT）** | **1.33 s** (`load=7.6 ms`) | **4.438 tok/s** (`85.7%` 接受) | 3.18 GiB / 70.1 °C | **`UNO Q 2026`**（TTFT **44.1×**） |
+| **闪存复用 · 追问 Q2（左侧图形颜色）** | 缓存命中 | `136/153` 复用 | **0 ms（跳过 ViT）** | **1.29 s** (`load=7.3 ms`) | **4.585 tok/s** (`90.0%` 接受) | 3.17 GiB / 68.2 °C | **`circle` / `red`**（TTFT **45.4×**） |
+
 ---
 
 ## 4. 内存预算与持续稳定性测试 (M4)
@@ -247,7 +266,16 @@ scp build/a53/e2b_cli build/a53/e2b_inspect build/a53/mem_bw arduino@<UNO_Q_IP>:
   --kv-cache ~/e2b/prompt.kv --threads 4 --ctx 4096 --warm \
   --prompt "Write a concise C function to parse an integer from a string without atoi." --max-tokens 64
 
-# 7. 板端 15 分钟完整稳定性长测命令
+# 7. 本地图片多模态推理（可选档位 --vision-tokens 70|140|280|560|1120；可搭配 --kv-save/--kv-load 多轮追问跳过 ViT）
+~/e2b/bin/e2b_cli ~/e2b/gemma-4-E2B_q4_0-it.gguf \
+  --mmproj ~/e2b/gemma-4-E2B-it-mmproj.gguf \
+  --head-cache ~/e2b/head_q6_8.bin --q4-cache ~/e2b/q4_panels_v3.bin \
+  --assistant ~/e2b/gemma-4-E2B-assistant.safetensors --assistant-cache ~/e2b/assistant_clusters.bin \
+  --threads 4 --ctx 2048 --warm \
+  --image ~/e2b/photo.png --vision-tokens 70 \
+  --prompt "请简短描述这张图片中的物体和文字。" --max-tokens 64
+
+# 8. 板端 15 分钟完整稳定性长测命令
 ~/e2b/bin/e2b_cli ~/e2b/gemma-4-E2B_q4_0-it.gguf \
   --head-cache ~/e2b/head_q6_8.bin \
   --q4-cache ~/e2b/q4_panels_v3.bin \

@@ -19,6 +19,7 @@ Measured on real UNO Q hardware (4 threads, FP16 KV cache, `C=1024`, pinned offi
 | **Long-context 32K (`--ctx 32768`, default `--kv auto`, `kv_len=32,700`)** | **1.540 tok/s** | 633.35 ms/tok (`114.38 MiB` KV) | **+16–33% vs FP16 KV** |
 | Prefill (128 / 512 tokens, L14-pruned chunked) | **20.60 / 20.36 tok/s** | 6.21 s / 25.15 s | — |
 | **Flash KV Cache Load (`--kv-cache` / `--kv-load`, 598-tok prefix)** | **27.7 ms load** (`9.88 MiB`) | `39.4 s → 0.028 s` (**1,422×**) | **0.00 ms** prefill on exact hit |
+| **Multimodal Vision (`--mmproj --image --vision-tokens 70 / 140 / 280`)** | **4.02 / 4.10 / 3.93 tok/s** decode | ViT `21.6 / 49.1 / 137.4 s` | **7.3 ms** flash KV reuse (**45×** TTFT, skips ViT) |
 
 - **Memory**: `VmRSS ≈ 1.52–1.56 GiB` at `C=1024` (**`MemAvailable ≈ 3.17–3.27 GiB`**), and **`1.59 GiB` `VmRSS` / `3.08 GiB` `MemAvailable`** at full **32K context** (`--kv q8`, `114.38 MiB` KV vs `198.38 MiB` FP16), `0 B` swap growth across 5-minute continuous soak (`2.96 tok/s` sustained avg, `76.1 °C` peak vs `90 °C` throttle trip, locked at `2.016 GHz`).
 - **Accuracy**:
@@ -47,7 +48,12 @@ Measured on real UNO Q hardware (4 threads, FP16 KV cache, `C=1024`, pinned offi
 - **Flash KV cache & session swap (`--kv-cache`, `--kv-load`, `--kv-save`, C11 `e2b_session_{save,load}_kv`)** (`src/e2b/session.*`):
   - Checksummed atomic binary format (`E2BKV001`, 64-bit model fingerprint + fast word-level payload hash) serializing only the live `[0..pos)` global KV and logical chronological local sliding window (works across different `--ctx`/`--chunk` settings and converts seamlessly between FP16 and `Q8_0`).
   - Supports **0-token instant resume** (`last_x_norm[0]` + `last_greedy_id` restored for Assistant MTP too) on exact prompt hits (`1,786 ms → 1.8 ms`, **992× faster TTFT**) and **shared system/document prefix reuse** across different user questions (`598-tok` doc `39.4 s → 27.7 ms`, **1,422×** prefill load speedup, 100% SHA-256 bit-exact).
-- **Clean C11 static library API** (`src/e2b/c_api.h`, `build/a53/libe2b.a`) with streaming UTF-8 callbacks and flash KV save/load swap.
+- **Native Gemma 4 E2B Vision Encoder (`--mmproj`, `--image`, `--vision-tokens <70|140|280|560|1120>`)** (`src/e2b/vision.*`, `third_party/stb_image.h`):
+  - Zero-dependency local image decode (JPG/PNG/BMP/PPM/TGA via vendored public-domain `stb_image.h`) + separable antialiased bicubic aspect-ratio-preserving resize (`patch_size=16`, `pooling_kernel_size=3`, `48 px` alignment).
+  - Read-only `mmap` of official `gemma-4-E2B-it-mmproj.gguf` touching only the ~290 MiB vision tensors (leaving the 584 MiB audio tensors unmapped, `vision_init ≈ 4.6–14 ms`, `MemAvailable ≈ 3.18 GiB`).
+  - L1-tiled `4×4` NEON FP32 GEMM directly over BF16 weights (`Gemma4ClippableLinear`), 2D axial NEOX RoPE (`rope_theta=100`), memory-lean online-softmax FlashAttention (`<256 KiB` scratch even at `1120` soft tokens), `3×3` spatial average pooling, and multimodal PLE injection (`pad_token_id=0` token identity + projected visual embedding).
+  - **Vision + Flash KV Cache integration**: probes image headers & content hashes (`<1 ms`) *before* running ViT, skipping the entire ViT encoder (`0 ms`) on cached multi-turn image queries (`59 s → 1.3 s` TTFT, **45×** speedup) while automatically invalidating on different images.
+- **Clean C11 static library API** (`src/e2b/c_api.h`, `build/a53/libe2b.a`) with streaming UTF-8 callbacks, flash KV save/load swap, and `e2b_generate_chat_with_image`.
 
 ## Quick Start
 
@@ -71,6 +77,10 @@ curl -fL -C - -o gemma-4-E2B_q4_0-it.gguf \
 # Optional MTP Assistant drafter (150 MiB BF16 safetensors)
 curl -fL -C - -o gemma-4-E2B-assistant.safetensors \
   "https://huggingface.co/google/gemma-4-E2B-it-qat-q4_0-unquantized-assistant/resolve/ebc7e1a211354561464cb82ed6d886792138dcb6/model.safetensors"
+
+# Optional official multimodal projector (vision encoder, 941 MiB GGUF; only ~290 MiB vision pages are mmap'd)
+curl -fL -C - -o gemma-4-E2B-it-mmproj.gguf \
+  "https://huggingface.co/google/gemma-4-E2B-it-qat-q4_0-gguf/resolve/main/gemma-4-E2B-it-mmproj.gguf"
 ```
 
 ### 3. Run on Arduino UNO Q
@@ -127,6 +137,26 @@ curl -fL -C - -o gemma-4-E2B-assistant.safetensors \
   --threads 4 --ctx 4096 --warm --kv-load sys_doc.kv \
   --system "<long document or system instructions>" \
   --prompt "What CPU frequency does Arduino UNO Q run at?" --max-tokens 64
+
+# Local image inference with selectable soft-token tier (70=fast edge | 140=balanced | 280=standard | 560/1120=OCR)
+./e2b_cli gemma-4-E2B_q4_0-it.gguf \
+  --mmproj gemma-4-E2B-it-mmproj.gguf \
+  --head-cache head_q6_8.bin --q4-cache q4_panels_v3.bin \
+  --assistant gemma-4-E2B-assistant.safetensors --assistant-cache assistant_clusters.bin \
+  --threads 4 --ctx 2048 --warm \
+  --image photo.png --vision-tokens 70 \
+  --prompt "What objects and text appear in this image?" --max-tokens 64
+
+# Pre-bake an image to flash KV cache once, then ask multiple follow-up questions skipping ViT (~1.3 s TTFT)
+./e2b_cli gemma-4-E2B_q4_0-it.gguf \
+  --mmproj gemma-4-E2B-it-mmproj.gguf --head-cache head_q6_8.bin --q4-cache q4_panels_v3.bin \
+  --threads 4 --ctx 2048 --warm --image photo.png --vision-tokens 140 --max-tokens 0 --kv-save photo.kv
+
+./e2b_cli gemma-4-E2B_q4_0-it.gguf \
+  --mmproj gemma-4-E2B-it-mmproj.gguf --head-cache head_q6_8.bin --q4-cache q4_panels_v3.bin \
+  --assistant gemma-4-E2B-assistant.safetensors --assistant-cache assistant_clusters.bin \
+  --threads 4 --ctx 2048 --warm --kv-load photo.kv --image photo.png --vision-tokens 140 \
+  --prompt "What text is written at the bottom of the image?" --max-tokens 64
 ```
 
 ## Project Layout

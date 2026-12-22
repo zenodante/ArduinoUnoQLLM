@@ -21,6 +21,7 @@ typedef struct e2b_engine_config {
     const char *q4_cache_path;         // optional mmap cache for Q4<4> panels
     const char *assistant_path;        // optional Gemma 4 E2B Assistant BF16 safetensors
     const char *assistant_cache_path;  // optional mmap cache for clustered assistant head
+    const char *mmproj_path;           // optional official gemma-4-E2B-it-mmproj.gguf (vision encoder)
 } e2b_engine_config_t;
 
 typedef struct e2b_session_config {
@@ -82,6 +83,20 @@ int e2b_generate_chat(e2b_engine_t *engine,
                       e2b_token_cb cb,
                       void *user_data,
                       char *err_buf, size_t err_buf_len);
+
+// Local image + text multimodal chat API (requires mmproj_path in engine config).
+// vision_tokens must be one of {70, 140, 280, 560, 1120} (<=0 defaults to 280).
+int e2b_generate_chat_with_image(e2b_engine_t *engine,
+                                 e2b_session_t *session,
+                                 const char *system_prompt,
+                                 const char *user_prompt,
+                                 const char *image_path,
+                                 int vision_tokens,
+                                 int max_tokens,
+                                 const e2b_sampling_config_t *samp,
+                                 e2b_token_cb cb,
+                                 void *user_data,
+                                 char *err_buf, size_t err_buf_len);
 
 #ifdef __cplusplus
 }

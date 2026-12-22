@@ -79,6 +79,9 @@ int main(int argc, char **argv) try {
                   << "  --q4-cache <path>         Optional mmap sidecar file for Q4<4> panels\n"
                   << "  --assistant <safetensors> Optional Google Gemma 4 E2B Assistant drafter\n"
                   << "  --assistant-cache <path>  Optional mmap sidecar for clustered assistant head\n"
+                  << "  --mmproj <gguf>           Optional official gemma-4-E2B-it-mmproj.gguf (vision encoder)\n"
+                  << "  --image <path>            Local image file (JPG/PNG/BMP/PPM/TGA; repeatable)\n"
+                  << "  --vision-tokens <N>       Vision soft-token tier: 70|140|280|560|1120 (default 280)\n"
                   << "  --draft-k <0|1|2>         Assistant draft tokens/round (default 2 dynamic gap=4.0 when --assistant set)\n"
                   << "  --draft-min-gap <F>       Min top1-top2 margin for 2nd draft when draft_k=2 (default 4.0; 0=fixed)\n"
                   << "  --no-rerank               Disable hybrid LookupDraft ng>=3 rescue inside Assistant\n"
@@ -106,6 +109,9 @@ int main(int argc, char **argv) try {
     std::string q4_cache;
     std::string assistant_path;
     std::string assistant_cache;
+    std::string mmproj_path;
+    std::vector<std::string> image_paths;
+    int vision_tokens = 280;
     std::string kv_cache_path;
     std::string kv_load_path;
     std::string kv_save_path;
@@ -167,6 +173,9 @@ int main(int argc, char **argv) try {
         else if (a == "--q4-cache") q4_cache = next();
         else if (a == "--assistant") assistant_path = next();
         else if (a == "--assistant-cache") assistant_cache = next();
+        else if (a == "--mmproj") mmproj_path = next();
+        else if (a == "--image") image_paths.push_back(next());
+        else if (a == "--vision-tokens") vision_tokens = std::stoi(next());
         else if (a == "--draft-k") draft_k = std::stoi(next());
         else if (a == "--draft-min-gap") draft_min_gap = std::stof(next());
         else if (a == "--no-rerank") use_rerank = false;
@@ -204,6 +213,7 @@ int main(int argc, char **argv) try {
     tok.init(mv);
     double load_ms = std::chrono::duration<double, std::milli>(Clock::now() - t_load0).count();
 
+    const bool prompt_was_empty = prompt.empty();
     std::vector<int32_t> input_ids;
     bool prefix_only_bake = false;
     if (!ids_str.empty()) {
@@ -214,7 +224,7 @@ int main(int argc, char **argv) try {
         std::string formatted = Tokenizer::format_chat(turns, false, false);
         input_ids = tok.encode(formatted, false);
         prefix_only_bake = true;
-    } else {
+    } else if (image_paths.empty()) {
         if (prompt.empty()) prompt = "Hello, Arduino!";
         std::vector<ChatTurn> turns;
         if (!system_prompt.empty()) turns.push_back({"system", system_prompt});
@@ -237,8 +247,8 @@ int main(int argc, char **argv) try {
     samp.top_p = mv.meta().sampling_top_p;
 
     if (verify_prune) {
-        EngineOptions o_full{backend, threads, chunk, false, unpack_head, pack_q4, pin_threads, true, head_cache, q4_cache, "", ""};
-        EngineOptions o_prune{backend, threads, chunk, true, unpack_head, pack_q4, pin_threads, true, head_cache, q4_cache, "", ""};
+        EngineOptions o_full{backend, threads, chunk, false, unpack_head, pack_q4, pin_threads, true, head_cache, q4_cache, "", "", ""};
+        EngineOptions o_prune{backend, threads, chunk, true, unpack_head, pack_q4, pin_threads, true, head_cache, q4_cache, "", "", ""};
         Engine e_full, e_prune;
         e_full.init(mv, o_full);
         e_prune.init(mv, o_prune);
@@ -294,8 +304,14 @@ int main(int argc, char **argv) try {
     if (draft_k > 2) draft_k = 2;
     if (spec_lookup < 0) spec_lookup = 0;
     if (spec_lookup > 2) spec_lookup = 2;
+    if (!image_paths.empty() && mmproj_path.empty()) {
+        throw std::runtime_error("--image requires --mmproj <gemma-4-E2B-it-mmproj.gguf>");
+    }
+    if (!is_valid_vision_tokens(vision_tokens)) {
+        throw std::runtime_error("--vision-tokens must be one of 70, 140, 280, 560, 1120");
+    }
     EngineOptions eopts{backend, threads, chunk, prune, unpack_head, pack_q4, pin_threads, !dump_dir.empty(),
-                        head_cache, q4_cache, assistant_path, assistant_cache};
+                        head_cache, q4_cache, assistant_path, assistant_cache, mmproj_path};
     Engine engine;
     engine.init(mv, eopts);
     if (warm) {
@@ -318,6 +334,10 @@ int main(int argc, char **argv) try {
     if (engine.has_assistant()) {
         std::cerr << ", assistant_init=" << std::setprecision(1) << engine.assistant_init_ms()
                   << " ms (draft_k=" << draft_k << ")";
+    }
+    if (engine.has_vision()) {
+        std::cerr << ", vision_init=" << std::setprecision(1) << engine.vision_init_ms()
+                  << " ms (tier=" << vision_tokens << ")";
     }
     std::cerr << "\n";
     print_linux_mem_thermal(std::cerr, "after_init");
@@ -538,12 +558,105 @@ int main(int argc, char **argv) try {
         return 0;
     }
 
+    // Multimodal image prompt construction: probe image headers first (<1 ms) so flash KV cache
+    // can check for a cache hit BEFORE running the ViT encoder!
+    constexpr int32_t kImageTokId = 258880;
+    std::vector<VisionImageMeta> img_metas;
+    std::vector<int> img_span_start, img_span_end;
+    std::vector<int32_t> cache_match_ids = input_ids;
+
+    if (!image_paths.empty()) {
+        img_metas.reserve(image_paths.size());
+        for (const auto &ip : image_paths) {
+            img_metas.push_back(engine.vision().probe_image(ip, vision_tokens));
+        }
+
+        // Build formatted chat with <|image> + N*<|image|> + <image|> blocks
+        std::string img_blocks_prefix;
+        std::string user_text = prompt;
+        const bool bake_img_only = (prompt_was_empty && max_tokens == 0 && !kv_save_path.empty());
+        if (user_text.empty() && !bake_img_only) {
+            user_text = "Describe this image concisely.";
+        }
+        auto make_block = [&](int n_soft) {
+            std::string b = "<|image>";
+            b.reserve(size_t(n_soft) * 9 + 16);
+            for (int s = 0; s < n_soft; ++s) b += "<|image|>";
+            b += "<image|>";
+            return b;
+        };
+
+        // Count explicit <|image|> placeholders in user_text
+        size_t explicit_cnt = 0;
+        for (size_t pos = 0; (pos = user_text.find("<|image|>", pos)) != std::string::npos; pos += 9) {
+            ++explicit_cnt;
+        }
+        if (explicit_cnt == image_paths.size()) {
+            std::string expanded;
+            size_t cur = 0;
+            for (size_t k = 0; k < image_paths.size(); ++k) {
+                size_t p = user_text.find("<|image|>", cur);
+                expanded.append(user_text, cur, p - cur);
+                expanded += make_block(img_metas[k].n_soft_tokens);
+                cur = p + 9;
+            }
+            expanded.append(user_text, cur, std::string::npos);
+            user_text = std::move(expanded);
+        } else {
+            for (size_t k = 0; k < image_paths.size(); ++k) {
+                img_blocks_prefix += make_block(img_metas[k].n_soft_tokens);
+            }
+            user_text = img_blocks_prefix + user_text;
+        }
+
+        if (bake_img_only) {
+            std::string formatted = "<bos>";
+            if (!system_prompt.empty()) {
+                formatted += "<|turn>system\n" + system_prompt + "<turn|>\n";
+            }
+            formatted += "<|turn>user\n" + user_text;
+            input_ids = tok.encode(formatted, false);
+            prefix_only_bake = true;
+        } else {
+            std::vector<ChatTurn> turns;
+            if (!system_prompt.empty()) turns.push_back({"system", system_prompt});
+            turns.push_back({"user", user_text});
+            std::string formatted = Tokenizer::format_chat(turns, true, false);
+            input_ids = tok.encode(formatted, false);
+        }
+
+        // Map each image's soft-token span and build unique negative pseudo-IDs for flash KV cache matching
+        cache_match_ids = input_ids;
+        img_span_start.assign(image_paths.size(), -1);
+        img_span_end.assign(image_paths.size(), -1);
+        size_t cur_img = 0;
+        int cur_slot = 0;
+        for (int i = 0; i < int(input_ids.size()); ++i) {
+            if (input_ids[size_t(i)] == kImageTokId) {
+                if (cur_img >= image_paths.size()) {
+                    throw std::runtime_error("more <|image|> tokens than --image arguments");
+                }
+                if (cur_slot == 0) img_span_start[cur_img] = i;
+                cache_match_ids[size_t(i)] = VisionEncoder::pseudo_token_id(img_metas[cur_img].image_key_hash, cur_slot);
+                ++cur_slot;
+                if (cur_slot == img_metas[cur_img].n_soft_tokens) {
+                    img_span_end[cur_img] = i + 1;
+                    ++cur_img;
+                    cur_slot = 0;
+                }
+            }
+        }
+        if (cur_img != image_paths.size() || cur_slot != 0) {
+            throw std::runtime_error("image soft-token count mismatch after tokenization");
+        }
+    }
+
     CheckpointDumper dumper{dump_dir, !dump_dir.empty()};
     StepTiming t_prefill{};
     KvCacheLoadResult kv_lr{};
     const std::string &load_path = !kv_load_path.empty() ? kv_load_path : kv_cache_path;
     if (!load_path.empty() && !dumper.enabled) {
-        kv_lr = sess.load_kv_cache(mv, load_path, &input_ids, samp.greedy && !prefix_only_bake);
+        kv_lr = sess.load_kv_cache(mv, load_path, &cache_match_ids, samp.greedy && !prefix_only_bake);
         if (kv_lr.hit) {
             std::cerr << "[kv-cache] HIT path=" << load_path
                       << " restored=" << kv_lr.restored_tokens << "/" << input_ids.size()
@@ -565,7 +678,38 @@ int main(int argc, char **argv) try {
                   << ") total=0.00 ms first_id=" << next_id << "\n";
     } else if (prefill_skipped < int(input_ids.size())) {
         std::vector<int32_t> suffix(input_ids.begin() + prefill_skipped, input_ids.end());
-        next_id = engine.prefill(sess, suffix, samp, want_logits, &t_prefill, &dumper);
+        std::vector<VisionEncodeResult> img_results(image_paths.size());
+        MultimodalPrefill mm;
+        const MultimodalPrefill *mm_ptr = nullptr;
+        if (!image_paths.empty()) {
+            mm.token_embeds.assign(suffix.size(), nullptr);
+            mm.record_ids.assign(cache_match_ids.begin() + prefill_skipped, cache_match_ids.end());
+            for (size_t k = 0; k < image_paths.size(); ++k) {
+                if (prefill_skipped >= img_span_end[k]) {
+                    std::cerr << "[vision] CACHED image=" << image_paths[k]
+                              << " soft_tokens=" << img_metas[k].n_soft_tokens
+                              << " (skipped ViT via flash KV cache)\n";
+                    continue;
+                }
+                img_results[k] = engine.encode_image(image_paths[k], vision_tokens);
+                const auto &r = img_results[k];
+                std::cerr << "[vision] image=" << image_paths[k]
+                          << " orig=" << r.meta.orig_w << "x" << r.meta.orig_h
+                          << " -> " << r.meta.resized_w << "x" << r.meta.resized_h
+                          << " patches=" << r.meta.n_patches
+                          << " soft_tokens=" << r.meta.n_soft_tokens << " (tier=" << vision_tokens << ")"
+                          << " decode=" << std::fixed << std::setprecision(1) << r.decode_resize_ms << " ms"
+                          << " vit=" << r.vit_ms << " ms proj=" << r.pool_proj_ms << " ms"
+                          << " total=" << r.total_ms << " ms\n";
+                for (int abs_i = std::max(prefill_skipped, img_span_start[k]); abs_i < img_span_end[k]; ++abs_i) {
+                    int s_idx = abs_i - img_span_start[k];
+                    mm.token_embeds[size_t(abs_i - prefill_skipped)] =
+                        r.embeddings.data() + size_t(s_idx) * 1536;
+                }
+            }
+            mm_ptr = &mm;
+        }
+        next_id = engine.prefill(sess, suffix, samp, want_logits, &t_prefill, &dumper, mm_ptr);
         std::cerr << "[prefill] tokens=" << suffix.size();
         if (prefill_skipped > 0) std::cerr << " (cached=" << prefill_skipped << ")";
         std::cerr << " total=" << std::fixed << std::setprecision(2) << t_prefill.total_ms << " ms";

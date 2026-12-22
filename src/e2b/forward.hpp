@@ -9,6 +9,7 @@
 #include "e2b/assistant.hpp"
 #include "e2b/model_view.hpp"
 #include "e2b/session.hpp"
+#include "e2b/vision.hpp"
 #include "kernels/neon/neon_kernels.hpp"
 
 namespace e2b {
@@ -60,6 +61,17 @@ struct EngineOptions {
     std::string q4_cache_path;      // optional mmap sidecar cache for Q4<4> panels (~999 MiB)
     std::string assistant_path;     // optional Google E2B Assistant BF16 safetensors
     std::string assistant_cache_path;  // optional mmap sidecar for clustered assistant head
+    std::string mmproj_path;        // optional official gemma-4-E2B-it-mmproj.gguf (vision encoder)
+};
+
+// Optional multimodal overrides for Engine::prefill.
+struct MultimodalPrefill {
+    // Same length as `ids` (or empty): non-null entry supplies a 1536-dim vision embedding
+    // for that token position (using pad_token_id=0 for PLE token-identity lookup).
+    std::vector<const float *> token_embeds;
+    // Optional same-length token IDs recorded into Session::tokens_ (e.g. negative image
+    // pseudo-IDs so flash KV caches distinguish different images safely).
+    std::vector<int32_t> record_ids;
 };
 
 // Prompt-lookup draft proposer (zero extra weights, exact greedy target verification).
@@ -86,7 +98,8 @@ public:
                     const SamplingParams &samp,
                     bool compute_logits = true,
                     StepTiming *timing = nullptr,
-                    const CheckpointDumper *dumper = nullptr);
+                    const CheckpointDumper *dumper = nullptr,
+                    const MultimodalPrefill *mm = nullptr);
 
     int32_t decode_step(Session &sess,
                         int32_t token_id,
@@ -115,6 +128,12 @@ public:
     uint64_t warm_weights() const;
     bool has_assistant() const { return assistant_.is_loaded(); }
     double assistant_init_ms() const { return assistant_.init_ms(); }
+    bool has_vision() const { return vision_.loaded(); }
+    double vision_init_ms() const { return vision_.init_ms(); }
+    const VisionEncoder &vision() const { return vision_; }
+    VisionEncodeResult encode_image(const std::string &image_path, int max_soft_tokens) const {
+        return vision_.encode_image(image_path, max_soft_tokens, *pool_);
+    }
 
     int draft_assistant(const Session &sess, int32_t last_tok, int hidden_slot,
                         int k, int32_t *out_draft, float min_gap = 4.0f,
@@ -132,6 +151,7 @@ private:
     ThreadPool *pool_ = nullptr;
     double init_pack_ms_ = 0.0;
     AssistantModel assistant_;
+    VisionEncoder vision_;
 
     // Optional Q6<8> packed LM head (either RAM vector or mmap sidecar)
     std::vector<neon::PackedQ6_8> head_q6_8_ram_;
@@ -156,9 +176,11 @@ private:
     void prepare_packed_weights();
 
     void compute_ple_range(int32_t token_id, int layer_begin, int layer_end,
-                           float *x_out, float *ple_out, bool compute_x);
+                           float *x_out, float *ple_out, bool compute_x,
+                           const float *embed_override = nullptr);
     void compute_ple_range_m2(int32_t tok0, int32_t tok1, int layer_begin, int layer_end,
-                              float *x0, float *x1, float *ple0, float *ple1);
+                              float *x0, float *x1, float *ple0, float *ple1,
+                              const float *emb0 = nullptr, const float *emb1 = nullptr);
     void compute_ple_range_m3(int32_t tok0, int32_t tok1, int32_t tok2, int layer_begin, int layer_end,
                               float *x0, float *x1, float *x2,
                               float *ple0, float *ple1, float *ple2);

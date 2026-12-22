@@ -206,6 +206,10 @@ void Engine::init(const ModelView &model, const EngineOptions &opts) {
     if (!opts.assistant_path.empty()) {
         assistant_.load(opts.assistant_path, opts.assistant_cache_path, *pool_);
     }
+    vision_.close();
+    if (!opts.mmproj_path.empty()) {
+        vision_.init(opts.mmproj_path);
+    }
 }
 
 uint64_t Engine::warm_weights() const {
@@ -487,7 +491,8 @@ void Engine::matvec_f16_rows(const TensorView &W, int row_begin, int row_end,
 }
 
 void Engine::compute_ple_range(int32_t token_id, int layer_begin, int layer_end,
-                               float *x_out, float *ple_out, bool compute_x) {
+                               float *x_out, float *ple_out, bool compute_x,
+                               const float *embed_override) {
     constexpr float kSqrt1536 = 39.191835884530846f;
     constexpr float kInvSqrt1536 = 1.0f / kSqrt1536;
     constexpr float kInvSqrt2 = 0.7071067811865475f;
@@ -495,12 +500,18 @@ void Engine::compute_ple_range(int32_t token_id, int layer_begin, int layer_end,
     const bool use_neon = (opts_.backend != Backend::ScalarFP32);
 
     if (compute_x) {
-        scalar::dequant_q6_k_row(model_->token_embd->row_ptr(size_t(token_id)), x_out, 1536);
-        for (int i = 0; i < 1536; ++i) x_out[i] *= kSqrt1536;
+        if (embed_override) {
+            std::memcpy(x_out, embed_override, 1536 * sizeof(float));
+        } else {
+            scalar::dequant_q6_k_row(model_->token_embd->row_ptr(size_t(token_id)), x_out, 1536);
+            for (int i = 0; i < 1536; ++i) x_out[i] *= kSqrt1536;
+        }
     }
 
-    // Issue prefetch on PLE row early while F16 projection runs
-    const uint8_t *ple_row = model_->per_layer_token_embd->row_ptr(size_t(token_id));
+    // For multimodal soft tokens, Gemma 4 uses pad_token_id (0) for the per-layer token-identity lookup
+    // while still projecting the actual multimodal `x_out` embedding through `per_layer_model_proj`.
+    const int32_t ple_id = embed_override ? model_->meta().pad_id : token_id;
+    const uint8_t *ple_row = model_->per_layer_token_embd->row_ptr(size_t(ple_id));
     __builtin_prefetch(ple_row + size_t(layer_begin) * 210, 0, 0);
 
     const int row_begin = layer_begin * 256;
@@ -522,18 +533,30 @@ void Engine::compute_ple_range(int32_t token_id, int layer_begin, int layer_end,
 }
 
 void Engine::compute_ple_range_m2(int32_t tok0, int32_t tok1, int layer_begin, int layer_end,
-                                  float *x0, float *x1, float *ple0, float *ple1) {
+                                  float *x0, float *x1, float *ple0, float *ple1,
+                                  const float *emb0, const float *emb1) {
     constexpr float kSqrt1536 = 39.191835884530846f;
     constexpr float kInvSqrt1536 = 1.0f / kSqrt1536;
     constexpr float kInvSqrt2 = 0.7071067811865475f;
     const float eps = model_->meta().rms_norm_eps;
 
-    scalar::dequant_q6_k_row(model_->token_embd->row_ptr(size_t(tok0)), x0, 1536);
-    scalar::dequant_q6_k_row(model_->token_embd->row_ptr(size_t(tok1)), x1, 1536);
-    for (int i = 0; i < 1536; ++i) { x0[i] *= kSqrt1536; x1[i] *= kSqrt1536; }
+    if (emb0) {
+        std::memcpy(x0, emb0, 1536 * sizeof(float));
+    } else {
+        scalar::dequant_q6_k_row(model_->token_embd->row_ptr(size_t(tok0)), x0, 1536);
+        for (int i = 0; i < 1536; ++i) x0[i] *= kSqrt1536;
+    }
+    if (emb1) {
+        std::memcpy(x1, emb1, 1536 * sizeof(float));
+    } else {
+        scalar::dequant_q6_k_row(model_->token_embd->row_ptr(size_t(tok1)), x1, 1536);
+        for (int i = 0; i < 1536; ++i) x1[i] *= kSqrt1536;
+    }
 
-    const uint8_t *pr0 = model_->per_layer_token_embd->row_ptr(size_t(tok0));
-    const uint8_t *pr1 = model_->per_layer_token_embd->row_ptr(size_t(tok1));
+    const int32_t pid0 = emb0 ? model_->meta().pad_id : tok0;
+    const int32_t pid1 = emb1 ? model_->meta().pad_id : tok1;
+    const uint8_t *pr0 = model_->per_layer_token_embd->row_ptr(size_t(pid0));
+    const uint8_t *pr1 = model_->per_layer_token_embd->row_ptr(size_t(pid1));
     __builtin_prefetch(pr0 + size_t(layer_begin) * 210, 0, 0);
     __builtin_prefetch(pr1 + size_t(layer_begin) * 210, 0, 0);
 
@@ -1314,7 +1337,8 @@ int32_t Engine::prefill(Session &sess,
                         const SamplingParams &samp,
                         bool compute_logits,
                         StepTiming *timing,
-                        const CheckpointDumper *dumper) {
+                        const CheckpointDumper *dumper,
+                        const MultimodalPrefill *mm) {
     if (ids.empty()) throw std::runtime_error("prefill called with empty token list");
     if (sess.pos() + int(ids.size()) > sess.max_context()) {
         throw std::runtime_error("context length exceeded in prefill");
@@ -1324,14 +1348,21 @@ int32_t Engine::prefill(Session &sess,
     auto t_total = Clock::now();
     const int n = int(ids.size());
     const int start_pos = sess.pos();
-    for (int i = 0; i < n; ++i) sess.record_token(start_pos + i, ids[size_t(i)]);
+    auto emb_at = [&](int idx) -> const float * {
+        if (!mm || idx >= int(mm->token_embeds.size())) return nullptr;
+        return mm->token_embeds[size_t(idx)];
+    };
+    for (int i = 0; i < n; ++i) {
+        int32_t rec_id = (mm && i < int(mm->record_ids.size())) ? mm->record_ids[size_t(i)] : ids[size_t(i)];
+        sess.record_token(start_pos + i, rec_id);
+    }
     const bool prune = opts_.prune_prefill_l14 && !(dumper && dumper->enabled);
 
     if (!prune) {
         for (int idx = 0; idx < n; ++idx) {
             int abs_pos = start_pos + idx;
             auto t0 = Clock::now();
-            compute_ple_range(ids[size_t(idx)], 0, 35, sess.x.data(), sess.ple.data(), true);
+            compute_ple_range(ids[size_t(idx)], 0, 35, sess.x.data(), sess.ple.data(), true, emb_at(idx));
             if (timing) timing->ple_ms += ms_since(t0);
             if (dumper && dumper->enabled && idx == n - 1) {
                 dumper->save_f32("x_init_last", sess.x.data(), 1536);
@@ -1363,13 +1394,14 @@ int32_t Engine::prefill(Session &sess,
                                          chunk_x.data() + size_t(bp) * 1536,
                                          chunk_x.data() + size_t(bp + 1) * 1536,
                                          chunk_ple.data() + size_t(bp) * 14 * 256,
-                                         chunk_ple.data() + size_t(bp + 1) * 14 * 256);
+                                         chunk_ple.data() + size_t(bp + 1) * 14 * 256,
+                                         emb_at(offset + bp), emb_at(offset + bp + 1));
                 }
             }
             for (; bp < B; ++bp) {
                 compute_ple_range(ids[size_t(offset + bp)], 0, 14,
                                   chunk_x.data() + size_t(bp) * 1536,
-                                  chunk_ple.data() + size_t(bp) * 14 * 256, true);
+                                  chunk_ple.data() + size_t(bp) * 14 * 256, true, emb_at(offset + bp));
             }
             if (is_final_chunk) {
                 std::memcpy(chunk_x0_last.data(), chunk_x.data() + size_t(B - 1) * 1536, 1536 * sizeof(float));
@@ -1420,7 +1452,8 @@ int32_t Engine::prefill(Session &sess,
                 const int last_abs = start_pos + n - 1;
                 std::memcpy(sess.x.data(), chunk_x.data() + size_t(B - 1) * 1536, 1536 * sizeof(float));
                 auto tple = Clock::now();
-                compute_ple_range(ids[size_t(n - 1)], 14, 35, chunk_x0_last.data(), sess.ple.data(), false);
+                compute_ple_range(ids[size_t(n - 1)], 14, 35, chunk_x0_last.data(), sess.ple.data(), false,
+                                  emb_at(n - 1));
                 if (timing) timing->ple_ms += ms_since(tple);
 
                 run_layer14_rest(sess, last_abs, sess.x.data(), sess.ple.data() + 14 * 256, timing);
