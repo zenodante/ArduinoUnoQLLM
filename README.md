@@ -35,21 +35,21 @@ Measured on real UNO Q hardware (4 threads, FP16 KV cache, `C=1024`, pinned offi
 
 ### OpenBMB MiniCPM5-2B-Q4_K_M (`minicpm5_cli`)
 
-The [v5 board logs](bench/results/minicpm5/unoq_v5_final.log) use the official 1.45 GiB GGUF with `--threads 4 --pin --warm`. Across the four ordinary prompts (228 decode tokens after excluding each first token), **combined decode reached 4.728 tok/s**, up **+11.4%** from v4 (`4.244 tok/s`) and **+36.7%** from v3 (`3.458 tok/s`).
+The [v6 board logs](bench/results/minicpm5/unoq_v6_final.log) use the official 1.45 GiB GGUF with `--threads 4 --warm` (default OS scheduling — omitting `--pin` avoids CPU 0 IRQ contention and outperforms `--pin` on every workload). Across the four ordinary prompts (`228` decode tokens after excluding each first token), **combined decode reached 4.939 tok/s** (`4.890 tok/s` with `--pin`), up **+4.5%** from v5 (`4.728 tok/s`), **+16.4%** from v4 (`4.244 tok/s`), and **+42.8%** from v3 (`3.458 tok/s`).
 
-| Workload | Result (`v5`) | Measurement |
+| Workload | Result (`v6`, `4T --warm`) | Measurement |
 |---|---:|---|
-| Chinese / English / C / JSON, thinking off | **4.701 / 4.721 / 4.791 / 4.681 tok/s** | Combined **4.728 tok/s** (`9.6–25.1 chars/s`), TTFT 3.14–5.12 s |
-| Continuous single-step decode (`128+128` sustained) | **4.682 tok/s** | Mean of 128 steps after 128 prompt tokens, **213.59 ms/step** |
-| Single step at a fixed position (`P=128`, 20 calls) | **4.971 tok/s** median / **4.814 tok/s** mean | Median **201.15 ms**, mean **207.73 ms**, P95 **254.67 ms** |
-| Repeated line, lookup off / `k=2` / `k=3` | **4.811 / 6.171 / 6.099 tok/s** | `k=2`: 26/26 (100%), `k=3`: 29/30 (96.7%); `16.0 chars/s` |
-| Prefill (`P=128`, `--chunk-size 4 / 8 / 16`) | **6.41 / 7.01 / 7.54 tok/s** | 128 tokens in **16.97 s** at `chunk=16` (K-tiled Down) |
-| Verification at `M=2 / 3 / 4` (`P=128`, 20 calls) | **318.6 / 459.0 / 575.3 ms/call** | Median (`1.58× / 2.28× / 2.86×` of `M=1`; max `6.28 / 6.54 / 6.95 tok/s`) |
-| Flash KV reuse (`73-tok` sys+user) | **4.9 ms** exact / **2.23 s** partial | `73/73` restored (**1,976×** TTFT) / `57/73` for a new question |
-| Long context `4K FP16 / 4K Q8 / 32K Q8` | **2.352 / 2.550 / 0.548 tok/s** | `4K Q8` **+29.7%** vs v4 (`-43.7%` KV RAM); `32K Q8` **+18.4%** (`761 MiB` KV) |
+| Chinese / English / C / JSON, thinking off | **4.990 / 4.927 / 4.941 / 4.875 tok/s** | Combined **4.939 tok/s** (`46.16 s`, `10.1–26.2 chars/s`), TTFT sum **15.13 s** (`4.890 tok/s` with `--pin`) |
+| Continuous single-step decode (`128+128` sustained) | **4.788 tok/s** (`4.757` `--pin`) | Mean **208.87 ms/step**; `--trace-steps` median **200.96 ms** (113/128 steps ≤ 205 ms; 8 periodic ~3.1 s OS bursts > 240 ms) |
+| Single step at a fixed position (`P=128`, 20 calls) | **5.064 tok/s** med / **4.911 tok/s** mean | Median **197.47 ms** (`197.03 ms` `--pin`), mean **203.63 ms**, P95 **214.32 ms** (`flt=+0/+0`) |
+| Repeated line, lookup off / `k=2` / `k=3` | **4.938 / 6.312 / 6.488 tok/s** | `k=2`: 26/26 (100%), `k=3`: 29/30 (96.7%); **16.4–16.8 chars/s** |
+| Prefill (`P=128`, `--chunk-size 16`) | **7.90 tok/s** | 128 tokens in **16.21 s** (`Q4-C` streaming layout + K-tiled Down) |
+| Verification at `M=2 / 3 / 4` (`P=128`, 20 calls) | **304.1 / 441.3 / 560.7 ms/call** | Median (`1.54× / 2.23× / 2.84×` of `M=1`; max `6.58 / 6.80 / 7.13 tok/s`) |
+| Flash KV reuse (`CPM5KV02`, `62-tok` sys+user) | **5.4 ms** exact / **4.5 ms** partial load | `62/62` restored (**1,438×** TTFT) / `37/59` prefix reuse for a new question |
+| Long context `4K FP16 / 4K Q8 / 32K Q8` (varied KV) | **2.705 / 2.454 / 0.601 tok/s** | `4K FP16` **+15.0%**, `32K Q8` **+9.7%** vs v5 (`+29.8%` vs v4; `756 MiB` KV, reusable tile scratch) |
 
-- **State & correctness verification**: All three v4 state bugs identified in [v4 review](docs/minicpm5-v4-review.md) (context-limit lookup bound, stale prediction after KV-only append, and Auto KV rewind/disk-restore precision) are fixed; [v4-check.cpp](docs/experiments/v4-check.cpp) passes **8/8** (`failed=0`, `relative_L2 = 0.0000000`), and [test_c_api.c](tests/minicpm5/test_c_api.c) passes.
-- **Policy**: Keep `--spec-lookup 0` for ordinary chat (enable `k=2/3` on repetitive/template workloads). Keep default `PackedQ6K8` for speed; `--compact-q6` / `--compact-head` are available as opt-in `-130 MiB` RSS modes (`+32 ms/tok` unpack cost on Cortex-A53). See the [benchmark report](docs/minicpm5-benchmark-report.md) and [v4 review](docs/minicpm5-v4-review.md) for full ablations and logs.
+- **Correctness & KV cache safety (`CPM5KV02`)** — `make test-minicpm5` passes **20/20** host checks (`v4-check.cpp` 8/8, `tests/minicpm5/test_minicpm5.cpp` 11/11, `tests/minicpm5/test_c_api.c` PASS) plus **3/3** cross-version/threshold checks in [v5-cache-check.cpp](docs/experiments/v5-cache-check.cpp) (`failed=0`, `relative_L2 = 0.0000000`). `CPM5KV02` records backend, math version, KV policy, Auto threshold, and promotion position, rejecting incompatible caches cleanly before mutating session state; `verify_step` rejects unguarded cross-threshold calls.
+- **Decode defaults** — Use `--threads 4 --warm` without `--pin` on UNO Q, keep `--spec-lookup 0` for ordinary chat (use `k=2` or `k=3` on repetitive text), and keep `PackedQ6K8` for speed. The packed Q4 sidecar format is `CPM5Q4K2` (`Q4-C` streaming 592 B sub-blocks + paired 80 B `BlockA8K2`, auto-rebuilt if an older `CPM5Q4K1` cache is found). Optional `--compact-q6` / `--compact-head` save ~129 MiB RAM at lower throughput; see the [MiniCPM5 benchmark report](docs/minicpm5-benchmark-report.md).
 
 ## Key Engineering Techniques
 
@@ -87,6 +87,7 @@ Requires `clang++` (host) and `zig` 0.13.0 (for static `aarch64-linux-musl -mcpu
 ```sh
 make all          # builds Gemma 4 E2B build/host/* and build/a53/*
 make minicpm5     # builds MiniCPM5-2B build/host/* and build/a53/*
+make test-minicpm5 MODEL=/path/to/MiniCPM5-2B-Q4_K_M.gguf # runs v4-check, test_minicpm5, and C11 tests
 # Or individually:
 make a53          # build/a53/{e2b_cli,e2b_inspect,mem_bw,libe2b.a}
 make minicpm5-a53 # build/a53/{minicpm5_cli,minicpm5_inspect,libminicpm5.a}
@@ -187,16 +188,17 @@ curl -fL -C - -o MiniCPM5-2B-Q4_K_M.gguf \
   --threads 4 --ctx 2048 --warm --kv-load photo.kv --image photo.png --vision-tokens 140 \
   --prompt "What text is written at the bottom of the image?" --max-tokens 64
 
-# MiniCPM5-2B on Arduino UNO Q. The first run builds packed weight caches.
+# MiniCPM5-2B on Arduino UNO Q. The first run builds packed weight caches (CPM5Q4K2 / PackedQ6K8).
+# Omit --pin on UNO Q for best throughput and lower P95 latency (avoids CPU 0 IRQ contention).
 ./minicpm5_cli --model MiniCPM5-2B-Q4_K_M.gguf \
   --q4k-cache q4k_panels.bin --q6k-cache q6k_panels.bin --head-cache head_q6k8.bin \
-  --threads 4 --pin --warm \
+  --threads 4 --warm \
   --prompt "请用中文简洁介绍一下 Arduino UNO Q 这块开发板的特点。" --max-tokens 64
 
-# MiniCPM5-2B with Flash KV reuse. Try --spec-lookup 2 or 3 on repetitive text.
+# MiniCPM5-2B with Flash KV reuse (CPM5KV02). Try --spec-lookup 2 or 3 on repetitive text.
 ./minicpm5_cli --model MiniCPM5-2B-Q4_K_M.gguf \
   --q4k-cache q4k_panels.bin --q6k-cache q6k_panels.bin --head-cache head_q6k8.bin \
-  --threads 4 --pin --warm --kv-cache minicpm5_prompt.kv \
+  --threads 4 --warm --kv-cache minicpm5_prompt.kv \
   --prompt "Write a concise C function to compute CRC32." --max-tokens 64
 ```
 
@@ -204,9 +206,11 @@ curl -fL -C - -o MiniCPM5-2B-Q4_K_M.gguf \
 
 - [PLAN.md](PLAN.md) — Architecture design, exact Gemma 4 E2B math spec, memory budgets, and M0–M4 milestones
 - [MINICPM5_PLAN.md](MINICPM5_PLAN.md) — Architecture design, exact MiniCPM5-2B math spec, Q4_K/Q6_K layout plan, and milestones
+- [LFM3_PLAN.md](LFM3_PLAN.md) — Proposed LFM3-1.7B CPU engine, QAD-Q4_0 kernels, hybrid state management, and benchmarks to evaluate speculative decoding
 - [docs/decode-speed.md](docs/decode-speed.md) — Decode bottleneck analysis, layout trade-offs, and speculative break-even model
 - [docs/optimization-review.md](docs/optimization-review.md) — Review analysis of Q4 reduction, dynamic `k=1/2`, and Assistant Top-8 headroom
-- [docs/minicpm5-v4-review.md](docs/minicpm5-v4-review.md) — Current performance analysis, cache and lookup regressions, patch 06 and host test instructions
+- [docs/minicpm5-v6-plan.md](docs/minicpm5-v6-plan.md) — v5 review, KV cache reproducer, Q4 experiments, and the 5 tok/s validation plan
+- [docs/minicpm5-v4-review.md](docs/minicpm5-v4-review.md) — v4 performance analysis, cache and lookup regressions, patch 06 and host test instructions
 - [docs/minicpm5-optimization-review.md](docs/minicpm5-optimization-review.md) — Earlier v3 kernel review and the rationale for patches 03–05 incorporated into v4
 - [docs/benchmark-report.md](docs/benchmark-report.md) — Gemma 4 E2B UNO Q hardware measurements, `v3` FFN split, accuracy gates, and soak logs
 - [docs/minicpm5-benchmark-report.md](docs/minicpm5-benchmark-report.md) — MiniCPM5-2B UNO Q hardware measurements, Cortex-A53 Q4_K/Q6_K tuning, 1K–32K KV sweep, and head-to-head comparison with Gemma 4 E2B
@@ -215,5 +219,5 @@ curl -fL -C - -o MiniCPM5-2B-Q4_K_M.gguf \
 - `src/kernels/{scalar,neon}/` — Exact scalar dequantizers (`dequant.hpp`, `minicpm5_quant.hpp`) & Cortex-A53 NEON kernels (`neon_kernels.*`, `minicpm5_kernels.*`)
 - `src/cpu/thread_pool.hpp` — Persistent zero-allocation worker pool with main-thread participation
 - `app/` — `e2b_cli.cpp`, `e2b_inspect.cpp`, `e2b_eval.cpp`, `minicpm5_cli.cpp`, `minicpm5_inspect.cpp`
-- `bench/` — `mem_bw.cpp`, `e2b_probe.cpp`, `compare.py`, and UNO Q `results/` (including `results/minicpm5/`)
-- `tests/` — Independent Python/NumPy references (`ref_gemma4_e2b.py`, `ref_assistant.py`, `minicpm5/ref_minicpm5.py`) and pure C11 API tests (`test_c_api.c`, `minicpm5/test_c_api.c`)
+- `bench/` — `mem_bw.cpp`, `e2b_probe.cpp`, `minicpm5_microbench.cpp`, `compare.py`, and UNO Q `results/` (including `results/minicpm5/`)
+- `tests/` — Independent Python/NumPy references (`ref_gemma4_e2b.py`, `ref_assistant.py`, `minicpm5/ref_minicpm5.py`), MiniCPM5 C++ regression suite (`minicpm5/test_minicpm5.cpp`), and pure C11 API tests (`test_c_api.c`, `minicpm5/test_c_api.c`)

@@ -1,5 +1,7 @@
 # Arduino UNO Q 4GB 上的 Gemma 4 E2B 专用 CPU 推理引擎
 
+其他模型的实施计划见 [MiniCPM5-2B](MINICPM5_PLAN.md) 和 [LFM3-1.7B](LFM3_PLAN.md)。LFM3 先验证官方 QAD-Q4_0 和现有 Q4_0 内核，再测长上下文及多位置验证。
+
 **设计阶段 · 首版面向 Google Gemma 4 E2B IT QAT Q4_0，单会话文本生成。** 板端使用 C++17 和 AArch64 NEON，直接读取官方 GGUF。自行实现文件读取、分词、固定前向流程、量化内核、KV 缓存、线程调度和采样。构建、运行和验收均独立于 llama.cpp、ggml 和其他推理框架。只使用 CPU，不调用 GPU、DSP、NPU、MCU 或云端。
 
 ## 1. 首要目标是提高单会话持续生成速度

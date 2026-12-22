@@ -89,18 +89,6 @@ static inline int32x4_t reduce4_q4(int16x8_t r0, int16x8_t r1, int16x8_t r2, int
     return vpaddlq_s16(vpaddq_s16(vpaddq_s16(r0, r1), vpaddq_s16(r2, r3)));
 }
 
-static inline void load_u8x8_to_two_s32x4(const uint8_t *p, int32x4_t &lo_out, int32x4_t &hi_out) {
-    uint16x8_t u16 = vmovl_u8(vld1_u8(p));
-    lo_out = vreinterpretq_s32_u32(vmovl_u16(vget_low_u16(u16)));
-    hi_out = vreinterpretq_s32_u32(vmovl_high_u16(u16));
-}
-
-static inline void load_u8x8_to_two_f32x4(const uint8_t *p, float32x4_t &lo_out, float32x4_t &hi_out) {
-    uint16x8_t u16 = vmovl_u8(vld1_u8(p));
-    lo_out = vcvtq_f32_u32(vmovl_u16(vget_low_u16(u16)));
-    hi_out = vcvtq_f32_u32(vmovl_high_u16(u16));
-}
-
 [[maybe_unused]] static inline int32x4_t reduce4_s32(int32x4_t r0, int32x4_t r1, int32x4_t r2, int32x4_t r3) {
     return vpaddq_s32(vpaddq_s32(r0, r1), vpaddq_s32(r2, r3));
 }
@@ -148,7 +136,7 @@ static inline float32x4_t neon_silu_mul(float32x4_t g, float32x4_t u) {
     return vmulq_f32(vmulq_f32(g, sig), u);
 }
 
-static inline void quantize_block32_neon(const float *src, BlockA8K &dst) {
+static inline void quantize_block32_neon_raw(const float *src, int8_t *dst_q, float &dst_scale, float &dst_sum_x) {
     float32x4_t v0 = vld1q_f32(src + 0);
     float32x4_t v1 = vld1q_f32(src + 4);
     float32x4_t v2 = vld1q_f32(src + 8);
@@ -165,12 +153,12 @@ static inline void quantize_block32_neon(const float *src, BlockA8K &dst) {
 
     float amax = vmaxvq_f32(vmaxq_f32(vmax0, vmax1));
     if (amax == 0.0f) {
-        dst.scale = 0.0f;
-        dst.sum_x = 0.0f;
-        std::memset(dst.q, 0, 32);
+        dst_scale = 0.0f;
+        dst_sum_x = 0.0f;
+        std::memset(dst_q, 0, 32);
         return;
     }
-    dst.scale = amax / 127.0f;
+    dst_scale = amax / 127.0f;
     float32x4_t vinv = vdupq_n_f32(127.0f / amax);
 
     auto cvt8 = [&](float32x4_t a, float32x4_t b, float32x4_t c, float32x4_t d, int32x4_t &qsum) -> int8x16_t {
@@ -184,32 +172,45 @@ static inline void quantize_block32_neon(const float *src, BlockA8K &dst) {
         return vcombine_s8(vqmovn_s16(ab), vqmovn_s16(cd));
     };
     int32x4_t qsum = vdupq_n_s32(0);
-    vst1q_s8(dst.q + 0, cvt8(v0, v1, v2, v3, qsum));
-    vst1q_s8(dst.q + 16, cvt8(v4, v5, v6, v7, qsum));
+    vst1q_s8(dst_q + 0, cvt8(v0, v1, v2, v3, qsum));
+    vst1q_s8(dst_q + 16, cvt8(v4, v5, v6, v7, qsum));
     // Use exact quantized sum (scale * sum(q[0..31])) so Q4_K's +d*sc*q and -dmin*mn cancel
     // quantization rounding bias identically (matches ggml Q8_K bsums)!
-    dst.sum_x = dst.scale * float(vaddvq_s32(qsum));
+    dst_sum_x = dst_scale * float(vaddvq_s32(qsum));
 }
 
-// 4-row PackedQ4K4 panel accumulator (M = 1, inlined directly into thread loops so callee-saved
-// d8-d15 save/restore happens once per layer per thread and hardware stream prefetcher runs uncontested).
+static inline void quantize_block32_neon(const float *src, BlockA8K &dst) {
+    quantize_block32_neon_raw(src, dst.q, dst.scale, dst.sum_x);
+}
+
+// Q4-C (v6): Streaming 592 B PackedQ4K4 + paired 80 B BlockA8K2 + scheduled mn/sc overlap (M = 1).
+// Bit-exact to v5; saves 5-14% on Cortex-A53 by loading [sc, mn] contiguously before qs and
+// accumulating sum_m while weight loads are in flight.
 static inline void accum_q4k4_panel_m1(const PackedQ4K4 *__restrict p,
-                                       const BlockA8K *__restrict xb,
+                                       const BlockA8K2 *__restrict xp,
                                        float32x4_t &acc) {
     const uint8x16_t mask = vdupq_n_u8(0x0Fu);
     float32x4_t sum_d = vdupq_n_f32(0.0f);
     float32x4_t sum_m = vdupq_n_f32(0.0f);
 
     for (int c = 0; c < 4; ++c) {
-        const int s0 = 2 * c;
-        const int s1 = 2 * c + 1;
-        const I8Pair x0 = load_i8_pair(xb[s0].q);
-        const I8Pair x1 = load_i8_pair(xb[s1].q);
+        const auto &ch = p->chunks[c];
+        const auto &xpair = xp[c];
+        const uint8x16_t scmn = vld1q_u8(ch.sc[0]);
+        const I8Pair x0 = load_i8_pair(xpair.q0);
+        const I8Pair x1 = load_i8_pair(xpair.q1);
+        const float32x4_t xmeta = vld1q_f32(xpair.meta);  // [scale0, sum0, scale1, sum1]
 
-        const uint8x16_t u0a = vld1q_u8(p->qs[c][0]);
-        const uint8x16_t u0b = vld1q_u8(p->qs[c][0] + 16);
-        const uint8x16_t u1a = vld1q_u8(p->qs[c][1]);
-        const uint8x16_t u1b = vld1q_u8(p->qs[c][1] + 16);
+        // Start widening mn early (independent of dot products) and overlap with weight loads
+        const uint16x8_t sc16 = vmovl_u8(vget_low_u8(scmn));
+        const uint16x8_t mn16 = vmovl_high_u8(scmn);
+        const uint8x16_t u0a = vld1q_u8(ch.qs[0]);
+        const uint8x16_t u0b = vld1q_u8(ch.qs[0] + 16);
+        const float32x4_t mn0_f = vcvtq_f32_u32(vmovl_u16(vget_low_u16(mn16)));
+        const uint8x16_t u1a = vld1q_u8(ch.qs[1]);
+        const uint8x16_t u1b = vld1q_u8(ch.qs[1] + 16);
+        const float32x4_t mn1_f = vcvtq_f32_u32(vmovl_high_u16(mn16));
+        sum_m = vfmaq_laneq_f32(sum_m, mn0_f, xmeta, 1);
 
         int16x8_t d0_0 = dot32_u4_s8_dual(vreinterpretq_s8_u8(vandq_u8(u0a, mask)),
                                           vreinterpretq_s8_u8(vandq_u8(u0b, mask)), x0);
@@ -220,32 +221,28 @@ static inline void accum_q4k4_panel_m1(const PackedQ4K4 *__restrict p,
         int16x8_t d1_1 = dot32_u4_s8_dual(vreinterpretq_s8_u8(vshrq_n_u8(u1a, 4)),
                                           vreinterpretq_s8_u8(vshrq_n_u8(u1b, 4)), x1);
 
-        const uint8x16_t u2a = vld1q_u8(p->qs[c][2]);
-        const uint8x16_t u2b = vld1q_u8(p->qs[c][2] + 16);
-        const uint8x16_t u3a = vld1q_u8(p->qs[c][3]);
-        const uint8x16_t u3b = vld1q_u8(p->qs[c][3] + 16);
+        const uint8x16_t u2a = vld1q_u8(ch.qs[2]);
+        const uint8x16_t u2b = vld1q_u8(ch.qs[2] + 16);
+        const uint8x16_t u3a = vld1q_u8(ch.qs[3]);
+        const uint8x16_t u3b = vld1q_u8(ch.qs[3] + 16);
+        sum_m = vfmaq_laneq_f32(sum_m, mn1_f, xmeta, 3);
 
         int16x8_t d0_2 = dot32_u4_s8_dual(vreinterpretq_s8_u8(vandq_u8(u2a, mask)),
                                           vreinterpretq_s8_u8(vandq_u8(u2b, mask)), x0);
         int16x8_t d0_3 = dot32_u4_s8_dual(vreinterpretq_s8_u8(vandq_u8(u3a, mask)),
                                           vreinterpretq_s8_u8(vandq_u8(u3b, mask)), x0);
+        const int32x4_t sc0_i = vreinterpretq_s32_u32(vmovl_u16(vget_low_u16(sc16)));
         int16x8_t d1_2 = dot32_u4_s8_dual(vreinterpretq_s8_u8(vshrq_n_u8(u2a, 4)),
                                           vreinterpretq_s8_u8(vshrq_n_u8(u2b, 4)), x1);
         int16x8_t d1_3 = dot32_u4_s8_dual(vreinterpretq_s8_u8(vshrq_n_u8(u3a, 4)),
                                           vreinterpretq_s8_u8(vshrq_n_u8(u3b, 4)), x1);
-
-        int32x4_t sc0_i, sc1_i;
-        float32x4_t mn0_f, mn1_f;
-        load_u8x8_to_two_s32x4(p->sc[s0], sc0_i, sc1_i);
-        load_u8x8_to_two_f32x4(p->mn[s0], mn0_f, mn1_f);
+        const int32x4_t sc1_i = vreinterpretq_s32_u32(vmovl_high_u16(sc16));
 
         const int32x4_t dot0 = vmulq_s32(reduce4_q4(d0_0, d0_1, d0_2, d0_3), sc0_i);
         const int32x4_t dot1 = vmulq_s32(reduce4_q4(d1_0, d1_1, d1_2, d1_3), sc1_i);
 
-        sum_d = vfmaq_n_f32(sum_d, vcvtq_f32_s32(dot0), xb[s0].scale);
-        sum_m = vfmaq_n_f32(sum_m, mn0_f, xb[s0].sum_x);
-        sum_d = vfmaq_n_f32(sum_d, vcvtq_f32_s32(dot1), xb[s1].scale);
-        sum_m = vfmaq_n_f32(sum_m, mn1_f, xb[s1].sum_x);
+        sum_d = vfmaq_laneq_f32(sum_d, vcvtq_f32_s32(dot0), xmeta, 0);
+        sum_d = vfmaq_laneq_f32(sum_d, vcvtq_f32_s32(dot1), xmeta, 2);
     }
 
     acc = vfmaq_f32(acc, load_fp16x4(p->d), sum_d);
@@ -254,18 +251,18 @@ static inline void accum_q4k4_panel_m1(const PackedQ4K4 *__restrict p,
 
 // Inlined M=1 strip accumulator (no per-strip call overhead or PRFM line-fill contention on Cortex-A53)
 static inline float32x4_t accum_q4k4_strip_m1(const PackedQ4K4 *__restrict p, int n_sb,
-                                              const BlockA8K *__restrict x) {
+                                              const BlockA8K2 *__restrict xp) {
     float32x4_t acc = vdupq_n_f32(0.0f);
     for (int sb = 0; sb < n_sb; ++sb) {
-        accum_q4k4_panel_m1(p + sb, x + sb * 8, acc);
+        accum_q4k4_panel_m1(p + sb, xp + sb * 4, acc);
     }
     return acc;
 }
 
-// 4-row PackedQ4K4 panel accumulator (M = 2).
+// 4-row PackedQ4K4 panel accumulator (M = 2, streaming layout + BlockA8K2).
 static inline void accum_q4k4_panel_m2(const PackedQ4K4 *__restrict p,
-                                       const BlockA8K *__restrict xb0,
-                                       const BlockA8K *__restrict xb1,
+                                       const BlockA8K2 *__restrict xp0,
+                                       const BlockA8K2 *__restrict xp1,
                                        float32x4_t &acc0,
                                        float32x4_t &acc1) {
     const uint8x16_t mask = vdupq_n_u8(0x0Fu);
@@ -273,23 +270,24 @@ static inline void accum_q4k4_panel_m2(const PackedQ4K4 *__restrict p,
     float32x4_t sum_d1 = vdupq_n_f32(0.0f), sum_m1 = vdupq_n_f32(0.0f);
 
     for (int c = 0; c < 4; ++c) {
-        const int s0 = 2 * c;
-        const int s1 = 2 * c + 1;
-        const I8Pair x0_m0 = load_i8_pair(xb0[s0].q);
-        const I8Pair x0_m1 = load_i8_pair(xb1[s0].q);
-        const I8Pair x1_m0 = load_i8_pair(xb0[s1].q);
-        const I8Pair x1_m1 = load_i8_pair(xb1[s1].q);
+        const auto &ch = p->chunks[c];
+        const auto &a0 = xp0[c];
+        const auto &a1 = xp1[c];
+        const I8Pair x0_m0 = load_i8_pair(a0.q0);
+        const I8Pair x0_m1 = load_i8_pair(a1.q0);
+        const I8Pair x1_m0 = load_i8_pair(a0.q1);
+        const I8Pair x1_m1 = load_i8_pair(a1.q1);
+        const uint8x16_t scmn = vld1q_u8(ch.sc[0]);
 
         int16x8_t d0_m0[4], d0_m1[4], d1_m0[4], d1_m1[4];
-        // Scalarize the four temporary arrays in the A53 hot loop.
 #if defined(__clang__)
 #pragma clang loop unroll(full)
 #elif defined(__GNUC__)
 #pragma GCC unroll 4
 #endif
         for (int r = 0; r < 4; ++r) {
-            const uint8x16_t ua = vld1q_u8(p->qs[c][r]);
-            const uint8x16_t ub = vld1q_u8(p->qs[c][r] + 16);
+            const uint8x16_t ua = vld1q_u8(ch.qs[r]);
+            const uint8x16_t ub = vld1q_u8(ch.qs[r] + 16);
             const int8x16_t la = vreinterpretq_s8_u8(vandq_u8(ua, mask));
             const int8x16_t lb = vreinterpretq_s8_u8(vandq_u8(ub, mask));
             d0_m0[r] = dot32_u4_s8_compact(la, lb, x0_m0);
@@ -300,20 +298,24 @@ static inline void accum_q4k4_panel_m2(const PackedQ4K4 *__restrict p,
             d1_m1[r] = dot32_u4_s8_compact(ha, hb, x1_m1);
         }
 
-        int32x4_t sc0_i, sc1_i;
-        float32x4_t mn0_f, mn1_f;
-        load_u8x8_to_two_s32x4(p->sc[s0], sc0_i, sc1_i);
-        load_u8x8_to_two_f32x4(p->mn[s0], mn0_f, mn1_f);
+        const uint16x8_t sc16 = vmovl_u8(vget_low_u8(scmn));
+        const uint16x8_t mn16 = vmovl_high_u8(scmn);
+        const int32x4_t sc0_i = vreinterpretq_s32_u32(vmovl_u16(vget_low_u16(sc16)));
+        const int32x4_t sc1_i = vreinterpretq_s32_u32(vmovl_high_u16(sc16));
+        const float32x4_t mn0_f = vcvtq_f32_u32(vmovl_u16(vget_low_u16(mn16)));
+        const float32x4_t mn1_f = vcvtq_f32_u32(vmovl_high_u16(mn16));
+        const float32x4_t xm0 = vld1q_f32(a0.meta);
+        const float32x4_t xm1 = vld1q_f32(a1.meta);
 
-        sum_d0 = vfmaq_n_f32(sum_d0, vcvtq_f32_s32(vmulq_s32(reduce4_q4(d0_m0[0], d0_m0[1], d0_m0[2], d0_m0[3]), sc0_i)), xb0[s0].scale);
-        sum_m0 = vfmaq_n_f32(sum_m0, mn0_f, xb0[s0].sum_x);
-        sum_d0 = vfmaq_n_f32(sum_d0, vcvtq_f32_s32(vmulq_s32(reduce4_q4(d1_m0[0], d1_m0[1], d1_m0[2], d1_m0[3]), sc1_i)), xb0[s1].scale);
-        sum_m0 = vfmaq_n_f32(sum_m0, mn1_f, xb0[s1].sum_x);
+        sum_d0 = vfmaq_laneq_f32(sum_d0, vcvtq_f32_s32(vmulq_s32(reduce4_q4(d0_m0[0], d0_m0[1], d0_m0[2], d0_m0[3]), sc0_i)), xm0, 0);
+        sum_m0 = vfmaq_laneq_f32(sum_m0, mn0_f, xm0, 1);
+        sum_d0 = vfmaq_laneq_f32(sum_d0, vcvtq_f32_s32(vmulq_s32(reduce4_q4(d1_m0[0], d1_m0[1], d1_m0[2], d1_m0[3]), sc1_i)), xm0, 2);
+        sum_m0 = vfmaq_laneq_f32(sum_m0, mn1_f, xm0, 3);
 
-        sum_d1 = vfmaq_n_f32(sum_d1, vcvtq_f32_s32(vmulq_s32(reduce4_q4(d0_m1[0], d0_m1[1], d0_m1[2], d0_m1[3]), sc0_i)), xb1[s0].scale);
-        sum_m1 = vfmaq_n_f32(sum_m1, mn0_f, xb1[s0].sum_x);
-        sum_d1 = vfmaq_n_f32(sum_d1, vcvtq_f32_s32(vmulq_s32(reduce4_q4(d1_m1[0], d1_m1[1], d1_m1[2], d1_m1[3]), sc1_i)), xb1[s1].scale);
-        sum_m1 = vfmaq_n_f32(sum_m1, mn1_f, xb1[s1].sum_x);
+        sum_d1 = vfmaq_laneq_f32(sum_d1, vcvtq_f32_s32(vmulq_s32(reduce4_q4(d0_m1[0], d0_m1[1], d0_m1[2], d0_m1[3]), sc0_i)), xm1, 0);
+        sum_m1 = vfmaq_laneq_f32(sum_m1, mn0_f, xm1, 1);
+        sum_d1 = vfmaq_laneq_f32(sum_d1, vcvtq_f32_s32(vmulq_s32(reduce4_q4(d1_m1[0], d1_m1[1], d1_m1[2], d1_m1[3]), sc1_i)), xm1, 2);
+        sum_m1 = vfmaq_laneq_f32(sum_m1, mn1_f, xm1, 3);
     }
 
     const float32x4_t df = load_fp16x4(p->d);
@@ -322,22 +324,21 @@ static inline void accum_q4k4_panel_m2(const PackedQ4K4 *__restrict p,
     acc1 = vfmsq_f32(vfmaq_f32(acc1, df, sum_d1), dmf, sum_m1);
 }
 
-// Whole-strip M=2 Q4_K kernel (Section 4B): saves/restores d8-d15 ONCE per strip instead of once per panel!
+// Whole-strip M=2 Q4_K kernel: saves/restores d8-d15 ONCE per strip instead of once per panel!
 __attribute__((noinline))
 static void accum_q4k4_strip_m2(const PackedQ4K4 *__restrict p, int n_sb,
-                                const BlockA8K *__restrict x0,
-                                const BlockA8K *__restrict x1,
+                                const BlockA8K2 *__restrict x0,
+                                const BlockA8K2 *__restrict x1,
                                 float32x4_t &acc0, float32x4_t &acc1) {
     for (int sb = 0; sb < n_sb; ++sb) {
-        accum_q4k4_panel_m2(p + sb, x0 + sb * 8, x1 + sb * 8, acc0, acc1);
+        accum_q4k4_panel_m2(p + sb, x0 + sb * 4, x1 + sb * 4, acc0, acc1);
     }
 }
 
 // Generic M = 1..4 PackedQ4K4 panel accumulator:
-// Compose M=3 as (M=2 + M=1) and M=4 as (M=2 + M=2) within one panel.
 template <int M>
 static inline void accum_q4k4_panel_m(const PackedQ4K4 *__restrict p,
-                                      const BlockA8K *const xb[M],
+                                      const BlockA8K2 *const xb[M],
                                       float32x4_t acc[M]) {
     if constexpr (M == 1) {
         accum_q4k4_panel_m1(p, xb[0], acc[0]);
@@ -535,50 +536,64 @@ static inline void scale_128(float *out, float s) {
     }
 }
 
+static inline void scale_copy_128(float *dst, const float *src, float s) {
+    const float32x4_t vs = vdupq_n_f32(s);
+    for (int i = 0; i < 128; i += 16) {
+        vst1q_f32(dst + i + 0, vmulq_f32(vld1q_f32(src + i + 0), vs));
+        vst1q_f32(dst + i + 4, vmulq_f32(vld1q_f32(src + i + 4), vs));
+        vst1q_f32(dst + i + 8, vmulq_f32(vld1q_f32(src + i + 8), vs));
+        vst1q_f32(dst + i + 12, vmulq_f32(vld1q_f32(src + i + 12), vs));
+    }
+}
+
 #else  // Portable scalar fallback for non-AArch64 builds
 
-static inline void quantize_block32_scalar(const float *src, BlockA8K &dst) {
+static inline void quantize_block32_scalar_raw(const float *src, int8_t *dst_q, float &dst_scale, float &dst_sum_x) {
     float amax = 0.0f;
     float sum = 0.0f;
     for (int i = 0; i < 32; ++i) {
         amax = std::max(amax, std::fabs(src[i]));
         sum += src[i];
     }
-    dst.sum_x = sum;
+    dst_sum_x = sum;
     if (amax == 0.0f) {
-        dst.scale = 0.0f;
-        std::memset(dst.q, 0, 32);
+        dst_scale = 0.0f;
+        std::memset(dst_q, 0, 32);
         return;
     }
-    dst.scale = amax / 127.0f;
+    dst_scale = amax / 127.0f;
     const float inv = 127.0f / amax;
     int32_t qsum = 0;
     for (int i = 0; i < 32; ++i) {
         int q = int(std::lrintf(src[i] * inv));
         int8_t qc = int8_t(std::max(-127, std::min(127, q)));
-        dst.q[i] = qc;
+        dst_q[i] = qc;
         qsum += qc;
     }
-    dst.sum_x = dst.scale * float(qsum);
+    dst_sum_x = dst_scale * float(qsum);
 }
 
-static inline void accum_q4k4_panel_scalar(const PackedQ4K4 *p, const BlockA8K *xb, float acc[4]) {
+static inline void quantize_block32_scalar(const float *src, BlockA8K &dst) {
+    quantize_block32_scalar_raw(src, dst.q, dst.scale, dst.sum_x);
+}
+
+static inline void accum_q4k4_panel_scalar(const PackedQ4K4 *p, const BlockA8K2 *xp, float acc[4]) {
     float sum_d[4] = {0, 0, 0, 0};
     float sum_m[4] = {0, 0, 0, 0};
     for (int c = 0; c < 4; ++c) {
-        const int s0 = 2 * c;
-        const int s1 = 2 * c + 1;
+        const auto &ch = p->chunks[c];
+        const auto &a = xp[c];
         for (int r = 0; r < 4; ++r) {
             int32_t dot0 = 0, dot1 = 0;
             for (int l = 0; l < 32; ++l) {
-                uint8_t u = p->qs[c][r][l];
-                dot0 += int32_t(u & 0x0Fu) * int32_t(xb[s0].q[l]);
-                dot1 += int32_t(u >> 4) * int32_t(xb[s1].q[l]);
+                uint8_t u = ch.qs[r][l];
+                dot0 += int32_t(u & 0x0Fu) * int32_t(a.q0[l]);
+                dot1 += int32_t(u >> 4) * int32_t(a.q1[l]);
             }
-            sum_d[r] += float(dot0) * float(p->sc[s0][r]) * xb[s0].scale;
-            sum_m[r] += float(p->mn[s0][r]) * xb[s0].sum_x;
-            sum_d[r] += float(dot1) * float(p->sc[s1][r]) * xb[s1].scale;
-            sum_m[r] += float(p->mn[s1][r]) * xb[s1].sum_x;
+            sum_d[r] += float(dot0) * float(ch.sc[0][r]) * a.meta[0];
+            sum_m[r] += float(ch.mn[0][r]) * a.meta[1];
+            sum_d[r] += float(dot1) * float(ch.sc[1][r]) * a.meta[2];
+            sum_m[r] += float(ch.mn[1][r]) * a.meta[3];
         }
     }
     for (int r = 0; r < 4; ++r) {
@@ -665,10 +680,13 @@ static inline void axpy_f32_128(float *out, const float *v, float w) {
 static inline void scale_128(float *out, float s) {
     for (int i = 0; i < 128; ++i) out[i] *= s;
 }
+static inline void scale_copy_128(float *dst, const float *src, float s) {
+    for (int i = 0; i < 128; ++i) dst[i] = src[i] * s;
+}
 
 #endif  // __aarch64__
 
-// Pack 4 consecutive Q4_K rows into `n_sb` PackedQ4K4 panels
+// Pack 4 consecutive Q4_K rows into `n_sb` streaming PackedQ4K4 panels (CPM5Q4K2)
 static inline void pack_q4k4_strip(const TensorView &W, size_t r0, size_t n_sb, PackedQ4K4 *dst) {
     const uint8_t *row0 = W.row_ptr(r0 + 0);
     const uint8_t *row1 = W.row_ptr(r0 + 1);
@@ -682,14 +700,15 @@ static inline void pack_q4k4_strip(const TensorView &W, size_t r0, size_t n_sb, 
             const auto *blk = reinterpret_cast<const scalar::BlockQ4K *>(rows[r] + sb * sizeof(scalar::BlockQ4K));
             p.d[r] = blk->d;
             p.dmin[r] = blk->dmin;
-            for (int j = 0; j < 8; ++j) {
-                uint8_t sc, m;
-                scalar::get_scale_min_k4(j, blk->scales, sc, m);
-                p.sc[j][r] = sc;
-                p.mn[j][r] = m;
-            }
             for (int c = 0; c < 4; ++c) {
-                std::memcpy(p.qs[c][r], blk->qs + c * 32, 32);
+                uint8_t sc0, m0, sc1, m1;
+                scalar::get_scale_min_k4(2 * c + 0, blk->scales, sc0, m0);
+                scalar::get_scale_min_k4(2 * c + 1, blk->scales, sc1, m1);
+                p.chunks[c].sc[0][r] = sc0;
+                p.chunks[c].sc[1][r] = sc1;
+                p.chunks[c].mn[0][r] = m0;
+                p.chunks[c].mn[1][r] = m1;
+                std::memcpy(p.chunks[c].qs[r], blk->qs + c * 32, 32);
             }
         }
     }
@@ -781,7 +800,7 @@ static inline void pack_q6k6_strip(const TensorView &W, size_t r0, size_t n_sb, 
 
 template <int M>
 static void matvec_q4k4_impl(const PackedQ4K4 *W, int rows, int cols,
-                             const BlockA8K *const xs[M], float *const ys[M],
+                             const BlockA8K2 *const xs[M], float *const ys[M],
                              ThreadPool &pool) {
     const int n_strips = rows / 4;
     const int n_sb = cols / 256;
@@ -815,7 +834,7 @@ static void matvec_q4k4_impl(const PackedQ4K4 *W, int rows, int cols,
 #else
             float acc[M][4] = {};
             for (int sb = 0; sb < n_sb; ++sb) {
-                for (int m = 0; m < M; ++m) accum_q4k4_panel_scalar(p + sb, xs[m] + sb * 8, acc[m]);
+                for (int m = 0; m < M; ++m) accum_q4k4_panel_scalar(p + sb, xs[m] + sb * 4, acc[m]);
             }
             for (int m = 0; m < M; ++m) std::memcpy(ys[m] + s * 4, acc[m], 16);
 #endif
@@ -824,11 +843,11 @@ static void matvec_q4k4_impl(const PackedQ4K4 *W, int rows, int cols,
 }
 
 // Hybrid Down Projection:
-// - M <= 2: BlockA8K[192] = 9.2-18.4 KiB fits in Cortex-A53's 32 KiB L1D -> pure linear scan wins (-12.4 ms on M=1!).
-// - M >= 3: 27.6-36.8 KiB overflows 32 KiB L1D -> K-tiling (kSbPerTile=4 -> 1.5 KiB/tok) wins (-37.5 ms on M=4!).
+// - M <= 2: BlockA8K2[96] = 7.68-15.36 KiB fits in Cortex-A53's 32 KiB L1D -> pure linear scan wins.
+// - M >= 3: K-tiling (kSbPerTile=4) keeps active slice inside L1D.
 template <int M>
 static void matvec_q4k4_down_impl(const PackedQ4K4 *W, int rows, int cols,
-                                  const BlockA8K *const xs[M], float *const ys[M],
+                                  const BlockA8K2 *const xs[M], float *const ys[M],
                                   ThreadPool &pool) {
     if constexpr (M <= 2) {
         matvec_q4k4_impl<M>(W, rows, cols, xs, ys, pool);
@@ -856,8 +875,8 @@ static void matvec_q4k4_down_impl(const PackedQ4K4 *W, int rows, int cols,
                         float32x4_t acc[M];
                         for (int m = 0; m < M; ++m) acc[m] = tile_acc[m][i];
                         for (int sb = kb; sb < kb_end; ++sb) {
-                            const BlockA8K *xb[M];
-                            for (int m = 0; m < M; ++m) xb[m] = xs[m] + sb * 8;
+                            const BlockA8K2 *xb[M];
+                            for (int m = 0; m < M; ++m) xb[m] = xs[m] + sb * 4;
                             accum_q4k4_panel_m<M>(row_p + sb, xb, acc);
                         }
                         for (int m = 0; m < M; ++m) tile_acc[m][i] = acc[m];
@@ -873,7 +892,7 @@ static void matvec_q4k4_down_impl(const PackedQ4K4 *W, int rows, int cols,
                     for (int i = 0; i < cnt; ++i) {
                         const PackedQ4K4 *row_p = W + size_t(s_beg + i) * size_t(n_sb);
                         for (int sb = kb; sb < kb_end; ++sb) {
-                            for (int m = 0; m < M; ++m) accum_q4k4_panel_scalar(row_p + sb, xs[m] + sb * 8, tile_acc[m][i]);
+                            for (int m = 0; m < M; ++m) accum_q4k4_panel_scalar(row_p + sb, xs[m] + sb * 4, tile_acc[m][i]);
                         }
                     }
                 }
@@ -1050,76 +1069,93 @@ static void matvec_q6k6_impl(const PackedQ6K6 *W, int rows, int cols,
     });
 }
 
-// Fused Gate + Up (interleaved strips G0..G7, U0..U7) -> SiLU(gate)*up -> inline BlockA8K output!
-// Uses whole-strip M=1/M=2 functions (saves d8-d15 once per strip, contiguous forward stream).
+// Fused Gate + Up (interleaved streaming PackedQ4K4) -> SiLU(gate)*up -> inline BlockA8K or BlockA8K2!
+// Parallelized over 64-channel pairs (96 pairs for 6144 rows) so each thread owns both halves of BlockA8K2.
 template <int M>
 static void ffn_gate_up_silu_a8_impl(const PackedQ4K4 *W_gu, int rows, int cols,
-                                     const BlockA8K *const xs[M], BlockA8K *const ys_a8[M],
+                                     const BlockA8K2 *const xs[M],
+                                     BlockA8K *const ys_a8[M],
+                                     BlockA8K2 *const ys_a82[M],
                                      ThreadPool &pool) {
-    const int n_blocks = rows / 32;  // 6144 / 32 = 192
+    const int n_pairs = rows / 64;   // 6144 / 64 = 96
     const int n_sb = cols / 256;     // 2048 / 256 = 8
-    parallel_range(pool, 0, n_blocks, [&](int b0, int b1) {
+    const bool write_a82 = (ys_a82 != nullptr && ys_a82[0] != nullptr);
+    parallel_range(pool, 0, n_pairs, [&](int p0, int p1) {
         alignas(16) float buf[M][32];
-        for (int b = b0; b < b1; ++b) {
-            const int base_strip = b * 8;
-            for (int sub = 0; sub < 8; ++sub) {
-                const int s = base_strip + sub;
-                const PackedQ4K4 *pg = W_gu + size_t(2 * s + 0) * size_t(n_sb);
-                const PackedQ4K4 *pu = W_gu + size_t(2 * s + 1) * size_t(n_sb);
+        for (int pr = p0; pr < p1; ++pr) {
+            for (int half = 0; half < 2; ++half) {
+                const int b = pr * 2 + half;
+                const int base_strip = b * 8;
+                for (int sub = 0; sub < 8; ++sub) {
+                    const int s = base_strip + sub;
+                    const PackedQ4K4 *pg = W_gu + size_t(2 * s + 0) * size_t(n_sb);
+                    const PackedQ4K4 *pu = W_gu + size_t(2 * s + 1) * size_t(n_sb);
 #if defined(__aarch64__)
-                float32x4_t g[M], u[M];
-                if constexpr (M == 1) {
-                    g[0] = accum_q4k4_strip_m1(pg, n_sb, xs[0]);
-                    u[0] = accum_q4k4_strip_m1(pu, n_sb, xs[0]);
-                } else if constexpr (M == 2) {
-                    g[0] = g[1] = vdupq_n_f32(0.0f);
-                    u[0] = u[1] = vdupq_n_f32(0.0f);
-                    accum_q4k4_strip_m2(pg, n_sb, xs[0], xs[1], g[0], g[1]);
-                    accum_q4k4_strip_m2(pu, n_sb, xs[0], xs[1], u[0], u[1]);
-                } else {
-                    // For M=3/4, keep each 592 B panel hot in L1D across pairs instead of double-scanning 4.7 KiB strips.
+                    float32x4_t g[M], u[M];
+                    if constexpr (M == 1) {
+                        g[0] = accum_q4k4_strip_m1(pg, n_sb, xs[0]);
+                        u[0] = accum_q4k4_strip_m1(pu, n_sb, xs[0]);
+                    } else if constexpr (M == 2) {
+                        g[0] = g[1] = vdupq_n_f32(0.0f);
+                        u[0] = u[1] = vdupq_n_f32(0.0f);
+                        accum_q4k4_strip_m2(pg, n_sb, xs[0], xs[1], g[0], g[1]);
+                        accum_q4k4_strip_m2(pu, n_sb, xs[0], xs[1], u[0], u[1]);
+                    } else {
+                        for (int m = 0; m < M; ++m) {
+                            g[m] = vdupq_n_f32(0.0f);
+                            u[m] = vdupq_n_f32(0.0f);
+                        }
+                        for (int sb = 0; sb < n_sb; ++sb) {
+                            const BlockA8K2 *xb[M];
+                            for (int m = 0; m < M; ++m) xb[m] = xs[m] + sb * 4;
+                            accum_q4k4_panel_m<M>(pg + sb, xb, g);
+                        }
+                        for (int sb = 0; sb < n_sb; ++sb) {
+                            const BlockA8K2 *xb[M];
+                            for (int m = 0; m < M; ++m) xb[m] = xs[m] + sb * 4;
+                            accum_q4k4_panel_m<M>(pu + sb, xb, u);
+                        }
+                    }
                     for (int m = 0; m < M; ++m) {
-                        g[m] = vdupq_n_f32(0.0f);
-                        u[m] = vdupq_n_f32(0.0f);
+                        vst1q_f32(buf[m] + sub * 4, neon_silu_mul(g[m], u[m]));
                     }
-                    for (int sb = 0; sb < n_sb; ++sb) {
-                        const BlockA8K *xb[M];
-                        for (int m = 0; m < M; ++m) xb[m] = xs[m] + sb * 8;
-                        accum_q4k4_panel_m<M>(pg + sb, xb, g);
-                    }
-                    for (int sb = 0; sb < n_sb; ++sb) {
-                        const BlockA8K *xb[M];
-                        for (int m = 0; m < M; ++m) xb[m] = xs[m] + sb * 8;
-                        accum_q4k4_panel_m<M>(pu + sb, xb, u);
-                    }
-                }
-                for (int m = 0; m < M; ++m) {
-                    vst1q_f32(buf[m] + sub * 4, neon_silu_mul(g[m], u[m]));
-                }
 #else
-                float g[M][4] = {};
-                float u[M][4] = {};
-                for (int sb = 0; sb < n_sb; ++sb) {
-                    for (int m = 0; m < M; ++m) accum_q4k4_panel_scalar(pg + sb, xs[m] + sb * 8, g[m]);
-                }
-                for (int sb = 0; sb < n_sb; ++sb) {
-                    for (int m = 0; m < M; ++m) accum_q4k4_panel_scalar(pu + sb, xs[m] + sb * 8, u[m]);
+                    float g[M][4] = {};
+                    float u[M][4] = {};
+                    for (int sb = 0; sb < n_sb; ++sb) {
+                        for (int m = 0; m < M; ++m) accum_q4k4_panel_scalar(pg + sb, xs[m] + sb * 4, g[m]);
+                    }
+                    for (int sb = 0; sb < n_sb; ++sb) {
+                        for (int m = 0; m < M; ++m) accum_q4k4_panel_scalar(pu + sb, xs[m] + sb * 4, u[m]);
+                    }
+                    for (int m = 0; m < M; ++m) {
+                        for (int r = 0; r < 4; ++r) {
+                            float gv = g[m][r];
+                            float sig = 1.0f / (1.0f + std::exp(-gv));
+                            buf[m][sub * 4 + r] = gv * sig * u[m][r];
+                        }
+                    }
+#endif
                 }
                 for (int m = 0; m < M; ++m) {
-                    for (int r = 0; r < 4; ++r) {
-                        float gv = g[m][r];
-                        float sig = 1.0f / (1.0f + std::exp(-gv));
-                        buf[m][sub * 4 + r] = gv * sig * u[m][r];
-                    }
-                }
-#endif
-            }
-            for (int m = 0; m < M; ++m) {
+                    if (write_a82) {
+                        BlockA8K2 &dst = ys_a82[m][pr];
+                        int8_t *dq = (half == 0) ? dst.q0 : dst.q1;
+                        float &ds = dst.meta[half * 2 + 0];
+                        float &dx = dst.meta[half * 2 + 1];
 #if defined(__aarch64__)
-                quantize_block32_neon(buf[m], ys_a8[m][b]);
+                        quantize_block32_neon_raw(buf[m], dq, ds, dx);
 #else
-                quantize_block32_scalar(buf[m], ys_a8[m][b]);
+                        quantize_block32_scalar_raw(buf[m], dq, ds, dx);
 #endif
+                    } else {
+#if defined(__aarch64__)
+                        quantize_block32_neon(buf[m], ys_a8[m][b]);
+#else
+                        quantize_block32_scalar(buf[m], ys_a8[m][b]);
+#endif
+                    }
+                }
             }
         }
     });
@@ -1465,6 +1501,40 @@ void quantize_a8k(const float *x, BlockA8K *out, int n) {
     }
 }
 
+void quantize_a8k2(const float *x, BlockA8K2 *out, int n) {
+    const int np = n / 64;
+    for (int p = 0; p < np; ++p) {
+#if defined(__aarch64__)
+        quantize_block32_neon_raw(x + p * 64 + 0, out[p].q0, out[p].meta[0], out[p].meta[1]);
+        quantize_block32_neon_raw(x + p * 64 + 32, out[p].q1, out[p].meta[2], out[p].meta[3]);
+#else
+        quantize_block32_scalar_raw(x + p * 64 + 0, out[p].q0, out[p].meta[0], out[p].meta[1]);
+        quantize_block32_scalar_raw(x + p * 64 + 32, out[p].q1, out[p].meta[2], out[p].meta[3]);
+#endif
+    }
+}
+
+void quantize_a8k_both(const float *x, BlockA8K *out_a8, BlockA8K2 *out_a82, int n) {
+    const int np = n / 64;
+    for (int p = 0; p < np; ++p) {
+        BlockA8K &a0 = out_a8[2 * p + 0];
+        BlockA8K &a1 = out_a8[2 * p + 1];
+#if defined(__aarch64__)
+        quantize_block32_neon(x + p * 64 + 0, a0);
+        quantize_block32_neon(x + p * 64 + 32, a1);
+#else
+        quantize_block32_scalar(x + p * 64 + 0, a0);
+        quantize_block32_scalar(x + p * 64 + 32, a1);
+#endif
+        std::memcpy(out_a82[p].q0, a0.q, 32);
+        std::memcpy(out_a82[p].q1, a1.q, 32);
+        out_a82[p].meta[0] = a0.scale;
+        out_a82[p].meta[1] = a0.sum_x;
+        out_a82[p].meta[2] = a1.scale;
+        out_a82[p].meta[3] = a1.sum_x;
+    }
+}
+
 void pack_q4_k_4rows(const TensorView &W, PackedQ4K4 *dst, ThreadPool &pool) {
     const int rows = int(W.ne[1]);
     const int cols = int(W.ne[0]);
@@ -1617,36 +1687,36 @@ void matvec_q6_k_a8(const TensorView &W, const BlockA8K *x, float *y, ThreadPool
     });
 }
 
-// Public M=1..4 wrappers
-void matvec_q4k4_m1(const PackedQ4K4 *W, int rows, int cols, const BlockA8K *x, float *y, ThreadPool &pool) {
-    const BlockA8K *xs[1] = {x};
+// Public M=1..4 wrappers (BlockA8K2)
+void matvec_q4k4_m1(const PackedQ4K4 *W, int rows, int cols, const BlockA8K2 *x, float *y, ThreadPool &pool) {
+    const BlockA8K2 *xs[1] = {x};
     float *ys[1] = {y};
     matvec_q4k4_impl<1>(W, rows, cols, xs, ys, pool);
 }
 void matvec_q4k4_m2(const PackedQ4K4 *W, int rows, int cols,
-                    const BlockA8K *x0, const BlockA8K *x1, float *y0, float *y1, ThreadPool &pool) {
-    const BlockA8K *xs[2] = {x0, x1};
+                    const BlockA8K2 *x0, const BlockA8K2 *x1, float *y0, float *y1, ThreadPool &pool) {
+    const BlockA8K2 *xs[2] = {x0, x1};
     float *ys[2] = {y0, y1};
     matvec_q4k4_impl<2>(W, rows, cols, xs, ys, pool);
 }
 void matvec_q4k4_m3(const PackedQ4K4 *W, int rows, int cols,
-                    const BlockA8K *x0, const BlockA8K *x1, const BlockA8K *x2,
+                    const BlockA8K2 *x0, const BlockA8K2 *x1, const BlockA8K2 *x2,
                     float *y0, float *y1, float *y2, ThreadPool &pool) {
-    const BlockA8K *xs[3] = {x0, x1, x2};
+    const BlockA8K2 *xs[3] = {x0, x1, x2};
     float *ys[3] = {y0, y1, y2};
     matvec_q4k4_impl<3>(W, rows, cols, xs, ys, pool);
 }
 void matvec_q4k4_m4(const PackedQ4K4 *W, int rows, int cols,
-                    const BlockA8K *x0, const BlockA8K *x1, const BlockA8K *x2, const BlockA8K *x3,
+                    const BlockA8K2 *x0, const BlockA8K2 *x1, const BlockA8K2 *x2, const BlockA8K2 *x3,
                     float *y0, float *y1, float *y2, float *y3, ThreadPool &pool) {
-    const BlockA8K *xs[4] = {x0, x1, x2, x3};
+    const BlockA8K2 *xs[4] = {x0, x1, x2, x3};
     float *ys[4] = {y0, y1, y2, y3};
     matvec_q4k4_impl<4>(W, rows, cols, xs, ys, pool);
 }
 
 // Helper to run one strip range for Q4K4 across B tokens using whole-strip M=1/M=2 kernels
 static inline void run_q4k4_strips_batch(const PackedQ4K4 *W, int s0, int s1, int n_sb,
-                                         int B, const BlockA8K *const *xs, float *const *ys) {
+                                         int B, const BlockA8K2 *const *xs, float *const *ys) {
     for (int s = s0; s < s1; ++s) {
         const PackedQ4K4 *p = W + size_t(s) * size_t(n_sb);
         int b = 0;
@@ -1659,8 +1729,8 @@ static inline void run_q4k4_strips_batch(const PackedQ4K4 *W, int s0, int s1, in
 #else
             float acc0[4] = {}, acc1[4] = {};
             for (int sb = 0; sb < n_sb; ++sb) {
-                accum_q4k4_panel_scalar(p + sb, xs[b] + sb * 8, acc0);
-                accum_q4k4_panel_scalar(p + sb, xs[b + 1] + sb * 8, acc1);
+                accum_q4k4_panel_scalar(p + sb, xs[b] + sb * 4, acc0);
+                accum_q4k4_panel_scalar(p + sb, xs[b + 1] + sb * 4, acc1);
             }
             std::memcpy(ys[b] + s * 4, acc0, 16);
             std::memcpy(ys[b + 1] + s * 4, acc1, 16);
@@ -1671,7 +1741,7 @@ static inline void run_q4k4_strips_batch(const PackedQ4K4 *W, int s0, int s1, in
             vst1q_f32(ys[b] + s * 4, accum_q4k4_strip_m1(p, n_sb, xs[b]));
 #else
             float acc0[4] = {};
-            for (int sb = 0; sb < n_sb; ++sb) accum_q4k4_panel_scalar(p + sb, xs[b] + sb * 8, acc0);
+            for (int sb = 0; sb < n_sb; ++sb) accum_q4k4_panel_scalar(p + sb, xs[b] + sb * 4, acc0);
             std::memcpy(ys[b] + s * 4, acc0, 16);
 #endif
         }
@@ -1760,11 +1830,12 @@ static inline void run_q6k6_strips_batch(const PackedQ6K6 *W, int s0, int s1, in
     }
 }
 
-// Fast dedicated M=1 Q+K+V dispatch (no B-loop branches; calls fixed-8 whole-strip M=1 directly)
+// Fast dedicated M=1 Q+K+V dispatch (Q4_K uses BlockA8K2, Q6_K-V uses BlockA8K)
 void matvec_qkv_m1(const PackedQ4K4 *Wq, const PackedQ4K4 *Wk,
                    const PackedQ4K4 *Wv_q4, const PackedQ6K8 *Wv_q6, const PackedQ6K6 *Wv_q6c,
                    int q_rows, int kv_rows, int cols,
-                   const BlockA8K *x, float *yq, float *yk, float *yv, ThreadPool &pool) {
+                   const BlockA8K2 *x_q4, const BlockA8K *x_q6,
+                   float *yq, float *yk, float *yv, ThreadPool &pool) {
     const int q_strips = q_rows / 4;
     const int kv_strips = kv_rows / 4;
     const int n_sb = cols / 256;
@@ -1774,10 +1845,10 @@ void matvec_qkv_m1(const PackedQ4K4 *Wq, const PackedQ4K4 *Wk,
         for (int s = qs0; s < qs1; ++s) {
             const PackedQ4K4 *p = Wq + size_t(s) * size_t(n_sb);
 #if defined(__aarch64__)
-            vst1q_f32(yq + s * 4, accum_q4k4_strip_m1(p, n_sb, x));
+            vst1q_f32(yq + s * 4, accum_q4k4_strip_m1(p, n_sb, x_q4));
 #else
             float acc[4] = {};
-            for (int sb = 0; sb < n_sb; ++sb) accum_q4k4_panel_scalar(p + sb, x + sb * 8, acc);
+            for (int sb = 0; sb < n_sb; ++sb) accum_q4k4_panel_scalar(p + sb, x_q4 + sb * 4, acc);
             std::memcpy(yq + s * 4, acc, 16);
 #endif
         }
@@ -1786,10 +1857,10 @@ void matvec_qkv_m1(const PackedQ4K4 *Wq, const PackedQ4K4 *Wk,
         for (int s = ks0; s < ks1; ++s) {
             const PackedQ4K4 *pk = Wk + size_t(s) * size_t(n_sb);
 #if defined(__aarch64__)
-            vst1q_f32(yk + s * 4, accum_q4k4_strip_m1(pk, n_sb, x));
+            vst1q_f32(yk + s * 4, accum_q4k4_strip_m1(pk, n_sb, x_q4));
 #else
             float acc[4] = {};
-            for (int sb = 0; sb < n_sb; ++sb) accum_q4k4_panel_scalar(pk + sb, x + sb * 8, acc);
+            for (int sb = 0; sb < n_sb; ++sb) accum_q4k4_panel_scalar(pk + sb, x_q4 + sb * 4, acc);
             std::memcpy(yk + s * 4, acc, 16);
 #endif
         }
@@ -1797,10 +1868,10 @@ void matvec_qkv_m1(const PackedQ4K4 *Wq, const PackedQ4K4 *Wk,
             for (int s = ks0; s < ks1; ++s) {
                 const PackedQ4K4 *pv = Wv_q4 + size_t(s) * size_t(n_sb);
 #if defined(__aarch64__)
-                vst1q_f32(yv + s * 4, accum_q4k4_strip_m1(pv, n_sb, x));
+                vst1q_f32(yv + s * 4, accum_q4k4_strip_m1(pv, n_sb, x_q4));
 #else
                 float acc[4] = {};
-                for (int sb = 0; sb < n_sb; ++sb) accum_q4k4_panel_scalar(pv + sb, x + sb * 8, acc);
+                for (int sb = 0; sb < n_sb; ++sb) accum_q4k4_panel_scalar(pv + sb, x_q4 + sb * 4, acc);
                 std::memcpy(yv + s * 4, acc, 16);
 #endif
             }
@@ -1810,13 +1881,13 @@ void matvec_qkv_m1(const PackedQ4K4 *Wq, const PackedQ4K4 *Wk,
 #if defined(__aarch64__)
                 float32x4_t acc[1] = {vdupq_n_f32(0.0f)};
                 for (int sb = 0; sb < n_sb; ++sb) {
-                    const BlockA8K *xb[1] = {x + sb * 8};
+                    const BlockA8K *xb[1] = {x_q6 + sb * 8};
                     accum_q6k6_panel_m<1>(pv + sb, xb, acc);
                 }
                 vst1q_f32(yv + s * 4, acc[0]);
 #else
                 float acc[4] = {};
-                for (int sb = 0; sb < n_sb; ++sb) accum_q6k6_panel_scalar(pv + sb, x + sb * 8, acc);
+                for (int sb = 0; sb < n_sb; ++sb) accum_q6k6_panel_scalar(pv + sb, x_q6 + sb * 8, acc);
                 std::memcpy(yv + s * 4, acc, 16);
 #endif
             }
@@ -1826,13 +1897,13 @@ void matvec_qkv_m1(const PackedQ4K4 *Wq, const PackedQ4K4 *Wk,
 #if defined(__aarch64__)
                 float32x4_t acc[1] = {vdupq_n_f32(0.0f)};
                 for (int sb = 0; sb < n_sb; ++sb) {
-                    const BlockA8K *xb[1] = {x + sb * 8};
+                    const BlockA8K *xb[1] = {x_q6 + sb * 8};
                     accum_q6k8_panel_m<1>(pv + sb, xb, acc);
                 }
                 vst1q_f32(yv + s * 4, acc[0]);
 #else
                 float acc[4] = {};
-                for (int sb = 0; sb < n_sb; ++sb) accum_q6k8_panel_scalar(pv + sb, x + sb * 8, acc);
+                for (int sb = 0; sb < n_sb; ++sb) accum_q6k8_panel_scalar(pv + sb, x_q6 + sb * 8, acc);
                 std::memcpy(yv + s * 4, acc, 16);
 #endif
             }
@@ -1843,10 +1914,11 @@ void matvec_qkv_m1(const PackedQ4K4 *Wq, const PackedQ4K4 *Wk,
 void matvec_qkv_batch(const PackedQ4K4 *Wq, const PackedQ4K4 *Wk,
                       const PackedQ4K4 *Wv_q4, const PackedQ6K8 *Wv_q6, const PackedQ6K6 *Wv_q6c,
                       int q_rows, int kv_rows, int cols, int B,
-                      const BlockA8K *const *xs,
+                      const BlockA8K2 *const *xs_q4, const BlockA8K *const *xs_q6,
                       float *const *yqs, float *const *yks, float *const *yvs, ThreadPool &pool) {
     if (B == 1) {
-        matvec_qkv_m1(Wq, Wk, Wv_q4, Wv_q6, Wv_q6c, q_rows, kv_rows, cols, xs[0], yqs[0], yks[0], yvs[0], pool);
+        matvec_qkv_m1(Wq, Wk, Wv_q4, Wv_q6, Wv_q6c, q_rows, kv_rows, cols,
+                      xs_q4[0], xs_q6 ? xs_q6[0] : nullptr, yqs[0], yks[0], yvs[0], pool);
         return;
     }
     const int q_strips = q_rows / 4;
@@ -1855,22 +1927,22 @@ void matvec_qkv_batch(const PackedQ4K4 *Wq, const PackedQ4K4 *Wk,
     pool.parallel_for([&](int tid, int nt) {
         const int qs0 = int((int64_t(q_strips) * tid) / nt);
         const int qs1 = int((int64_t(q_strips) * (tid + 1)) / nt);
-        if (qs0 < qs1) run_q4k4_strips_batch(Wq, qs0, qs1, n_sb, B, xs, yqs);
+        if (qs0 < qs1) run_q4k4_strips_batch(Wq, qs0, qs1, n_sb, B, xs_q4, yqs);
 
         const int ks0 = int((int64_t(kv_strips) * tid) / nt);
         const int ks1 = int((int64_t(kv_strips) * (tid + 1)) / nt);
         if (ks0 < ks1) {
-            run_q4k4_strips_batch(Wk, ks0, ks1, n_sb, B, xs, yks);
-            if (Wv_q4) run_q4k4_strips_batch(Wv_q4, ks0, ks1, n_sb, B, xs, yvs);
-            else if (Wv_q6c) run_q6k6_strips_batch(Wv_q6c, ks0, ks1, n_sb, B, xs, yvs);
-            else run_q6k8_strips_batch(Wv_q6, ks0, ks1, n_sb, B, xs, yvs);
+            run_q4k4_strips_batch(Wk, ks0, ks1, n_sb, B, xs_q4, yks);
+            if (Wv_q4) run_q4k4_strips_batch(Wv_q4, ks0, ks1, n_sb, B, xs_q4, yvs);
+            else if (Wv_q6c) run_q6k6_strips_batch(Wv_q6c, ks0, ks1, n_sb, B, xs_q6, yvs);
+            else run_q6k8_strips_batch(Wv_q6, ks0, ks1, n_sb, B, xs_q6, yvs);
         }
     });
 }
 
-// K-tiled B=4..16 prefill Down Projection (Section 4B: 4 strips x 2 panels x B tokens < 22 KiB L1D!)
+// K-tiled B=4..16 prefill Down Projection (4 strips x 2 panels x B tokens < 20 KiB L1D)
 void matvec_q4k4_prefill_batch(const PackedQ4K4 *W, int rows, int cols, int B,
-                               const BlockA8K *const *xs, float *const *ys, ThreadPool &pool) {
+                               const BlockA8K2 *const *xs, float *const *ys, ThreadPool &pool) {
     const int n_strips = rows / 4;
     const int n_sb = cols / 256;
     if (cols > 2048 && B >= 4) {
@@ -1892,11 +1964,11 @@ void matvec_q4k4_prefill_batch(const PackedQ4K4 *W, int rows, int cols, int B,
                         const PackedQ4K4 *p = W + size_t(s_beg + i) * size_t(n_sb) + kb;
                         int b = 0;
                         for (; b + 2 <= B; b += 2) {
-                            accum_q4k4_strip_m2(p, klen, xs[b] + kb * 8, xs[b + 1] + kb * 8, acc[b][i], acc[b + 1][i]);
+                            accum_q4k4_strip_m2(p, klen, xs[b] + kb * 4, xs[b + 1] + kb * 4, acc[b][i], acc[b + 1][i]);
                         }
                         if (b < B) {
                             for (int sb = 0; sb < klen; ++sb) {
-                                accum_q4k4_panel_m1(p + sb, xs[b] + (kb + sb) * 8, acc[b][i]);
+                                accum_q4k4_panel_m1(p + sb, xs[b] + (kb + sb) * 4, acc[b][i]);
                             }
                         }
                     }
@@ -1911,7 +1983,7 @@ void matvec_q4k4_prefill_batch(const PackedQ4K4 *W, int rows, int cols, int B,
                         const PackedQ4K4 *row_p = W + size_t(s_beg + i) * size_t(n_sb);
                         for (int b = 0; b < B; ++b)
                             for (int sb = kb; sb < kb_end; ++sb)
-                                accum_q4k4_panel_scalar(row_p + sb, xs[b] + sb * 8, acc[b][i]);
+                                accum_q4k4_panel_scalar(row_p + sb, xs[b] + sb * 4, acc[b][i]);
                     }
                 }
                 for (int b = 0; b < B; ++b)
@@ -2059,123 +2131,147 @@ void matvec_q6k6_prefill_batch(const PackedQ6K6 *W, int rows, int cols, int B,
 }
 
 void ffn_gate_up_silu_a8_prefill_batch(const PackedQ4K4 *W_gu, int rows, int cols, int B,
-                                       const BlockA8K *const *xs, BlockA8K *const *ys_a8, ThreadPool &pool) {
-    const int n_blocks = rows / 32;
+                                       const BlockA8K2 *const *xs,
+                                       BlockA8K *const *ys_a8, BlockA8K2 *const *ys_a82, ThreadPool &pool) {
+    const int n_pairs = rows / 64;
     const int n_sb = cols / 256;
-    parallel_range(pool, 0, n_blocks, [&](int b0, int b1) {
+    const bool write_a82 = (ys_a82 != nullptr && ys_a82[0] != nullptr);
+    parallel_range(pool, 0, n_pairs, [&](int p0, int p1) {
         alignas(16) float buf[16][32];
         alignas(16) float g_tmp[16][4];
         alignas(16) float u_tmp[16][4];
-        for (int blk = b0; blk < b1; ++blk) {
-            const int base_strip = blk * 8;
-            for (int sub = 0; sub < 8; ++sub) {
-                const int s = base_strip + sub;
-                const PackedQ4K4 *pg = W_gu + size_t(2 * s + 0) * size_t(n_sb);
-                const PackedQ4K4 *pu = W_gu + size_t(2 * s + 1) * size_t(n_sb);
-                for (int b = 0; b + 2 <= B; b += 2) {
+        for (int pr = p0; pr < p1; ++pr) {
+            for (int half = 0; half < 2; ++half) {
+                const int blk = pr * 2 + half;
+                const int base_strip = blk * 8;
+                for (int sub = 0; sub < 8; ++sub) {
+                    const int s = base_strip + sub;
+                    const PackedQ4K4 *pg = W_gu + size_t(2 * s + 0) * size_t(n_sb);
+                    const PackedQ4K4 *pu = W_gu + size_t(2 * s + 1) * size_t(n_sb);
+                    for (int b = 0; b + 2 <= B; b += 2) {
 #if defined(__aarch64__)
-                    float32x4_t g0 = vdupq_n_f32(0.0f), g1 = vdupq_n_f32(0.0f);
-                    accum_q4k4_strip_m2(pg, n_sb, xs[b], xs[b + 1], g0, g1);
-                    vst1q_f32(g_tmp[b], g0);
-                    vst1q_f32(g_tmp[b + 1], g1);
+                        float32x4_t g0 = vdupq_n_f32(0.0f), g1 = vdupq_n_f32(0.0f);
+                        accum_q4k4_strip_m2(pg, n_sb, xs[b], xs[b + 1], g0, g1);
+                        vst1q_f32(g_tmp[b], g0);
+                        vst1q_f32(g_tmp[b + 1], g1);
 #else
-                    float g0[4] = {}, g1[4] = {};
-                    for (int sb = 0; sb < n_sb; ++sb) {
-                        accum_q4k4_panel_scalar(pg + sb, xs[b] + sb * 8, g0);
-                        accum_q4k4_panel_scalar(pg + sb, xs[b + 1] + sb * 8, g1);
-                    }
-                    std::memcpy(g_tmp[b], g0, 16);
-                    std::memcpy(g_tmp[b + 1], g1, 16);
+                        float g0[4] = {}, g1[4] = {};
+                        for (int sb = 0; sb < n_sb; ++sb) {
+                            accum_q4k4_panel_scalar(pg + sb, xs[b] + sb * 4, g0);
+                            accum_q4k4_panel_scalar(pg + sb, xs[b + 1] + sb * 4, g1);
+                        }
+                        std::memcpy(g_tmp[b], g0, 16);
+                        std::memcpy(g_tmp[b + 1], g1, 16);
 #endif
-                }
-                for (int b = 0; b + 2 <= B; b += 2) {
+                    }
+                    for (int b = 0; b + 2 <= B; b += 2) {
 #if defined(__aarch64__)
-                    float32x4_t u0 = vdupq_n_f32(0.0f), u1 = vdupq_n_f32(0.0f);
-                    accum_q4k4_strip_m2(pu, n_sb, xs[b], xs[b + 1], u0, u1);
-                    vst1q_f32(u_tmp[b], u0);
-                    vst1q_f32(u_tmp[b + 1], u1);
+                        float32x4_t u0 = vdupq_n_f32(0.0f), u1 = vdupq_n_f32(0.0f);
+                        accum_q4k4_strip_m2(pu, n_sb, xs[b], xs[b + 1], u0, u1);
+                        vst1q_f32(u_tmp[b], u0);
+                        vst1q_f32(u_tmp[b + 1], u1);
 #else
-                    float u0[4] = {}, u1[4] = {};
-                    for (int sb = 0; sb < n_sb; ++sb) {
-                        accum_q4k4_panel_scalar(pu + sb, xs[b] + sb * 8, u0);
-                        accum_q4k4_panel_scalar(pu + sb, xs[b + 1] + sb * 8, u1);
-                    }
-                    std::memcpy(u_tmp[b], u0, 16);
-                    std::memcpy(u_tmp[b + 1], u1, 16);
+                        float u0[4] = {}, u1[4] = {};
+                        for (int sb = 0; sb < n_sb; ++sb) {
+                            accum_q4k4_panel_scalar(pu + sb, xs[b] + sb * 4, u0);
+                            accum_q4k4_panel_scalar(pu + sb, xs[b + 1] + sb * 4, u1);
+                        }
+                        std::memcpy(u_tmp[b], u0, 16);
+                        std::memcpy(u_tmp[b + 1], u1, 16);
 #endif
+                    }
+                    for (int b = 0; b < B; ++b) {
+#if defined(__aarch64__)
+                        vst1q_f32(buf[b] + sub * 4, neon_silu_mul(vld1q_f32(g_tmp[b]), vld1q_f32(u_tmp[b])));
+#else
+                        for (int r = 0; r < 4; ++r) {
+                            float gv = g_tmp[b][r];
+                            buf[b][sub * 4 + r] = gv * (1.0f / (1.0f + std::exp(-gv))) * u_tmp[b][r];
+                        }
+#endif
+                    }
                 }
                 for (int b = 0; b < B; ++b) {
+                    if (write_a82) {
+                        BlockA8K2 &dst = ys_a82[b][pr];
+                        int8_t *dq = (half == 0) ? dst.q0 : dst.q1;
+                        float &ds = dst.meta[half * 2 + 0];
+                        float &dx = dst.meta[half * 2 + 1];
 #if defined(__aarch64__)
-                    vst1q_f32(buf[b] + sub * 4, neon_silu_mul(vld1q_f32(g_tmp[b]), vld1q_f32(u_tmp[b])));
+                        quantize_block32_neon_raw(buf[b], dq, ds, dx);
 #else
-                    for (int r = 0; r < 4; ++r) {
-                        float gv = g_tmp[b][r];
-                        buf[b][sub * 4 + r] = gv * (1.0f / (1.0f + std::exp(-gv))) * u_tmp[b][r];
+                        quantize_block32_scalar_raw(buf[b], dq, ds, dx);
+#endif
+                    } else {
+#if defined(__aarch64__)
+                        quantize_block32_neon(buf[b], ys_a8[b][blk]);
+#else
+                        quantize_block32_scalar(buf[b], ys_a8[b][blk]);
+#endif
                     }
-#endif
                 }
-            }
-            for (int b = 0; b < B; ++b) {
-#if defined(__aarch64__)
-                quantize_block32_neon(buf[b], ys_a8[b][blk]);
-#else
-                quantize_block32_scalar(buf[b], ys_a8[b][blk]);
-#endif
             }
         }
     });
 }
 
 void ffn_gate_up_silu_a8_m1(const PackedQ4K4 *W_gu, int rows, int cols,
-                            const BlockA8K *x, BlockA8K *y_a8, ThreadPool &pool) {
-    const BlockA8K *xs[1] = {x};
+                            const BlockA8K2 *x, BlockA8K *y_a8, BlockA8K2 *y_a82, ThreadPool &pool) {
+    const BlockA8K2 *xs[1] = {x};
     BlockA8K *ys[1] = {y_a8};
-    ffn_gate_up_silu_a8_impl<1>(W_gu, rows, cols, xs, ys, pool);
+    BlockA8K2 *ys2[1] = {y_a82};
+    ffn_gate_up_silu_a8_impl<1>(W_gu, rows, cols, xs, ys, ys2, pool);
 }
 void ffn_gate_up_silu_a8_m2(const PackedQ4K4 *W_gu, int rows, int cols,
-                            const BlockA8K *x0, const BlockA8K *x1,
-                            BlockA8K *y0_a8, BlockA8K *y1_a8, ThreadPool &pool) {
-    const BlockA8K *xs[2] = {x0, x1};
+                            const BlockA8K2 *x0, const BlockA8K2 *x1,
+                            BlockA8K *y0_a8, BlockA8K *y1_a8,
+                            BlockA8K2 *y0_a82, BlockA8K2 *y1_a82, ThreadPool &pool) {
+    const BlockA8K2 *xs[2] = {x0, x1};
     BlockA8K *ys[2] = {y0_a8, y1_a8};
-    ffn_gate_up_silu_a8_impl<2>(W_gu, rows, cols, xs, ys, pool);
+    BlockA8K2 *ys2[2] = {y0_a82, y1_a82};
+    ffn_gate_up_silu_a8_impl<2>(W_gu, rows, cols, xs, ys, ys2, pool);
 }
 void ffn_gate_up_silu_a8_m3(const PackedQ4K4 *W_gu, int rows, int cols,
-                            const BlockA8K *x0, const BlockA8K *x1, const BlockA8K *x2,
-                            BlockA8K *y0_a8, BlockA8K *y1_a8, BlockA8K *y2_a8, ThreadPool &pool) {
-    const BlockA8K *xs[3] = {x0, x1, x2};
+                            const BlockA8K2 *x0, const BlockA8K2 *x1, const BlockA8K2 *x2,
+                            BlockA8K *y0_a8, BlockA8K *y1_a8, BlockA8K *y2_a8,
+                            BlockA8K2 *y0_a82, BlockA8K2 *y1_a82, BlockA8K2 *y2_a82, ThreadPool &pool) {
+    const BlockA8K2 *xs[3] = {x0, x1, x2};
     BlockA8K *ys[3] = {y0_a8, y1_a8, y2_a8};
-    ffn_gate_up_silu_a8_impl<3>(W_gu, rows, cols, xs, ys, pool);
+    BlockA8K2 *ys2[3] = {y0_a82, y1_a82, y2_a82};
+    ffn_gate_up_silu_a8_impl<3>(W_gu, rows, cols, xs, ys, ys2, pool);
 }
 void ffn_gate_up_silu_a8_m4(const PackedQ4K4 *W_gu, int rows, int cols,
-                            const BlockA8K *x0, const BlockA8K *x1, const BlockA8K *x2, const BlockA8K *x3,
-                            BlockA8K *y0_a8, BlockA8K *y1_a8, BlockA8K *y2_a8, BlockA8K *y3_a8, ThreadPool &pool) {
-    const BlockA8K *xs[4] = {x0, x1, x2, x3};
+                            const BlockA8K2 *x0, const BlockA8K2 *x1, const BlockA8K2 *x2, const BlockA8K2 *x3,
+                            BlockA8K *y0_a8, BlockA8K *y1_a8, BlockA8K *y2_a8, BlockA8K *y3_a8,
+                            BlockA8K2 *y0_a82, BlockA8K2 *y1_a82, BlockA8K2 *y2_a82, BlockA8K2 *y3_a82, ThreadPool &pool) {
+    const BlockA8K2 *xs[4] = {x0, x1, x2, x3};
     BlockA8K *ys[4] = {y0_a8, y1_a8, y2_a8, y3_a8};
-    ffn_gate_up_silu_a8_impl<4>(W_gu, rows, cols, xs, ys, pool);
+    BlockA8K2 *ys2[4] = {y0_a82, y1_a82, y2_a82, y3_a82};
+    ffn_gate_up_silu_a8_impl<4>(W_gu, rows, cols, xs, ys, ys2, pool);
 }
 
-void matvec_q4k4_down_m1(const PackedQ4K4 *W, int rows, int cols, const BlockA8K *x, float *y, ThreadPool &pool) {
-    const BlockA8K *xs[1] = {x};
+void matvec_q4k4_down_m1(const PackedQ4K4 *W, int rows, int cols, const BlockA8K2 *x, float *y, ThreadPool &pool) {
+    const BlockA8K2 *xs[1] = {x};
     float *ys[1] = {y};
     matvec_q4k4_down_impl<1>(W, rows, cols, xs, ys, pool);
 }
 void matvec_q4k4_down_m2(const PackedQ4K4 *W, int rows, int cols,
-                         const BlockA8K *x0, const BlockA8K *x1, float *y0, float *y1, ThreadPool &pool) {
-    const BlockA8K *xs[2] = {x0, x1};
+                         const BlockA8K2 *x0, const BlockA8K2 *x1, float *y0, float *y1, ThreadPool &pool) {
+    const BlockA8K2 *xs[2] = {x0, x1};
     float *ys[2] = {y0, y1};
     matvec_q4k4_down_impl<2>(W, rows, cols, xs, ys, pool);
 }
 void matvec_q4k4_down_m3(const PackedQ4K4 *W, int rows, int cols,
-                         const BlockA8K *x0, const BlockA8K *x1, const BlockA8K *x2,
+                         const BlockA8K2 *x0, const BlockA8K2 *x1, const BlockA8K2 *x2,
                          float *y0, float *y1, float *y2, ThreadPool &pool) {
-    const BlockA8K *xs[3] = {x0, x1, x2};
+    const BlockA8K2 *xs[3] = {x0, x1, x2};
     float *ys[3] = {y0, y1, y2};
     matvec_q4k4_down_impl<3>(W, rows, cols, xs, ys, pool);
 }
 void matvec_q4k4_down_m4(const PackedQ4K4 *W, int rows, int cols,
-                         const BlockA8K *x0, const BlockA8K *x1, const BlockA8K *x2, const BlockA8K *x3,
+                         const BlockA8K2 *x0, const BlockA8K2 *x1, const BlockA8K2 *x2, const BlockA8K2 *x3,
                          float *y0, float *y1, float *y2, float *y3, ThreadPool &pool) {
-    const BlockA8K *xs[4] = {x0, x1, x2, x3};
+    const BlockA8K2 *xs[4] = {x0, x1, x2, x3};
     float *ys[4] = {y0, y1, y2, y3};
     matvec_q4k4_down_impl<4>(W, rows, cols, xs, ys, pool);
 }
@@ -2402,21 +2498,47 @@ std::vector<TopCandidate> lm_head_q6k6_topk_m1(const PackedQ6K6 *W, int vocab, i
 
 // GQA-8 causal Flash-Decoding (16 Q heads, 2 KV heads, head_dim=128, scale=1/sqrt(128))
 // Uses identical 256-token online-softmax blocks across short/long context and M=1..4!
+static inline PartialAttnTile *ensure_tile_scratch(const Session &sess, size_t count) {
+    const size_t need = count * sizeof(PartialAttnTile);
+    if (sess.attn_tile_scratch.size() < need) {
+        sess.attn_tile_scratch.resize(need);
+    }
+    return reinterpret_cast<PartialAttnTile *>(sess.attn_tile_scratch.data());
+}
+
 void gqa_attention_single(const Session &sess, int layer, int abs_pos,
                           const float *q, float *attn_out, ThreadPool &pool) {
     const int seq_len = abs_pos + 1;
     const float scale = 1.0f / std::sqrt(float(kHeadDim));
     const int n_tiles = (seq_len + kFlashBlock - 1) / kFlashBlock;
 
-    if (n_tiles <= 2) {
-        // Short context (<= 512): parallelize across 4 subgroups of 4 Q heads each
-        // (group 0: kvh=0 h=0..3, group 1: kvh=0 h=4..7, group 2: kvh=1 h=8..11, group 3: kvh=1 h=12..15)
+    if (n_tiles == 1) {
+        // Direct single-tile fast path (<= 256 tokens): normalizes cur[h].acc straight into attn_out
+        // with zero intermediate tile copies, zero exp(0), and zero redundant axpy.
+        parallel_range(pool, 0, 4, [&](int g0, int g1) {
+            PartialAttnTile cur[4];
+            for (int g = g0; g < g1; ++g) {
+                const int kvh = g / 2;
+                const int h_start = g * 4;
+                compute_attn_group_tile(sess, layer, kvh, q, h_start, 4, 0, seq_len, scale, cur);
+                for (int h = 0; h < 4; ++h) {
+                    float *dst = attn_out + (h_start + h) * kHeadDim;
+                    if (cur[h].sum_exp > 0.0f) scale_copy_128(dst, cur[h].acc, 1.0f / cur[h].sum_exp);
+                    else std::memset(dst, 0, kHeadDim * sizeof(float));
+                }
+            }
+        });
+        return;
+    }
+
+    if (n_tiles == 2) {
+        // Short 2-tile context (257..512): parallelize across 4 subgroups of 4 Q heads each
         parallel_range(pool, 0, 4, [&](int g0, int g1) {
             PartialAttnTile tiles[4][2];
             for (int g = g0; g < g1; ++g) {
                 const int kvh = g / 2;
                 const int h_start = g * 4;
-                for (int b = 0; b < n_tiles; ++b) {
+                for (int b = 0; b < 2; ++b) {
                     const int t0 = b * kFlashBlock;
                     const int t1 = std::min(t0 + kFlashBlock, seq_len);
                     PartialAttnTile cur[4];
@@ -2424,16 +2546,15 @@ void gqa_attention_single(const Session &sess, int layer, int abs_pos,
                     for (int h = 0; h < 4; ++h) tiles[h][b] = cur[h];
                 }
                 for (int h = 0; h < 4; ++h) {
-                    merge_tiles_into_out(tiles[h], n_tiles, attn_out + (h_start + h) * kHeadDim);
+                    merge_tiles_into_out(tiles[h], 2, attn_out + (h_start + h) * kHeadDim);
                 }
             }
         });
         return;
     }
 
-    // Long context (> 512): Flash-Decoding across (kvh, block) pairs -> 8 Q heads share 1 KV read!
-    // Total tasks = 2 * n_tiles (>= 6 tasks -> saturates all 4 cores seamlessly).
-    std::vector<PartialAttnTile> all_tiles(size_t(kNumQHeads) * size_t(n_tiles));
+    // Long context (> 512): Flash-Decoding across (kvh, block) pairs using reusable Session scratch!
+    PartialAttnTile *all_tiles = ensure_tile_scratch(sess, size_t(kNumQHeads) * size_t(n_tiles));
     parallel_range(pool, 0, kNumKvHeads * n_tiles, [&](int task0, int task1) {
         PartialAttnTile cur[kGqaGroup];
         for (int task = task0; task < task1; ++task) {
@@ -2449,8 +2570,16 @@ void gqa_attention_single(const Session &sess, int layer, int abs_pos,
         }
     });
 
-    for (int h = 0; h < kNumQHeads; ++h) {
-        merge_tiles_into_out(&all_tiles[size_t(h) * size_t(n_tiles)], n_tiles, attn_out + h * kHeadDim);
+    if (n_tiles >= 8) {
+        parallel_range(pool, 0, kNumQHeads, [&](int h0, int h1) {
+            for (int h = h0; h < h1; ++h) {
+                merge_tiles_into_out(&all_tiles[size_t(h) * size_t(n_tiles)], n_tiles, attn_out + h * kHeadDim);
+            }
+        });
+    } else {
+        for (int h = 0; h < kNumQHeads; ++h) {
+            merge_tiles_into_out(&all_tiles[size_t(h) * size_t(n_tiles)], n_tiles, attn_out + h * kHeadDim);
+        }
     }
 }
 
@@ -2463,27 +2592,123 @@ void gqa_attention_batch(const Session &sess, int layer, int abs_pos0, int M,
     const float scale = 1.0f / std::sqrt(float(kHeadDim));
     const int max_seq_len = abs_pos0 + M;
     const int max_tiles = (max_seq_len + kFlashBlock - 1) / kFlashBlock;
+    const bool kv_is_f32 = (sess.kv_precision() == KvPrecision::FP32);
+    const bool kv_is_q8 = (!kv_is_f32 && sess.is_q8());
 
-    // Parallelize across the 4 subgroups of 4 Q heads (short) or across (m, kvh, tile) (long)
-    // Keeping exact per-token 256-token tile boundaries guarantees bit-exact M=1 == M=2..4!
+    // Short context (<= 512): parallelize across 4 subgroups of 4 Q heads each,
+    // sharing K/V dequant across 2 query tokens per pass (scores[256][2][4]=8 KiB in L1D!)
+    // while keeping exact per-token causal bounds and identical 256-token tile merge order.
     if (max_tiles <= 2) {
         parallel_range(pool, 0, 4, [&](int g0, int g1) {
-            PartialAttnTile tiles[4][2];
+            alignas(16) float scores[kFlashBlock][2][4];
+            alignas(16) float max_v[2][4];
+            PartialAttnTile tiles[2][4][2];
+            alignas(16) float kv_buf[kHeadDim];
             for (int g = g0; g < g1; ++g) {
                 const int kvh = g / 2;
                 const int h_start = g * 4;
-                for (int m = 0; m < M; ++m) {
-                    const int seq_len = abs_pos0 + m + 1;
-                    const int nt = (seq_len + kFlashBlock - 1) / kFlashBlock;
-                    for (int b = 0; b < nt; ++b) {
+                for (int m_beg = 0; m_beg < M; m_beg += 2) {
+                    const int chunk_m = std::min(2, M - m_beg);
+                    const int last_seq_len = abs_pos0 + m_beg + chunk_m;
+                    const int nt_max = (last_seq_len + kFlashBlock - 1) / kFlashBlock;
+                    for (int b = 0; b < nt_max; ++b) {
                         const int t0 = b * kFlashBlock;
-                        const int t1 = std::min(t0 + kFlashBlock, seq_len);
-                        PartialAttnTile cur[4];
-                        compute_attn_group_tile(sess, layer, kvh, qs[m], h_start, 4, t0, t1, scale, cur);
-                        for (int h = 0; h < 4; ++h) tiles[h][b] = cur[h];
+                        const int t1_max = std::min(t0 + kFlashBlock, last_seq_len);
+                        const int len_max = t1_max - t0;
+                        const bool full_tile = (t1_max - 1 <= abs_pos0 + m_beg);
+
+                        for (int cm = 0; cm < chunk_m; ++cm)
+                            for (int h = 0; h < 4; ++h) max_v[cm][h] = -std::numeric_limits<float>::infinity();
+
+                        auto score_k4 = [&](const float *krow, int i, int pos_t) {
+                            for (int cm = 0; cm < chunk_m; ++cm) {
+                                if (!full_tile && pos_t > abs_pos0 + m_beg + cm) continue;
+                                const float *qm = qs[m_beg + cm] + h_start * kHeadDim;
+                                for (int h = 0; h < 4; ++h) {
+                                    float sc = dot_f32_f32_128(qm + h * kHeadDim, krow) * scale;
+                                    scores[i][cm][h] = sc;
+                                    if (sc > max_v[cm][h]) max_v[cm][h] = sc;
+                                }
+                            }
+                        };
+
+                        if (kv_is_f32) {
+                            float ktmp[256];
+                            for (int i = 0; i < len_max; ++i)
+                                score_k4(sess.read_k_f32(layer, t0 + i, ktmp) + kvh * kHeadDim, i, t0 + i);
+                        } else if (kv_is_q8) {
+                            for (int i = 0; i < len_max; ++i) {
+                                dequant_q8_128(sess.k_q8_ptr(layer, t0 + i, kvh), sess.k_q8_scales(layer, t0 + i, kvh), kv_buf);
+                                score_k4(kv_buf, i, t0 + i);
+                            }
+                        } else {
+                            for (int i = 0; i < len_max; ++i) {
+                                dequant_fp16_128(sess.k_fp16_ptr(layer, t0 + i, kvh), kv_buf);
+                                score_k4(kv_buf, i, t0 + i);
+                            }
+                        }
+
+                        for (int cm = 0; cm < chunk_m; ++cm) {
+                            for (int h = 0; h < 4; ++h) {
+                                tiles[cm][h][b].max_val = max_v[cm][h];
+                                tiles[cm][h][b].sum_exp = 0.0f;
+                                std::memset(tiles[cm][h][b].acc, 0, sizeof(tiles[cm][h][b].acc));
+                            }
+                        }
+
+                        auto accum_v4 = [&](const float *vrow, int i, int pos_t) {
+                            for (int cm = 0; cm < chunk_m; ++cm) {
+                                if (!full_tile && pos_t > abs_pos0 + m_beg + cm) continue;
+#if defined(__aarch64__)
+                                alignas(16) float wbuf[4];
+                                vst1q_f32(wbuf, neon_exp_f32(vsubq_f32(vld1q_f32(scores[i][cm]), vld1q_f32(max_v[cm]))));
+                                for (int h = 0; h < 4; ++h) {
+                                    tiles[cm][h][b].sum_exp += wbuf[h];
+                                    axpy_f32_128(tiles[cm][h][b].acc, vrow, wbuf[h]);
+                                }
+#else
+                                for (int h = 0; h < 4; ++h) {
+                                    float w = std::exp(scores[i][cm][h] - max_v[cm][h]);
+                                    tiles[cm][h][b].sum_exp += w;
+                                    axpy_f32_128(tiles[cm][h][b].acc, vrow, w);
+                                }
+#endif
+                            }
+                        };
+
+                        if (kv_is_f32) {
+                            float vtmp[256];
+                            for (int i = 0; i < len_max; ++i)
+                                accum_v4(sess.read_v_f32(layer, t0 + i, vtmp) + kvh * kHeadDim, i, t0 + i);
+                        } else if (kv_is_q8) {
+                            for (int i = 0; i < len_max; ++i) {
+                                dequant_q8_128(sess.v_q8_ptr(layer, t0 + i, kvh), sess.v_q8_scales(layer, t0 + i, kvh), kv_buf);
+                                accum_v4(kv_buf, i, t0 + i);
+                            }
+                        } else {
+                            for (int i = 0; i < len_max; ++i) {
+                                dequant_fp16_128(sess.v_fp16_ptr(layer, t0 + i, kvh), kv_buf);
+                                accum_v4(kv_buf, i, t0 + i);
+                            }
+                        }
                     }
-                    for (int h = 0; h < 4; ++h) {
-                        merge_tiles_into_out(tiles[h], nt, outs[m] + (h_start + h) * kHeadDim);
+
+                    for (int cm = 0; cm < chunk_m; ++cm) {
+                        const int seq_len = abs_pos0 + m_beg + cm + 1;
+                        const int nt = (seq_len + kFlashBlock - 1) / kFlashBlock;
+                        if (nt == 1) {
+                            for (int h = 0; h < 4; ++h) {
+                                float *dst = outs[m_beg + cm] + (h_start + h) * kHeadDim;
+                                if (tiles[cm][h][0].sum_exp > 0.0f)
+                                    scale_copy_128(dst, tiles[cm][h][0].acc, 1.0f / tiles[cm][h][0].sum_exp);
+                                else
+                                    std::memset(dst, 0, kHeadDim * sizeof(float));
+                            }
+                        } else {
+                            for (int h = 0; h < 4; ++h) {
+                                merge_tiles_into_out(tiles[cm][h], nt, outs[m_beg + cm] + (h_start + h) * kHeadDim);
+                            }
+                        }
                     }
                 }
             }
@@ -2491,16 +2716,13 @@ void gqa_attention_batch(const Session &sess, int layer, int abs_pos0, int M,
         return;
     }
 
-    // Long context (> 512, Section 4C): process 2 query tokens per shared K/V pass across (kvh, tile)!
-    // Contiguous scores[kFlashBlock][2][kGqaGroup] (64 B per token i) + stack local_tiles[2][8]
-    // eliminates L1D set conflicts and uses 4-wide NEON exp while staying bit-exact to M=1.
-    const bool kv_is_f32 = (sess.kv_precision() == KvPrecision::FP32);
-    const bool kv_is_q8 = (!kv_is_f32 && sess.is_q8());
+    // Long context (> 512): process 2 query tokens per shared K/V pass across (kvh, tile)
+    // using reusable Session tile scratch (zero per-layer heap allocs at 32K)!
     for (int m_beg = 0; m_beg < M; m_beg += 2) {
         const int chunk_m = std::min(2, M - m_beg);
         const int last_seq_len = abs_pos0 + m_beg + chunk_m;
         const int n_tiles = (last_seq_len + kFlashBlock - 1) / kFlashBlock;
-        std::vector<PartialAttnTile> all_tiles(size_t(chunk_m) * size_t(kNumQHeads) * size_t(n_tiles));
+        PartialAttnTile *all_tiles = ensure_tile_scratch(sess, size_t(chunk_m) * size_t(kNumQHeads) * size_t(n_tiles));
 
         parallel_range(pool, 0, kNumKvHeads * n_tiles, [&](int task0, int task1) {
             alignas(16) float scores[kFlashBlock][2][kGqaGroup];

@@ -14,6 +14,10 @@
 #include <numeric>
 #include <stdexcept>
 
+#if defined(__aarch64__)
+#include <arm_neon.h>
+#endif
+
 #include "kernels/scalar/minicpm5_quant.hpp"
 
 namespace minicpm5 {
@@ -26,6 +30,21 @@ static constexpr int kNumQHeads = 16;
 static constexpr int kNumKvHeads = 2;
 static constexpr int kHeadDim = 128;
 static constexpr int kNumLayers = 42;
+
+static inline uint32_t backend_tag(Backend b) {
+    switch (b) {
+        case Backend::ScalarFP32: return 1;
+        case Backend::NeonFP32: return 2;
+        case Backend::NeonA8: return 3;
+    }
+    return 0;
+}
+
+static inline bool session_signature_compatible(const Session &sess, Backend b) {
+    if (sess.compute_math_version() != kComputeMathVersion) return false;
+    const uint32_t tag = backend_tag(b);
+    return (sess.compute_backend_id() == 0 || sess.compute_backend_id() == tag);
+}
 
 static inline double now_ms() {
     using clk = std::chrono::steady_clock;
@@ -235,6 +254,9 @@ void Engine::init(const ModelView &model, const EngineOptions &opts) {
         a8_h_[m].resize(kHidden / 32);
         a8_attn_[m].resize(kHidden / 32);
         a8_ffn_[m].resize(kFfn / 32);
+        a82_h_[m].resize(kHidden / 64);
+        a82_attn_[m].resize(kHidden / 64);
+        a82_ffn_[m].resize(kFfn / 64);
         bx_[m].resize(kHidden);
         bh_[m].resize(kHidden);
         bq_[m].resize(kHidden);
@@ -273,7 +295,7 @@ void Engine::prepare_packed_weights() {
         }
 
         const bool mapped = !opts_.q4k_cache_path.empty() &&
-                            try_mmap_sidecar(opts_.q4k_cache_path, "CPM5Q4K1", fp, total_q4,
+                            try_mmap_sidecar(opts_.q4k_cache_path, "CPM5Q4K2", fp, total_q4,
                                              q4k_fd_, q4k_ptr_, q4k_mmap_bytes_);
         if (!mapped) {
             q4k_ram_.resize(total_q4);
@@ -298,10 +320,10 @@ void Engine::prepare_packed_weights() {
                 }
             }
             if (!opts_.q4k_cache_path.empty() &&
-                save_sidecar_atomic(opts_.q4k_cache_path, "CPM5Q4K1", fp, q4k_ram_.data(), total_q4)) {
+                save_sidecar_atomic(opts_.q4k_cache_path, "CPM5Q4K2", fp, q4k_ram_.data(), total_q4)) {
                 q4k_ram_.clear();
                 q4k_ram_.shrink_to_fit();
-                if (!try_mmap_sidecar(opts_.q4k_cache_path, "CPM5Q4K1", fp, total_q4,
+                if (!try_mmap_sidecar(opts_.q4k_cache_path, "CPM5Q4K2", fp, total_q4,
                                       q4k_fd_, q4k_ptr_, q4k_mmap_bytes_)) {
                     throw std::runtime_error("Failed to mmap newly written q4k cache: " + opts_.q4k_cache_path);
                 }
@@ -527,6 +549,17 @@ void Engine::lookup_embed(int32_t token_id, float *x_out) const {
 void Engine::apply_rope_inplace(float *vec, int n_heads, const float *cos_t, const float *sin_t) const {
     for (int h = 0; h < n_heads; ++h) {
         float *v = vec + h * kHeadDim;
+#if defined(__aarch64__)
+        for (int j = 0; j < kHeadDim / 2; j += 4) {
+            float32x4x2_t p = vld2q_f32(v + 2 * j);
+            float32x4_t c = vld1q_f32(cos_t + j);
+            float32x4_t s = vld1q_f32(sin_t + j);
+            float32x4x2_t out;
+            out.val[0] = vsubq_f32(vmulq_f32(p.val[0], c), vmulq_f32(p.val[1], s));
+            out.val[1] = vaddq_f32(vmulq_f32(p.val[0], s), vmulq_f32(p.val[1], c));
+            vst2q_f32(v + 2 * j, out);
+        }
+#else
         for (int j = 0; j < kHeadDim / 2; ++j) {
             const float x0 = v[2 * j + 0];
             const float x1 = v[2 * j + 1];
@@ -535,20 +568,21 @@ void Engine::apply_rope_inplace(float *vec, int n_heads, const float *cos_t, con
             v[2 * j + 0] = x0 * c - x1 * s;
             v[2 * j + 1] = x0 * s + x1 * c;
         }
+#endif
     }
 }
 
 void Engine::matvec_weight_single(const TensorView &W,
                                   const neon::PackedQ4K4 *pq4, const neon::PackedQ6K8 *pq6, const neon::PackedQ6K6 *pq6c,
-                                  const float *x_f32, const neon::BlockA8K *x_a8,
+                                  const float *x_f32, const neon::BlockA8K *x_a8, const neon::BlockA8K2 *x_a82,
                                   float *y, bool is_down) {
     const int rows = int(W.ne[1]);
     const int cols = int(W.ne[0]);
     if (opts_.backend == Backend::NeonA8) {
         if (W.type == GgufType::Q4_K) {
             if (pq4) {
-                if (is_down) neon::matvec_q4k4_down_m1(pq4, rows, cols, x_a8, y, *pool_);
-                else neon::matvec_q4k4_m1(pq4, rows, cols, x_a8, y, *pool_);
+                if (is_down) neon::matvec_q4k4_down_m1(pq4, rows, cols, x_a82, y, *pool_);
+                else neon::matvec_q4k4_m1(pq4, rows, cols, x_a82, y, *pool_);
             } else {
                 neon::matvec_q4_k_a8(W, x_a8, y, *pool_);
             }
@@ -568,35 +602,35 @@ void Engine::matvec_weight_single(const TensorView &W,
 
 void Engine::matvec_weight_batch(const TensorView &W,
                                  const neon::PackedQ4K4 *pq4, const neon::PackedQ6K8 *pq6, const neon::PackedQ6K6 *pq6c,
-                                 int M, const neon::BlockA8K *const xs[4], float *const ys[4],
-                                 bool is_down) {
+                                 int M, const neon::BlockA8K *const xs_a8[4], const neon::BlockA8K2 *const xs_a82[4],
+                                 float *const ys[4], bool is_down) {
     const int rows = int(W.ne[1]);
     const int cols = int(W.ne[0]);
     if (W.type == GgufType::Q4_K) {
         if (pq4) {
             if (is_down) {
-                if (M == 2) neon::matvec_q4k4_down_m2(pq4, rows, cols, xs[0], xs[1], ys[0], ys[1], *pool_);
-                else if (M == 3) neon::matvec_q4k4_down_m3(pq4, rows, cols, xs[0], xs[1], xs[2], ys[0], ys[1], ys[2], *pool_);
-                else neon::matvec_q4k4_down_m4(pq4, rows, cols, xs[0], xs[1], xs[2], xs[3], ys[0], ys[1], ys[2], ys[3], *pool_);
+                if (M == 2) neon::matvec_q4k4_down_m2(pq4, rows, cols, xs_a82[0], xs_a82[1], ys[0], ys[1], *pool_);
+                else if (M == 3) neon::matvec_q4k4_down_m3(pq4, rows, cols, xs_a82[0], xs_a82[1], xs_a82[2], ys[0], ys[1], ys[2], *pool_);
+                else neon::matvec_q4k4_down_m4(pq4, rows, cols, xs_a82[0], xs_a82[1], xs_a82[2], xs_a82[3], ys[0], ys[1], ys[2], ys[3], *pool_);
             } else {
-                if (M == 2) neon::matvec_q4k4_m2(pq4, rows, cols, xs[0], xs[1], ys[0], ys[1], *pool_);
-                else if (M == 3) neon::matvec_q4k4_m3(pq4, rows, cols, xs[0], xs[1], xs[2], ys[0], ys[1], ys[2], *pool_);
-                else neon::matvec_q4k4_m4(pq4, rows, cols, xs[0], xs[1], xs[2], xs[3], ys[0], ys[1], ys[2], ys[3], *pool_);
+                if (M == 2) neon::matvec_q4k4_m2(pq4, rows, cols, xs_a82[0], xs_a82[1], ys[0], ys[1], *pool_);
+                else if (M == 3) neon::matvec_q4k4_m3(pq4, rows, cols, xs_a82[0], xs_a82[1], xs_a82[2], ys[0], ys[1], ys[2], *pool_);
+                else neon::matvec_q4k4_m4(pq4, rows, cols, xs_a82[0], xs_a82[1], xs_a82[2], xs_a82[3], ys[0], ys[1], ys[2], ys[3], *pool_);
             }
         } else {
-            for (int m = 0; m < M; ++m) neon::matvec_q4_k_a8(W, xs[m], ys[m], *pool_);
+            for (int m = 0; m < M; ++m) neon::matvec_q4_k_a8(W, xs_a8[m], ys[m], *pool_);
         }
     } else {
         if (pq6c) {
-            if (M == 2) neon::matvec_q6k6_m2(pq6c, rows, cols, xs[0], xs[1], ys[0], ys[1], *pool_);
-            else if (M == 3) neon::matvec_q6k6_m3(pq6c, rows, cols, xs[0], xs[1], xs[2], ys[0], ys[1], ys[2], *pool_);
-            else neon::matvec_q6k6_m4(pq6c, rows, cols, xs[0], xs[1], xs[2], xs[3], ys[0], ys[1], ys[2], ys[3], *pool_);
+            if (M == 2) neon::matvec_q6k6_m2(pq6c, rows, cols, xs_a8[0], xs_a8[1], ys[0], ys[1], *pool_);
+            else if (M == 3) neon::matvec_q6k6_m3(pq6c, rows, cols, xs_a8[0], xs_a8[1], xs_a8[2], ys[0], ys[1], ys[2], *pool_);
+            else neon::matvec_q6k6_m4(pq6c, rows, cols, xs_a8[0], xs_a8[1], xs_a8[2], xs_a8[3], ys[0], ys[1], ys[2], ys[3], *pool_);
         } else if (pq6) {
-            if (M == 2) neon::matvec_q6k8_m2(pq6, rows, cols, xs[0], xs[1], ys[0], ys[1], *pool_);
-            else if (M == 3) neon::matvec_q6k8_m3(pq6, rows, cols, xs[0], xs[1], xs[2], ys[0], ys[1], ys[2], *pool_);
-            else neon::matvec_q6k8_m4(pq6, rows, cols, xs[0], xs[1], xs[2], xs[3], ys[0], ys[1], ys[2], ys[3], *pool_);
+            if (M == 2) neon::matvec_q6k8_m2(pq6, rows, cols, xs_a8[0], xs_a8[1], ys[0], ys[1], *pool_);
+            else if (M == 3) neon::matvec_q6k8_m3(pq6, rows, cols, xs_a8[0], xs_a8[1], xs_a8[2], ys[0], ys[1], ys[2], *pool_);
+            else neon::matvec_q6k8_m4(pq6, rows, cols, xs_a8[0], xs_a8[1], xs_a8[2], xs_a8[3], ys[0], ys[1], ys[2], ys[3], *pool_);
         } else {
-            for (int m = 0; m < M; ++m) neon::matvec_q6_k_a8(W, xs[m], ys[m], *pool_);
+            for (int m = 0; m < M; ++m) neon::matvec_q6_k_a8(W, xs_a8[m], ys[m], *pool_);
         }
     }
 }
@@ -612,16 +646,18 @@ void Engine::run_layer_single(Session &sess, int layer_idx, int abs_pos,
 
     const double t_ap0 = timing ? now_ms() : 0.0;
     neon::rms_norm_f32(x, lw.attn_norm->f32(), sess.h.data(), kHidden, eps);
+    const bool qkv_fused = (opts_.backend == Backend::NeonA8 && pl.q && pl.k && (pl.v_q4 || pl.v_q6 || pl.v_q6c));
     if (opts_.backend == Backend::NeonA8) {
-        neon::quantize_a8k(sess.h.data(), a8_h_[0].data(), kHidden);
+        if (qkv_fused && pl.v_q4) neon::quantize_a8k2(sess.h.data(), a82_h_[0].data(), kHidden);
+        else neon::quantize_a8k_both(sess.h.data(), a8_h_[0].data(), a82_h_[0].data(), kHidden);
     }
-    if (opts_.backend == Backend::NeonA8 && pl.q && pl.k && (pl.v_q4 || pl.v_q6 || pl.v_q6c)) {
+    if (qkv_fused) {
         neon::matvec_qkv_m1(pl.q, pl.k, pl.v_q4, pl.v_q6, pl.v_q6c, kHidden, kNumKvHeads * kHeadDim, kHidden,
-                            a8_h_[0].data(), sess.q.data(), sess.k.data(), sess.v.data(), *pool_);
+                            a82_h_[0].data(), a8_h_[0].data(), sess.q.data(), sess.k.data(), sess.v.data(), *pool_);
     } else {
-        matvec_weight_single(*lw.attn_q, pl.q, nullptr, nullptr, sess.h.data(), a8_h_[0].data(), sess.q.data(), false);
-        matvec_weight_single(*lw.attn_k, pl.k, nullptr, nullptr, sess.h.data(), a8_h_[0].data(), sess.k.data(), false);
-        matvec_weight_single(*lw.attn_v, pl.v_q4, pl.v_q6, pl.v_q6c, sess.h.data(), a8_h_[0].data(), sess.v.data(), false);
+        matvec_weight_single(*lw.attn_q, pl.q, nullptr, nullptr, sess.h.data(), a8_h_[0].data(), a82_h_[0].data(), sess.q.data(), false);
+        matvec_weight_single(*lw.attn_k, pl.k, nullptr, nullptr, sess.h.data(), a8_h_[0].data(), a82_h_[0].data(), sess.k.data(), false);
+        matvec_weight_single(*lw.attn_v, pl.v_q4, pl.v_q6, pl.v_q6c, sess.h.data(), a8_h_[0].data(), a82_h_[0].data(), sess.v.data(), false);
     }
 
     apply_rope_inplace(sess.q.data(), kNumQHeads, sess.rope_cos(abs_pos), sess.rope_sin(abs_pos));
@@ -636,7 +672,11 @@ void Engine::run_layer_single(Session &sess, int layer_idx, int abs_pos,
     }
 
     const double t_ac0 = timing ? now_ms() : 0.0;
-    if (timing) timing->attn_proj_ms += (t_ac0 - t_ap0);
+    if (timing) {
+        const double dqkv = t_ac0 - t_ap0;
+        timing->qkv_ms += dqkv;
+        timing->attn_proj_ms += dqkv;
+    }
 
     neon::gqa_attention_single(sess, layer_idx, abs_pos, sess.q.data(), sess.attn_out.data(), *pool_);
 
@@ -644,22 +684,31 @@ void Engine::run_layer_single(Session &sess, int layer_idx, int abs_pos,
     if (timing) timing->attn_core_ms += (t_ao0 - t_ac0);
 
     if (opts_.backend == Backend::NeonA8) {
-        neon::quantize_a8k(sess.attn_out.data(), a8_attn_[0].data(), kHidden);
+        if (pl.o) neon::quantize_a8k2(sess.attn_out.data(), a82_attn_[0].data(), kHidden);
+        else neon::quantize_a8k(sess.attn_out.data(), a8_attn_[0].data(), kHidden);
     }
-    matvec_weight_single(*lw.attn_output, pl.o, nullptr, nullptr, sess.attn_out.data(), a8_attn_[0].data(), sess.ffn_out.data(), false);
+    matvec_weight_single(*lw.attn_output, pl.o, nullptr, nullptr, sess.attn_out.data(), a8_attn_[0].data(), a82_attn_[0].data(), sess.ffn_out.data(), false);
     vec_add(x, sess.ffn_out.data(), kHidden);
 
     const double t_f0 = timing ? now_ms() : 0.0;
-    if (timing) timing->attn_proj_ms += (t_f0 - t_ao0);
+    if (timing) {
+        const double dop = t_f0 - t_ao0;
+        timing->o_proj_ms += dop;
+        timing->attn_proj_ms += dop;
+    }
 
     neon::rms_norm_f32(x, lw.ffn_norm->f32(), sess.h.data(), kHidden, eps);
 
     if (opts_.backend == Backend::NeonA8 && pl.gate_up) {
-        neon::quantize_a8k(sess.h.data(), a8_h_[0].data(), kHidden);
-        neon::ffn_gate_up_silu_a8_m1(pl.gate_up, kFfn, kHidden, a8_h_[0].data(), a8_ffn_[0].data(), *pool_);
+        neon::quantize_a8k2(sess.h.data(), a82_h_[0].data(), kHidden);
+        if (pl.down_q4) {
+            neon::ffn_gate_up_silu_a8_m1(pl.gate_up, kFfn, kHidden, a82_h_[0].data(), nullptr, a82_ffn_[0].data(), *pool_);
+        } else {
+            neon::ffn_gate_up_silu_a8_m1(pl.gate_up, kFfn, kHidden, a82_h_[0].data(), a8_ffn_[0].data(), nullptr, *pool_);
+        }
         const double t_fd0 = timing ? now_ms() : 0.0;
         if (timing) timing->ffn_gu_ms += (t_fd0 - t_f0);
-        matvec_weight_single(*lw.ffn_down, pl.down_q4, pl.down_q6, pl.down_q6c, nullptr, a8_ffn_[0].data(), sess.ffn_out.data(), true);
+        matvec_weight_single(*lw.ffn_down, pl.down_q4, pl.down_q6, pl.down_q6c, nullptr, a8_ffn_[0].data(), a82_ffn_[0].data(), sess.ffn_out.data(), true);
         if (timing) {
             double dt = now_ms() - t_fd0;
             if (lw.ffn_down->type == GgufType::Q6_K) timing->ffn_down_q6k_ms += dt;
@@ -669,15 +718,16 @@ void Engine::run_layer_single(Session &sess, int layer_idx, int abs_pos,
         if (opts_.backend == Backend::NeonA8) {
             neon::quantize_a8k(sess.h.data(), a8_h_[0].data(), kHidden);
         }
-        matvec_weight_single(*lw.ffn_gate, nullptr, nullptr, nullptr, sess.h.data(), a8_h_[0].data(), sess.ffn_gate.data(), false);
-        matvec_weight_single(*lw.ffn_up, nullptr, nullptr, nullptr, sess.h.data(), a8_h_[0].data(), sess.ffn_up.data(), false);
+        matvec_weight_single(*lw.ffn_gate, nullptr, nullptr, nullptr, sess.h.data(), a8_h_[0].data(), nullptr, sess.ffn_gate.data(), false);
+        matvec_weight_single(*lw.ffn_up, nullptr, nullptr, nullptr, sess.h.data(), a8_h_[0].data(), nullptr, sess.ffn_up.data(), false);
         silu_mul_scalar(sess.ffn_gate.data(), sess.ffn_up.data(), sess.ffn_gate.data(), kFfn);
         if (opts_.backend == Backend::NeonA8) {
-            neon::quantize_a8k(sess.ffn_gate.data(), a8_ffn_[0].data(), kFfn);
+            if (pl.down_q4) neon::quantize_a8k2(sess.ffn_gate.data(), a82_ffn_[0].data(), kFfn);
+            else neon::quantize_a8k(sess.ffn_gate.data(), a8_ffn_[0].data(), kFfn);
         }
         const double t_fd0 = timing ? now_ms() : 0.0;
         if (timing) timing->ffn_gu_ms += (t_fd0 - t_f0);
-        matvec_weight_single(*lw.ffn_down, pl.down_q4, pl.down_q6, pl.down_q6c, sess.ffn_gate.data(), a8_ffn_[0].data(), sess.ffn_out.data(), true);
+        matvec_weight_single(*lw.ffn_down, pl.down_q4, pl.down_q6, pl.down_q6c, sess.ffn_gate.data(), a8_ffn_[0].data(), a82_ffn_[0].data(), sess.ffn_out.data(), true);
         if (timing) {
             double dt = now_ms() - t_fd0;
             if (lw.ffn_down->type == GgufType::Q6_K) timing->ffn_down_q6k_ms += dt;
@@ -700,6 +750,9 @@ void Engine::run_layer_batch(Session &sess, int layer_idx, int abs_pos0, int M,
     const neon::BlockA8K *a8_h_ptrs[4] = {a8_h_[0].data(), a8_h_[1].data(), a8_h_[2].data(), a8_h_[3].data()};
     const neon::BlockA8K *a8_o_ptrs[4] = {a8_attn_[0].data(), a8_attn_[1].data(), a8_attn_[2].data(), a8_attn_[3].data()};
     const neon::BlockA8K *a8_f_ptrs[4] = {a8_ffn_[0].data(), a8_ffn_[1].data(), a8_ffn_[2].data(), a8_ffn_[3].data()};
+    const neon::BlockA8K2 *a82_h_ptrs[4] = {a82_h_[0].data(), a82_h_[1].data(), a82_h_[2].data(), a82_h_[3].data()};
+    const neon::BlockA8K2 *a82_o_ptrs[4] = {a82_attn_[0].data(), a82_attn_[1].data(), a82_attn_[2].data(), a82_attn_[3].data()};
+    const neon::BlockA8K2 *a82_f_ptrs[4] = {a82_ffn_[0].data(), a82_ffn_[1].data(), a82_ffn_[2].data(), a82_ffn_[3].data()};
     float *q_ptrs[4] = {bq_[0].data(), bq_[1].data(), bq_[2].data(), bq_[3].data()};
     float *k_ptrs[4] = {bk_[0].data(), bk_[1].data(), bk_[2].data(), bk_[3].data()};
     float *v_ptrs[4] = {bv_[0].data(), bv_[1].data(), bv_[2].data(), bv_[3].data()};
@@ -708,17 +761,19 @@ void Engine::run_layer_batch(Session &sess, int layer_idx, int abs_pos0, int M,
     float *ffn_ptrs[4] = {bffn_[0].data(), bffn_[1].data(), bffn_[2].data(), bffn_[3].data()};
 
     const double t_ap0 = timing ? now_ms() : 0.0;
+    const bool qkv_fused = (pl.q && pl.k && (pl.v_q4 || pl.v_q6 || pl.v_q6c));
     for (int m = 0; m < M; ++m) {
         neon::rms_norm_f32(xs[m], lw.attn_norm->f32(), bh_[m].data(), kHidden, eps);
-        neon::quantize_a8k(bh_[m].data(), a8_h_[m].data(), kHidden);
+        if (qkv_fused && pl.v_q4) neon::quantize_a8k2(bh_[m].data(), a82_h_[m].data(), kHidden);
+        else neon::quantize_a8k_both(bh_[m].data(), a8_h_[m].data(), a82_h_[m].data(), kHidden);
     }
-    if (pl.q && pl.k && (pl.v_q4 || pl.v_q6 || pl.v_q6c)) {
+    if (qkv_fused) {
         neon::matvec_qkv_batch(pl.q, pl.k, pl.v_q4, pl.v_q6, pl.v_q6c, kHidden, kNumKvHeads * kHeadDim, kHidden,
-                               M, a8_h_ptrs, q_ptrs, k_ptrs, v_ptrs, *pool_);
+                               M, a82_h_ptrs, a8_h_ptrs, q_ptrs, k_ptrs, v_ptrs, *pool_);
     } else {
-        matvec_weight_batch(*lw.attn_q, pl.q, nullptr, nullptr, M, a8_h_ptrs, q_ptrs, false);
-        matvec_weight_batch(*lw.attn_k, pl.k, nullptr, nullptr, M, a8_h_ptrs, k_ptrs, false);
-        matvec_weight_batch(*lw.attn_v, pl.v_q4, pl.v_q6, pl.v_q6c, M, a8_h_ptrs, v_ptrs, false);
+        matvec_weight_batch(*lw.attn_q, pl.q, nullptr, nullptr, M, a8_h_ptrs, a82_h_ptrs, q_ptrs, false);
+        matvec_weight_batch(*lw.attn_k, pl.k, nullptr, nullptr, M, a8_h_ptrs, a82_h_ptrs, k_ptrs, false);
+        matvec_weight_batch(*lw.attn_v, pl.v_q4, pl.v_q6, pl.v_q6c, M, a8_h_ptrs, a82_h_ptrs, v_ptrs, false);
     }
 
     for (int m = 0; m < M; ++m) {
@@ -729,7 +784,11 @@ void Engine::run_layer_batch(Session &sess, int layer_idx, int abs_pos0, int M,
     }
 
     const double t_ac0 = timing ? now_ms() : 0.0;
-    if (timing) timing->attn_proj_ms += (t_ac0 - t_ap0);
+    if (timing) {
+        const double dqkv = t_ac0 - t_ap0;
+        timing->qkv_ms += dqkv;
+        timing->attn_proj_ms += dqkv;
+    }
 
     const float *const_q_ptrs[4] = {q_ptrs[0], q_ptrs[1], q_ptrs[2], q_ptrs[3]};
     neon::gqa_attention_batch(sess, layer_idx, abs_pos0, M, const_q_ptrs, attn_ptrs, *pool_);
@@ -737,35 +796,50 @@ void Engine::run_layer_batch(Session &sess, int layer_idx, int abs_pos0, int M,
     const double t_ao0 = timing ? now_ms() : 0.0;
     if (timing) timing->attn_core_ms += (t_ao0 - t_ac0);
 
-    for (int m = 0; m < M; ++m) neon::quantize_a8k(attn_ptrs[m], a8_attn_[m].data(), kHidden);
-    matvec_weight_batch(*lw.attn_output, pl.o, nullptr, nullptr, M, a8_o_ptrs, o_ptrs, false);
+    for (int m = 0; m < M; ++m) {
+        if (pl.o) neon::quantize_a8k2(attn_ptrs[m], a82_attn_[m].data(), kHidden);
+        else neon::quantize_a8k(attn_ptrs[m], a8_attn_[m].data(), kHidden);
+    }
+    matvec_weight_batch(*lw.attn_output, pl.o, nullptr, nullptr, M, a8_o_ptrs, a82_o_ptrs, o_ptrs, false);
     for (int m = 0; m < M; ++m) vec_add(xs[m], o_ptrs[m], kHidden);
 
     const double t_f0 = timing ? now_ms() : 0.0;
-    if (timing) timing->attn_proj_ms += (t_f0 - t_ao0);
+    if (timing) {
+        const double dop = t_f0 - t_ao0;
+        timing->o_proj_ms += dop;
+        timing->attn_proj_ms += dop;
+    }
 
     for (int m = 0; m < M; ++m) {
         neon::rms_norm_f32(xs[m], lw.ffn_norm->f32(), bh_[m].data(), kHidden, eps);
-        neon::quantize_a8k(bh_[m].data(), a8_h_[m].data(), kHidden);
+        if (pl.gate_up) neon::quantize_a8k2(bh_[m].data(), a82_h_[m].data(), kHidden);
+        else neon::quantize_a8k(bh_[m].data(), a8_h_[m].data(), kHidden);
     }
 
     if (pl.gate_up) {
-        if (M == 2) neon::ffn_gate_up_silu_a8_m2(pl.gate_up, kFfn, kHidden, a8_h_ptrs[0], a8_h_ptrs[1], a8_ffn_[0].data(), a8_ffn_[1].data(), *pool_);
-        else if (M == 3) neon::ffn_gate_up_silu_a8_m3(pl.gate_up, kFfn, kHidden, a8_h_ptrs[0], a8_h_ptrs[1], a8_h_ptrs[2], a8_ffn_[0].data(), a8_ffn_[1].data(), a8_ffn_[2].data(), *pool_);
-        else neon::ffn_gate_up_silu_a8_m4(pl.gate_up, kFfn, kHidden, a8_h_ptrs[0], a8_h_ptrs[1], a8_h_ptrs[2], a8_h_ptrs[3], a8_ffn_[0].data(), a8_ffn_[1].data(), a8_ffn_[2].data(), a8_ffn_[3].data(), *pool_);
+        if (pl.down_q4) {
+            if (M == 2) neon::ffn_gate_up_silu_a8_m2(pl.gate_up, kFfn, kHidden, a82_h_ptrs[0], a82_h_ptrs[1], nullptr, nullptr, a82_ffn_[0].data(), a82_ffn_[1].data(), *pool_);
+            else if (M == 3) neon::ffn_gate_up_silu_a8_m3(pl.gate_up, kFfn, kHidden, a82_h_ptrs[0], a82_h_ptrs[1], a82_h_ptrs[2], nullptr, nullptr, nullptr, a82_ffn_[0].data(), a82_ffn_[1].data(), a82_ffn_[2].data(), *pool_);
+            else neon::ffn_gate_up_silu_a8_m4(pl.gate_up, kFfn, kHidden, a82_h_ptrs[0], a82_h_ptrs[1], a82_h_ptrs[2], a82_h_ptrs[3], nullptr, nullptr, nullptr, nullptr, a82_ffn_[0].data(), a82_ffn_[1].data(), a82_ffn_[2].data(), a82_ffn_[3].data(), *pool_);
+        } else {
+            if (M == 2) neon::ffn_gate_up_silu_a8_m2(pl.gate_up, kFfn, kHidden, a82_h_ptrs[0], a82_h_ptrs[1], a8_ffn_[0].data(), a8_ffn_[1].data(), nullptr, nullptr, *pool_);
+            else if (M == 3) neon::ffn_gate_up_silu_a8_m3(pl.gate_up, kFfn, kHidden, a82_h_ptrs[0], a82_h_ptrs[1], a82_h_ptrs[2], a8_ffn_[0].data(), a8_ffn_[1].data(), a8_ffn_[2].data(), nullptr, nullptr, nullptr, *pool_);
+            else neon::ffn_gate_up_silu_a8_m4(pl.gate_up, kFfn, kHidden, a82_h_ptrs[0], a82_h_ptrs[1], a82_h_ptrs[2], a82_h_ptrs[3], a8_ffn_[0].data(), a8_ffn_[1].data(), a8_ffn_[2].data(), a8_ffn_[3].data(), nullptr, nullptr, nullptr, nullptr, *pool_);
+        }
     } else {
         for (int m = 0; m < M; ++m) {
             neon::matvec_q4_k_a8(*lw.ffn_gate, a8_h_ptrs[m], sess.ffn_gate.data(), *pool_);
             neon::matvec_q4_k_a8(*lw.ffn_up, a8_h_ptrs[m], sess.ffn_up.data(), *pool_);
             silu_mul_scalar(sess.ffn_gate.data(), sess.ffn_up.data(), sess.ffn_gate.data(), kFfn);
-            neon::quantize_a8k(sess.ffn_gate.data(), a8_ffn_[m].data(), kFfn);
+            if (pl.down_q4) neon::quantize_a8k2(sess.ffn_gate.data(), a82_ffn_[m].data(), kFfn);
+            else neon::quantize_a8k(sess.ffn_gate.data(), a8_ffn_[m].data(), kFfn);
         }
     }
 
     const double t_fd0 = timing ? now_ms() : 0.0;
     if (timing) timing->ffn_gu_ms += (t_fd0 - t_f0);
 
-    matvec_weight_batch(*lw.ffn_down, pl.down_q4, pl.down_q6, pl.down_q6c, M, a8_f_ptrs, ffn_ptrs, true);
+    matvec_weight_batch(*lw.ffn_down, pl.down_q4, pl.down_q6, pl.down_q6c, M, a8_f_ptrs, a82_f_ptrs, ffn_ptrs, true);
     if (timing) {
         double dt = now_ms() - t_fd0;
         if (lw.ffn_down->type == GgufType::Q6_K) timing->ffn_down_q6k_ms += dt;
@@ -784,9 +858,12 @@ void Engine::run_layer_prefill_batch(Session &sess, int layer_idx, int abs_pos0,
     const float eps = model_->meta().rms_norm_eps;
 
     const neon::BlockA8K *a8_h_ptrs[kMaxPrefillBatch];
-    const neon::BlockA8K *a8_o_ptrs[kMaxPrefillBatch];
     const neon::BlockA8K *a8_f_ptrs[kMaxPrefillBatch];
     neon::BlockA8K *a8_f_mut[kMaxPrefillBatch];
+    const neon::BlockA8K2 *a82_h_ptrs[kMaxPrefillBatch];
+    const neon::BlockA8K2 *a82_o_ptrs[kMaxPrefillBatch];
+    const neon::BlockA8K2 *a82_f_ptrs[kMaxPrefillBatch];
+    neon::BlockA8K2 *a82_f_mut[kMaxPrefillBatch];
     float *q_ptrs[kMaxPrefillBatch];
     float *k_ptrs[kMaxPrefillBatch];
     float *v_ptrs[kMaxPrefillBatch];
@@ -795,9 +872,12 @@ void Engine::run_layer_prefill_batch(Session &sess, int layer_idx, int abs_pos0,
     float *ffn_ptrs[kMaxPrefillBatch];
     for (int b = 0; b < B; ++b) {
         a8_h_ptrs[b] = a8_h_[b].data();
-        a8_o_ptrs[b] = a8_attn_[b].data();
         a8_f_ptrs[b] = a8_ffn_[b].data();
         a8_f_mut[b] = a8_ffn_[b].data();
+        a82_h_ptrs[b] = a82_h_[b].data();
+        a82_o_ptrs[b] = a82_attn_[b].data();
+        a82_f_ptrs[b] = a82_ffn_[b].data();
+        a82_f_mut[b] = a82_ffn_[b].data();
         q_ptrs[b] = bq_[b].data();
         k_ptrs[b] = bk_[b].data();
         v_ptrs[b] = bv_[b].data();
@@ -809,10 +889,11 @@ void Engine::run_layer_prefill_batch(Session &sess, int layer_idx, int abs_pos0,
     const double t_ap0 = timing ? now_ms() : 0.0;
     for (int b = 0; b < B; ++b) {
         neon::rms_norm_f32(xs[b], lw.attn_norm->f32(), bh_[b].data(), kHidden, eps);
-        neon::quantize_a8k(bh_[b].data(), a8_h_[b].data(), kHidden);
+        if (pl.v_q4) neon::quantize_a8k2(bh_[b].data(), a82_h_[b].data(), kHidden);
+        else neon::quantize_a8k_both(bh_[b].data(), a8_h_[b].data(), a82_h_[b].data(), kHidden);
     }
     neon::matvec_qkv_batch(pl.q, pl.k, pl.v_q4, pl.v_q6, pl.v_q6c, kHidden, kNumKvHeads * kHeadDim, kHidden,
-                           B, a8_h_ptrs, q_ptrs, k_ptrs, v_ptrs, *pool_);
+                           B, a82_h_ptrs, a8_h_ptrs, q_ptrs, k_ptrs, v_ptrs, *pool_);
 
     for (int b = 0; b < B; ++b) {
         const int pos = abs_pos0 + b;
@@ -822,7 +903,11 @@ void Engine::run_layer_prefill_batch(Session &sess, int layer_idx, int abs_pos0,
     }
 
     const double t_ac0 = timing ? now_ms() : 0.0;
-    if (timing) timing->attn_proj_ms += (t_ac0 - t_ap0);
+    if (timing) {
+        const double dqkv = t_ac0 - t_ap0;
+        timing->qkv_ms += dqkv;
+        timing->attn_proj_ms += dqkv;
+    }
 
     const float *const_q_ptrs[kMaxPrefillBatch];
     for (int b = 0; b < B; ++b) const_q_ptrs[b] = q_ptrs[b];
@@ -831,24 +916,32 @@ void Engine::run_layer_prefill_batch(Session &sess, int layer_idx, int abs_pos0,
     const double t_ao0 = timing ? now_ms() : 0.0;
     if (timing) timing->attn_core_ms += (t_ao0 - t_ac0);
 
-    for (int b = 0; b < B; ++b) neon::quantize_a8k(attn_ptrs[b], a8_attn_[b].data(), kHidden);
-    neon::matvec_q4k4_prefill_batch(pl.o, kHidden, kHidden, B, a8_o_ptrs, o_ptrs, *pool_);
+    for (int b = 0; b < B; ++b) neon::quantize_a8k2(attn_ptrs[b], a82_attn_[b].data(), kHidden);
+    neon::matvec_q4k4_prefill_batch(pl.o, kHidden, kHidden, B, a82_o_ptrs, o_ptrs, *pool_);
     for (int b = 0; b < B; ++b) vec_add(xs[b], o_ptrs[b], kHidden);
 
     const double t_f0 = timing ? now_ms() : 0.0;
-    if (timing) timing->attn_proj_ms += (t_f0 - t_ao0);
+    if (timing) {
+        const double dop = t_f0 - t_ao0;
+        timing->o_proj_ms += dop;
+        timing->attn_proj_ms += dop;
+    }
 
     for (int b = 0; b < B; ++b) {
         neon::rms_norm_f32(xs[b], lw.ffn_norm->f32(), bh_[b].data(), kHidden, eps);
-        neon::quantize_a8k(bh_[b].data(), a8_h_[b].data(), kHidden);
+        neon::quantize_a8k2(bh_[b].data(), a82_h_[b].data(), kHidden);
     }
-    neon::ffn_gate_up_silu_a8_prefill_batch(pl.gate_up, kFfn, kHidden, B, a8_h_ptrs, a8_f_mut, *pool_);
+    if (pl.down_q4) {
+        neon::ffn_gate_up_silu_a8_prefill_batch(pl.gate_up, kFfn, kHidden, B, a82_h_ptrs, nullptr, a82_f_mut, *pool_);
+    } else {
+        neon::ffn_gate_up_silu_a8_prefill_batch(pl.gate_up, kFfn, kHidden, B, a82_h_ptrs, a8_f_mut, nullptr, *pool_);
+    }
 
     const double t_fd0 = timing ? now_ms() : 0.0;
     if (timing) timing->ffn_gu_ms += (t_fd0 - t_f0);
 
     if (pl.down_q4) {
-        neon::matvec_q4k4_prefill_batch(pl.down_q4, kHidden, kFfn, B, a8_f_ptrs, ffn_ptrs, *pool_);
+        neon::matvec_q4k4_prefill_batch(pl.down_q4, kHidden, kFfn, B, a82_f_ptrs, ffn_ptrs, *pool_);
         if (timing) timing->ffn_down_q4k_ms += (now_ms() - t_fd0);
     } else if (pl.down_q6c) {
         neon::matvec_q6k6_prefill_batch(pl.down_q6c, kHidden, kFfn, B, a8_f_ptrs, ffn_ptrs, *pool_);
@@ -939,6 +1032,10 @@ int32_t Engine::prefill(Session &sess,
                         const CheckpointDumper *dumper) {
     if (ids.empty()) return -1;
     const double t_total0 = timing ? now_ms() : 0.0;
+    if (sess.pos() > 0 && !session_signature_compatible(sess, opts_.backend)) {
+        sess.reset();
+    }
+    sess.set_compute_signature(backend_tag(opts_.backend), kComputeMathVersion);
     const int start_pos = sess.pos();
     const int n = int(ids.size());
     if (start_pos + n > sess.max_context()) {
@@ -1016,6 +1113,10 @@ int32_t Engine::decode_step(Session &sess,
                             const SamplingParams &samp,
                             StepTiming *timing) {
     const double t_total0 = timing ? now_ms() : 0.0;
+    if (sess.pos() > 0 && !session_signature_compatible(sess, opts_.backend)) {
+        throw std::runtime_error("decode_step called on session with incompatible backend/math signature");
+    }
+    sess.set_compute_signature(backend_tag(opts_.backend), kComputeMathVersion);
     const int abs_pos = sess.pos();
     if (abs_pos + 1 > sess.max_context()) {
         throw std::runtime_error("Decode exceeds max_context");
@@ -1047,7 +1148,15 @@ void Engine::verify_step(Session &sess,
                          int32_t *next_out,
                          StepTiming *timing) {
     if (M <= 0 || M > 4) throw std::runtime_error("verify_step M must be 1..4");
-    if (M == 1 || opts_.backend != Backend::NeonA8 || sess.will_promote_for(sess.pos() + M)) {
+    if (sess.pos() > 0 && !session_signature_compatible(sess, opts_.backend)) {
+        throw std::runtime_error("verify_step called on session with incompatible backend/math signature");
+    }
+    if (M > 1 && sess.will_promote_for(sess.pos() + M)) {
+        throw std::runtime_error(
+            "verify_step M>1 cannot cross Auto KV promotion threshold; clamp width via sess.safe_spec_max_m(M)");
+    }
+    sess.set_compute_signature(backend_tag(opts_.backend), kComputeMathVersion);
+    if (M == 1 || opts_.backend != Backend::NeonA8) {
         for (int m = 0; m < M; ++m) next_out[m] = decode_step(sess, tokens[m], samp, timing);
         return;
     }
@@ -1095,8 +1204,11 @@ Engine::GenerateResult Engine::generate_from_prompt(
     GenerateResult res{};
     if (prompt_ids.empty()) return res;
 
-    // Reuse any matching KV prefix already resident in `sess` (unless checkpoint dumping is active).
-    const bool allow_reuse = (!dumper || !dumper->enabled);
+    // Reuse any matching KV prefix already resident in `sess` (unless checkpoint dumping or signature mismatch).
+    const bool allow_reuse = (!dumper || !dumper->enabled) && session_signature_compatible(sess, opts_.backend);
+    if (!allow_reuse && sess.pos() > 0) {
+        sess.reset();
+    }
     int common = 0;
     if (allow_reuse && sess.pos() > 0) {
         const auto &cur = sess.tokens();

@@ -168,6 +168,7 @@ int main(int argc, char **argv) {
     bool do_warm = false;
     std::string kv_cache_path, kv_load_path, kv_save_path;
     std::string dump_dir;
+    std::string trace_steps_path;
     int bench_p = 0, bench_d = 0;
     int bench_vp = 0, bench_vn = 0;
     int bench_kv_l = 0, bench_kv_d = 0;
@@ -227,6 +228,7 @@ int main(int argc, char **argv) {
         else if (arg == "--seed") seed = std::strtoull(need("--seed").c_str(), nullptr, 10);
         else if (arg == "--spec-lookup") spec_lookup = std::atoi(need("--spec-lookup").c_str());
         else if (arg == "--dump-dir") dump_dir = need("--dump-dir");
+        else if (arg == "--trace-steps") trace_steps_path = need("--trace-steps");
         else if (arg == "--bench-fixed") {
             if (!parse_pair(need("--bench-fixed"), bench_p, bench_d)) {
                 std::fprintf(stderr, "Bad --bench-fixed P,D\n"); return 2;
@@ -310,18 +312,53 @@ int main(int argc, char **argv) {
             const double ttft_ms = now_ms() - tp0;
 
             StepTiming td{};
+            FILE *tf = nullptr;
+            if (!trace_steps_path.empty()) {
+                tf = std::fopen(trace_steps_path.c_str(), "w");
+                if (tf) {
+                    std::fprintf(tf, "step,pos,token_id,total_ms,embed_ms,qkv_ms,o_proj_ms,attn_core_ms,ffn_gu_ms,down_q4k_ms,down_q6k_ms,lm_head_ms,min_flt,maj_flt,vcsw,ivcsw,freq_mhz,temp_c\n");
+                }
+            }
             const double td0 = now_ms();
             for (int i = 0; i < bench_d; ++i) {
-                cur = engine.decode_step(sess, cur, samp, &td);
+                if (tf) {
+                    long fmin0 = 0, fmaj0 = 0, vc0 = 0, ivc0 = 0;
+                    long fmin1 = 0, fmaj1 = 0, vc1 = 0, ivc1 = 0;
+                    read_rusage_stats(fmin0, fmaj0, vc0, ivc0);
+                    StepTiming st{};
+                    const int pos_before = sess.pos();
+                    const int32_t tok_in = cur;
+                    const double ts0 = now_ms();
+                    cur = engine.decode_step(sess, cur, samp, &st);
+                    const double dt = now_ms() - ts0;
+                    read_rusage_stats(fmin1, fmaj1, vc1, ivc1);
+                    td.embed_ms += st.embed_ms;
+                    td.qkv_ms += st.qkv_ms;
+                    td.o_proj_ms += st.o_proj_ms;
+                    td.attn_proj_ms += st.attn_proj_ms;
+                    td.attn_core_ms += st.attn_core_ms;
+                    td.ffn_gu_ms += st.ffn_gu_ms;
+                    td.ffn_down_q4k_ms += st.ffn_down_q4k_ms;
+                    td.ffn_down_q6k_ms += st.ffn_down_q6k_ms;
+                    td.lm_head_ms += st.lm_head_ms;
+                    std::fprintf(tf, "%d,%d,%d,%.3f,%.3f,%.3f,%.3f,%.3f,%.3f,%.3f,%.3f,%.3f,%ld,%ld,%ld,%ld,%.0f,%.1f\n",
+                                 i, pos_before, tok_in, dt, st.embed_ms, st.qkv_ms, st.o_proj_ms,
+                                 st.attn_core_ms, st.ffn_gu_ms, st.ffn_down_q4k_ms, st.ffn_down_q6k_ms,
+                                 st.lm_head_ms, fmin1 - fmin0, fmaj1 - fmaj0, vc1 - vc0, ivc1 - ivc0,
+                                 read_cpu_freq_mhz(), read_cpu_temp_c());
+                } else {
+                    cur = engine.decode_step(sess, cur, samp, &td);
+                }
             }
             const double dec_ms = now_ms() - td0;
+            if (tf) std::fclose(tf);
 
-            std::printf("BENCH_FIXED P=%d D=%d threads=%d pin=%d kv=%s\n",
-                        bench_p, bench_d, eopts.threads, eopts.pin_threads ? 1 : 0, sess.kv_mode_str());
+            std::printf("BENCH_FIXED P=%d D=%d threads=%d pin=%d(ok=%d) kv=%s\n",
+                        bench_p, bench_d, eopts.threads, eopts.pin_threads ? 1 : 0, engine.pinned_ok_count(), sess.kv_mode_str());
             std::printf("  TTFT: %.1f ms (prefill %.2f tok/s)\n", ttft_ms, double(bench_p) * 1000.0 / ttft_ms);
             std::printf("  Decode M=1: %.2f ms/tok (%.3f tok/s)\n", dec_ms / bench_d, double(bench_d) * 1000.0 / dec_ms);
-            std::printf("  Breakdown/tok (ms): embed=%.2f attn_proj=%.2f attn_core=%.2f ffn_gu=%.2f down_q4k=%.2f down_q6k=%.2f lm_head=%.2f\n",
-                        td.embed_ms / bench_d, td.attn_proj_ms / bench_d, td.attn_core_ms / bench_d,
+            std::printf("  Breakdown/tok (ms): embed=%.2f qkv=%.2f o_proj=%.2f attn_core=%.2f ffn_gu=%.2f down_q4k=%.2f down_q6k=%.2f lm_head=%.2f\n",
+                        td.embed_ms / bench_d, td.qkv_ms / bench_d, td.o_proj_ms / bench_d, td.attn_core_ms / bench_d,
                         td.ffn_gu_ms / bench_d, td.ffn_down_q4k_ms / bench_d, td.ffn_down_q6k_ms / bench_d,
                         td.lm_head_ms / bench_d);
 
@@ -372,9 +409,6 @@ int main(int argc, char **argv) {
                 }
             }
 
-            long min0 = 0, maj0 = 0, vcsw0 = 0, ivcsw0 = 0;
-            long min1 = 0, maj1 = 0, vcsw1 = 0, ivcsw1 = 0;
-            read_rusage_stats(min0, maj0, vcsw0, ivcsw0);
             const double tp0 = now_ms();
             int32_t cur = engine.prefill(sess, prompt_ids, samp, true);
             const double ttft_ms = now_ms() - tp0;
@@ -389,11 +423,14 @@ int main(int argc, char **argv) {
 
             double m1_med = 0.0;
             for (int M : {1, 2, 3, 4}) {
-                // Warmup 2 calls
+                // Warmup 2 calls (outside rusage window)
                 for (int w = 0; w < 2; ++w) {
                     sess.set_pos(base_pos);
                     engine.verify_step(sess, vtoks, M, samp, vout);
                 }
+                long min0 = 0, maj0 = 0, vcsw0 = 0, ivcsw0 = 0;
+                long min1 = 0, maj1 = 0, vcsw1 = 0, ivcsw1 = 0;
+                read_rusage_stats(min0, maj0, vcsw0, ivcsw0);
                 std::vector<double> times;
                 times.reserve(size_t(bench_vn));
                 StepTiming tm{};
@@ -408,6 +445,8 @@ int main(int argc, char **argv) {
                     const double dt = now_ms() - t0;
                     times.push_back(dt);
                     sum_ms += dt;
+                    tm.qkv_ms += cur_tm.qkv_ms;
+                    tm.o_proj_ms += cur_tm.o_proj_ms;
                     tm.attn_proj_ms += cur_tm.attn_proj_ms;
                     tm.attn_core_ms += cur_tm.attn_core_ms;
                     tm.ffn_gu_ms += cur_tm.ffn_gu_ms;
@@ -419,28 +458,29 @@ int main(int argc, char **argv) {
                         slow_tm = cur_tm;
                     }
                 }
+                read_rusage_stats(min1, maj1, vcsw1, ivcsw1);
                 std::sort(times.begin(), times.end());
                 double mean = sum_ms / bench_vn;
                 double med = percentile_sorted(times, 0.50);
                 double p95 = percentile_sorted(times, 0.95);
                 if (M == 1) m1_med = med;
                 std::printf("  M=%d: mean=%.2f med=%.2f ms (%.3f tok/s, %.2fx) p95=%.2f max=%.2f ms | "
-                            "attn_proj=%.2f attn_core=%.2f ffn_gu=%.2f down_q4k=%.2f down_q6k=%.2f lm_head=%.2f\n",
+                            "qkv=%.2f o_proj=%.2f attn_core=%.2f ffn_gu=%.2f down_q4k=%.2f down_q6k=%.2f lm_head=%.2f | "
+                            "flt=+%ld/+%ld csw=+%ld/+%ld\n",
                             M, mean, med, (M == 1 ? 1000.0 / med : double(M) * 1000.0 / med),
                             m1_med > 0.0 ? med / m1_med : 1.0, p95, slow_ms,
-                            tm.attn_proj_ms / bench_vn, tm.attn_core_ms / bench_vn,
+                            tm.qkv_ms / bench_vn, tm.o_proj_ms / bench_vn, tm.attn_core_ms / bench_vn,
                             tm.ffn_gu_ms / bench_vn, tm.ffn_down_q4k_ms / bench_vn,
-                            tm.ffn_down_q6k_ms / bench_vn, tm.lm_head_ms / bench_vn);
+                            tm.ffn_down_q6k_ms / bench_vn, tm.lm_head_ms / bench_vn,
+                            min1 - min0, maj1 - maj0, vcsw1 - vcsw0, ivcsw1 - ivcsw0);
                 if (M == 1) {
-                    std::printf("    M=1 slowest(%.2f ms): attn_proj=%.2f attn_core=%.2f ffn_gu=%.2f down_q4k=%.2f down_q6k=%.2f lm_head=%.2f\n",
-                                slow_ms, slow_tm.attn_proj_ms, slow_tm.attn_core_ms, slow_tm.ffn_gu_ms,
+                    std::printf("    M=1 slowest(%.2f ms): qkv=%.2f o_proj=%.2f attn_core=%.2f ffn_gu=%.2f down_q4k=%.2f down_q6k=%.2f lm_head=%.2f\n",
+                                slow_ms, slow_tm.qkv_ms, slow_tm.o_proj_ms, slow_tm.attn_core_ms, slow_tm.ffn_gu_ms,
                                 slow_tm.ffn_down_q4k_ms, slow_tm.ffn_down_q6k_ms, slow_tm.lm_head_ms);
                 }
             }
-            read_rusage_stats(min1, maj1, vcsw1, ivcsw1);
-            std::printf("  Sys: freq=%.0f MHz temp=%.1f C rss=%.1f MiB faults=+%ld min/+%ld maj csw=+%ld vol/+%ld invol\n",
-                        read_cpu_freq_mhz(), read_cpu_temp_c(), read_rss_mib(),
-                        min1 - min0, maj1 - maj0, vcsw1 - vcsw0, ivcsw1 - ivcsw0);
+            std::printf("  Sys: freq=%.0f MHz temp=%.1f C rss=%.1f MiB\n",
+                        read_cpu_freq_mhz(), read_cpu_temp_c(), read_rss_mib());
             return 0;
         }
 
@@ -455,14 +495,18 @@ int main(int argc, char **argv) {
             sess.init(model, scfg);
 
             sess.ensure_kv_capacity(bench_kv_l + bench_kv_d, 0);
-            std::vector<float> fk(256), fv(256);
-            for (int i = 0; i < 256; ++i) {
-                fk[size_t(i)] = 0.05f * std::sin(float(i) * 0.13f);
-                fv[size_t(i)] = 0.05f * std::cos(float(i) * 0.17f);
+            // Position-varying synthetic K/V rows (64 distinct patterns) so attention scores vary across history
+            std::vector<std::array<float, 256>> fk_pat(64), fv_pat(64);
+            for (int pat = 0; pat < 64; ++pat) {
+                for (int i = 0; i < 256; ++i) {
+                    fk_pat[size_t(pat)][size_t(i)] = 0.08f * std::sin(float(i) * 0.13f + float(pat) * 0.27f);
+                    fv_pat[size_t(pat)][size_t(i)] = 0.08f * std::cos(float(i) * 0.17f - float(pat) * 0.19f);
+                }
             }
             for (int l = 0; l < 42; ++l) {
                 for (int p = 0; p < bench_kv_l; ++p) {
-                    sess.write_kv(l, p, fk.data(), fv.data());
+                    const size_t pat = size_t((p + l * 7) & 63);
+                    sess.write_kv(l, p, fk_pat[pat].data(), fv_pat[pat].data());
                 }
             }
             sess.set_pos(bench_kv_l);

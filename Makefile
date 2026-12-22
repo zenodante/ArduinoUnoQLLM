@@ -94,5 +94,24 @@ $(BUILD_A53)/libminicpm5.a: $(MINICPM5_LIB_SRCS) $(MINICPM5_HDRS) | $(BUILD_A53)
 	for f in $(MINICPM5_LIB_SRCS); do $(TARGET_CXX) -std=c++17 -O3 -Wall -Wextra -Isrc -pthread $(REF_FLAGS) -c $$f -o $(MINICPM5_STAGE)/obj_a53/$$(basename $$f .cpp).o; done
 	$(ZIG) ar rcs $(MINICPM5_STAGE)/libminicpm5.a $(MINICPM5_STAGE)/obj_a53/*.o && cp $(MINICPM5_STAGE)/libminicpm5.a $@
 
+$(BUILD_HOST)/test_minicpm5: tests/minicpm5/test_minicpm5.cpp $(BUILD_HOST)/libminicpm5.a | $(BUILD_HOST)
+	$(HOST_CXX) $(HOST_CXXFLAGS) $(REF_FLAGS) tests/minicpm5/test_minicpm5.cpp $(BUILD_HOST)/libminicpm5.a -o $@
+
+$(BUILD_HOST)/v4_check: docs/experiments/v4-check.cpp $(BUILD_HOST)/libminicpm5.a | $(BUILD_HOST)
+	$(HOST_CXX) $(HOST_CXXFLAGS) $(REF_FLAGS) docs/experiments/v4-check.cpp $(BUILD_HOST)/libminicpm5.a -o $@
+
+$(BUILD_HOST)/test_minicpm5_c_api: tests/minicpm5/test_c_api.c $(BUILD_HOST)/libminicpm5.a | $(BUILD_HOST)
+	clang -std=c11 -O2 -Wall -Wextra -Isrc tests/minicpm5/test_c_api.c $(BUILD_HOST)/libminicpm5.a -lc++ -pthread -lm -o $@
+
+.PHONY: test-minicpm5
+test-minicpm5: $(BUILD_HOST)/test_minicpm5 $(BUILD_HOST)/v4_check $(BUILD_HOST)/test_minicpm5_c_api
+	@if [ -z "$(MODEL)" ]; then \
+		echo "Built host tests. Run with: make test-minicpm5 MODEL=/path/to/MiniCPM5-2B-Q4_K_M.gguf"; \
+	else \
+		$(BUILD_HOST)/v4_check "$(MODEL)" && \
+		$(BUILD_HOST)/test_minicpm5 "$(MODEL)" && \
+		$(BUILD_HOST)/test_minicpm5_c_api "$(MODEL)"; \
+	fi
+
 clean:
 	rm -rf build

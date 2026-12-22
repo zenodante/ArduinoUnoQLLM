@@ -1,0 +1,88 @@
+=== UNO Q 4-Thread Real-Weight Microbench ===
+MiniCPM5 Q4_K/Q6_K Real-Weight Microbench | threads=4 pin_ok=1 iters=15
+
+=== L0 Gate (6144x2048) (6144x2048 x 4 copies = 27.75 MiB @ 592B, DRAM-cold rotation) ===
+  v5-base (592B+A8K48)       med= 4.222 ms  mean= 4.551 ms  p95= 8.651 ms  BW= 6.89 GB/s  max_diff=0.00e+00
+  Q4-B (v5+A8K2_80B)         med= 4.192 ms  mean= 4.713 ms  p95= 9.445 ms  BW= 6.94 GB/s  max_diff=0.00e+00
+  Q4-A (stream592+A8K48)     med=17.953 ms  mean=16.414 ms  p95=28.077 ms  BW= 1.62 GB/s  max_diff=0.00e+00
+  Q4-AB (stream592+A8K2)     med= 8.675 ms  mean=10.093 ms  p95=16.801 ms  BW= 3.35 GB/s  max_diff=0.00e+00
+  Q4-ABC (stream+A8K2+cmp)   med=10.229 ms  mean=10.183 ms  p95=18.400 ms  BW= 2.84 GB/s  max_diff=0.00e+00
+  Q4-E (f16mn624+A8K2+cmp)   med= 3.932 ms  mean= 3.945 ms  p95= 4.193 ms  BW= 7.80 GB/s  max_diff=0.00e+00
+  Q4-F (2strip8r+A8K2+cmp)   med= 6.596 ms  mean= 6.612 ms  p95= 6.757 ms  BW= 4.41 GB/s  max_diff=0.00e+00
+
+=== L5 Down Q4 (2048x6144) (2048x6144 x 4 copies = 27.75 MiB @ 592B, DRAM-cold rotation) ===
+  v5-base (592B+A8K48)       med= 4.169 ms  mean= 4.166 ms  p95= 4.294 ms  BW= 6.98 GB/s  max_diff=0.00e+00
+  Q4-B (v5+A8K2_80B)         med= 3.890 ms  mean= 3.908 ms  p95= 4.095 ms  BW= 7.48 GB/s  max_diff=0.00e+00
+  Q4-A (stream592+A8K48)     med= 3.942 ms  mean= 4.067 ms  p95= 5.479 ms  BW= 7.38 GB/s  max_diff=0.00e+00
+  Q4-AB (stream592+A8K2)     med= 3.805 ms  mean= 3.807 ms  p95= 3.859 ms  BW= 7.65 GB/s  max_diff=0.00e+00
+  Q4-ABC (stream+A8K2+cmp)   med= 4.133 ms  mean= 4.167 ms  p95= 4.431 ms  BW= 7.04 GB/s  max_diff=0.00e+00
+  Q4-E (f16mn624+A8K2+cmp)   med= 4.000 ms  mean= 4.005 ms  p95= 4.089 ms  BW= 7.67 GB/s  max_diff=0.00e+00
+  Q4-F (2strip8r+A8K2+cmp)   med= 7.371 ms  mean= 7.383 ms  p95= 7.481 ms  BW= 3.95 GB/s  max_diff=0.00e+00
+
+=== L0 Q-proj (2048x2048) (2048x2048 x 8 copies = 18.50 MiB @ 592B, DRAM-cold rotation) ===
+  v5-base (592B+A8K48)       med= 2.728 ms  mean= 2.764 ms  p95= 3.111 ms  BW= 7.11 GB/s  max_diff=0.00e+00
+  Q4-B (v5+A8K2_80B)         med= 2.603 ms  mean= 2.594 ms  p95= 2.664 ms  BW= 7.45 GB/s  max_diff=0.00e+00
+  Q4-A (stream592+A8K48)     med= 2.634 ms  mean= 2.620 ms  p95= 2.774 ms  BW= 7.37 GB/s  max_diff=0.00e+00
+  Q4-AB (stream592+A8K2)     med= 2.610 ms  mean= 2.611 ms  p95= 2.799 ms  BW= 7.43 GB/s  max_diff=0.00e+00
+  Q4-ABC (stream+A8K2+cmp)   med= 2.772 ms  mean= 2.785 ms  p95= 2.979 ms  BW= 7.00 GB/s  max_diff=0.00e+00
+  Q4-E (f16mn624+A8K2+cmp)   med= 2.711 ms  mean= 2.700 ms  p95= 2.762 ms  BW= 7.54 GB/s  max_diff=0.00e+00
+  Q4-F (2strip8r+A8K2+cmp)   med= 5.193 ms  mean= 5.208 ms  p95= 5.339 ms  BW= 3.74 GB/s  max_diff=0.00e+00
+
+=== UNO Q 1-Thread Real-Weight Microbench ===
+MiniCPM5 Q4_K/Q6_K Real-Weight Microbench | threads=1 pin_ok=1 iters=11
+
+=== L0 Gate (6144x2048) (6144x2048 x 4 copies = 27.75 MiB @ 592B, DRAM-cold rotation) ===
+  v5-base (592B+A8K48)       med=18.881 ms  mean=18.410 ms  p95=20.136 ms  BW= 1.54 GB/s  max_diff=0.00e+00
+  Q4-B (v5+A8K2_80B)         med=15.508 ms  mean=15.631 ms  p95=16.572 ms  BW= 1.88 GB/s  max_diff=0.00e+00
+  Q4-A (stream592+A8K48)     med=14.945 ms  mean=15.004 ms  p95=15.781 ms  BW= 1.95 GB/s  max_diff=0.00e+00
+  Q4-AB (stream592+A8K2)     med=15.082 ms  mean=15.091 ms  p95=15.374 ms  BW= 1.93 GB/s  max_diff=0.00e+00
+  Q4-ABC (stream+A8K2+cmp)   med=15.082 ms  mean=15.137 ms  p95=15.545 ms  BW= 1.93 GB/s  max_diff=0.00e+00
+  Q4-E (f16mn624+A8K2+cmp)   med=15.736 ms  mean=15.756 ms  p95=15.863 ms  BW= 1.95 GB/s  max_diff=0.00e+00
+  Q4-F (2strip8r+A8K2+cmp)   med=30.652 ms  mean=30.673 ms  p95=31.049 ms  BW= 0.95 GB/s  max_diff=0.00e+00
+
+=== L5 Down Q4 (2048x6144) (2048x6144 x 4 copies = 27.75 MiB @ 592B, DRAM-cold rotation) ===
+  v5-base (592B+A8K48)       med=15.785 ms  mean=15.954 ms  p95=16.463 ms  BW= 1.84 GB/s  max_diff=0.00e+00
+  Q4-B (v5+A8K2_80B)         med=15.537 ms  mean=15.644 ms  p95=16.273 ms  BW= 1.87 GB/s  max_diff=0.00e+00
+  Q4-A (stream592+A8K48)     med=15.314 ms  mean=15.337 ms  p95=15.983 ms  BW= 1.90 GB/s  max_diff=0.00e+00
+  Q4-AB (stream592+A8K2)     med=15.116 ms  mean=15.435 ms  p95=17.599 ms  BW= 1.93 GB/s  max_diff=0.00e+00
+  Q4-ABC (stream+A8K2+cmp)   med=15.067 ms  mean=15.097 ms  p95=15.589 ms  BW= 1.93 GB/s  max_diff=0.00e+00
+  Q4-E (f16mn624+A8K2+cmp)   med=15.796 ms  mean=15.947 ms  p95=16.485 ms  BW= 1.94 GB/s  max_diff=0.00e+00
+  Q4-F (2strip8r+A8K2+cmp)   med=37.277 ms  mean=36.994 ms  p95=39.034 ms  BW= 0.78 GB/s  max_diff=0.00e+00
+
+=== L0 Q-proj (2048x2048) (2048x2048 x 8 copies = 18.50 MiB @ 592B, DRAM-cold rotation) ===
+  v5-base (592B+A8K48)       med=10.283 ms  mean=10.372 ms  p95=10.892 ms  BW= 1.89 GB/s  max_diff=0.00e+00
+  Q4-B (v5+A8K2_80B)         med=10.313 ms  mean=10.891 ms  p95=13.402 ms  BW= 1.88 GB/s  max_diff=0.00e+00
+  Q4-A (stream592+A8K48)     med= 9.200 ms  mean= 9.357 ms  p95=10.672 ms  BW= 2.11 GB/s  max_diff=0.00e+00
+  Q4-AB (stream592+A8K2)     med=10.070 ms  mean=10.156 ms  p95=10.633 ms  BW= 1.93 GB/s  max_diff=0.00e+00
+  Q4-ABC (stream+A8K2+cmp)   med= 9.935 ms  mean=10.049 ms  p95=10.792 ms  BW= 1.95 GB/s  max_diff=0.00e+00
+  Q4-E (f16mn624+A8K2+cmp)   med=10.414 ms  mean=10.500 ms  p95=11.118 ms  BW= 1.96 GB/s  max_diff=0.00e+00
+  Q4-F (2strip8r+A8K2+cmp)   med=24.759 ms  mean=24.841 ms  p95=25.772 ms  BW= 0.78 GB/s  max_diff=0.00e+00
+=== UNO Q 4-Thread Warmed Real-Weight Microbench (Round 2: Q4-A/B/AB/C + M=2) ===
+MiniCPM5 Q4_K/Q6_K Real-Weight Microbench | threads=4 pin_ok=4 iters=21
+
+=== L0 Gate (6144x2048) (6144x2048 x 4 copies = 27.75 MiB @ 592B, DRAM-cold rotation) ===
+  v5-base (592B+A8K48)       med= 4.367 ms  mean= 4.898 ms  p95= 7.131 ms  BW= 6.66 GB/s  max_diff=0.00e+00
+  Q4-B (v5+A8K2_80B)         med= 8.066 ms  mean=11.668 ms  p95=26.161 ms  BW= 3.61 GB/s  max_diff=0.00e+00
+  Q4-A (stream592+A8K48)     med=12.588 ms  mean=12.692 ms  p95=19.969 ms  BW= 2.31 GB/s  max_diff=0.00e+00
+  Q4-AB (stream592+A8K2)     med= 8.549 ms  mean= 9.524 ms  p95=19.133 ms  BW= 3.40 GB/s  max_diff=0.00e+00
+  Q4-C (stream+A8K2+sched)   med= 3.767 ms  mean= 3.768 ms  p95= 3.798 ms  BW= 7.72 GB/s  max_diff=0.00e+00
+  M=2 v5-base (592B+A8K48)   med= 5.371 ms  mean= 5.426 ms  p95= 5.621 ms  BW= 5.42 GB/s  max_diff=0.00e+00
+  M=2 Q4-AB (stream+A8K2)    med= 5.379 ms  mean= 5.381 ms  p95= 5.437 ms  BW= 5.41 GB/s  max_diff=0.00e+00
+
+=== L5 Down Q4 (2048x6144) (2048x6144 x 4 copies = 27.75 MiB @ 592B, DRAM-cold rotation) ===
+  v5-base (592B+A8K48)       med= 4.216 ms  mean= 4.218 ms  p95= 4.261 ms  BW= 6.90 GB/s  max_diff=0.00e+00
+  Q4-B (v5+A8K2_80B)         med= 3.926 ms  mean= 5.454 ms  p95=16.122 ms  BW= 7.41 GB/s  max_diff=0.00e+00
+  Q4-A (stream592+A8K48)     med= 7.760 ms  mean= 8.595 ms  p95=14.116 ms  BW= 3.75 GB/s  max_diff=0.00e+00
+  Q4-AB (stream592+A8K2)     med= 3.834 ms  mean= 3.860 ms  p95= 4.061 ms  BW= 7.59 GB/s  max_diff=0.00e+00
+  Q4-C (stream+A8K2+sched)   med= 3.742 ms  mean= 3.755 ms  p95= 3.769 ms  BW= 7.78 GB/s  max_diff=0.00e+00
+  M=2 v5-base (592B+A8K48)   med= 5.613 ms  mean= 5.678 ms  p95= 5.940 ms  BW= 5.18 GB/s  max_diff=0.00e+00
+  M=2 Q4-AB (stream+A8K2)    med= 5.400 ms  mean= 5.432 ms  p95= 5.597 ms  BW= 5.39 GB/s  max_diff=0.00e+00
+
+=== L0 Q-proj (2048x2048) (2048x2048 x 8 copies = 18.50 MiB @ 592B, DRAM-cold rotation) ===
+  v5-base (592B+A8K48)       med= 2.711 ms  mean= 2.701 ms  p95= 2.739 ms  BW= 7.16 GB/s  max_diff=0.00e+00
+  Q4-B (v5+A8K2_80B)         med= 2.668 ms  mean= 2.679 ms  p95= 2.716 ms  BW= 7.27 GB/s  max_diff=0.00e+00
+  Q4-A (stream592+A8K48)     med= 2.645 ms  mean= 2.824 ms  p95= 2.723 ms  BW= 7.33 GB/s  max_diff=0.00e+00
+  Q4-AB (stream592+A8K2)     med= 2.674 ms  mean= 2.766 ms  p95= 2.904 ms  BW= 7.25 GB/s  max_diff=0.00e+00
+  Q4-C (stream+A8K2+sched)   med= 2.563 ms  mean= 2.566 ms  p95= 2.644 ms  BW= 7.57 GB/s  max_diff=0.00e+00
+  M=2 v5-base (592B+A8K48)   med= 3.613 ms  mean= 3.936 ms  p95= 6.550 ms  BW= 5.37 GB/s  max_diff=0.00e+00
+  M=2 Q4-AB (stream+A8K2)    med= 3.672 ms  mean= 3.698 ms  p95= 3.815 ms  BW= 5.28 GB/s  max_diff=0.00e+00

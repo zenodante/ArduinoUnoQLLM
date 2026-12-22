@@ -29,7 +29,9 @@ struct SamplingParams {
 
 struct StepTiming {
     double embed_ms = 0.0;
-    double attn_proj_ms = 0.0;
+    double qkv_ms = 0.0;
+    double o_proj_ms = 0.0;
+    double attn_proj_ms = 0.0;  // qkv_ms + o_proj_ms
     double attn_core_ms = 0.0;
     double ffn_gu_ms = 0.0;
     double ffn_down_q4k_ms = 0.0;
@@ -188,9 +190,12 @@ private:
 
     // Reusable M=1..16 scratch buffers (zero hot-path heap allocs; B=16 layer-major prefill)
     static constexpr int kMaxPrefillBatch = 16;
-    std::vector<neon::BlockA8K> a8_h_[kMaxPrefillBatch];     // [64] (2048/32)
-    std::vector<neon::BlockA8K> a8_attn_[kMaxPrefillBatch];  // [64] (2048/32)
-    std::vector<neon::BlockA8K> a8_ffn_[kMaxPrefillBatch];   // [192] (6144/32)
+    std::vector<neon::BlockA8K> a8_h_[kMaxPrefillBatch];       // [64] (2048/32, for Q6_K)
+    std::vector<neon::BlockA8K> a8_attn_[kMaxPrefillBatch];    // [64] (2048/32, fallback)
+    std::vector<neon::BlockA8K> a8_ffn_[kMaxPrefillBatch];     // [192] (6144/32, for Q6_K Down)
+    std::vector<neon::BlockA8K2> a82_h_[kMaxPrefillBatch];     // [32] (2048/64, for Q4_K)
+    std::vector<neon::BlockA8K2> a82_attn_[kMaxPrefillBatch];  // [32] (2048/64, for Q4_K O-proj)
+    std::vector<neon::BlockA8K2> a82_ffn_[kMaxPrefillBatch];   // [96] (6144/64, for Q4_K Down)
 
     std::vector<float> bx_[kMaxPrefillBatch];     // [2048]
     std::vector<float> bh_[kMaxPrefillBatch];     // [2048]
@@ -226,12 +231,12 @@ private:
 
     void matvec_weight_single(const TensorView &W,
                               const neon::PackedQ4K4 *pq4, const neon::PackedQ6K8 *pq6, const neon::PackedQ6K6 *pq6c,
-                              const float *x_f32, const neon::BlockA8K *x_a8,
+                              const float *x_f32, const neon::BlockA8K *x_a8, const neon::BlockA8K2 *x_a82,
                               float *y, bool is_down);
     void matvec_weight_batch(const TensorView &W,
                              const neon::PackedQ4K4 *pq4, const neon::PackedQ6K8 *pq6, const neon::PackedQ6K6 *pq6c,
-                             int M, const neon::BlockA8K *const xs[4], float *const ys[4],
-                             bool is_down);
+                             int M, const neon::BlockA8K *const xs_a8[4], const neon::BlockA8K2 *const xs_a82[4],
+                             float *const ys[4], bool is_down);
 };
 
 }  // namespace minicpm5

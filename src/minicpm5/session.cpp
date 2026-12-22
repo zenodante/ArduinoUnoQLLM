@@ -8,6 +8,10 @@
 #include <stdexcept>
 #include <unistd.h>
 
+#if defined(__aarch64__)
+#include <arm_neon.h>
+#endif
+
 #include "kernels/scalar/minicpm5_quant.hpp"
 
 namespace minicpm5 {
@@ -16,8 +20,9 @@ namespace {
 
 constexpr int kKvRowElems = 256;    // 2 KV heads x 128 head_dim
 constexpr int kKvRowBlocks = 8;     // 256 / 32
-constexpr char kCacheMagic[8] = {'C', 'P', 'M', '5', 'K', 'V', '0', '1'};
-constexpr uint32_t kCacheVersion = 1;
+constexpr char kCacheMagicLegacy[8] = {'C', 'P', 'M', '5', 'K', 'V', '0', '1'};
+constexpr char kCacheMagic[8] = {'C', 'P', 'M', '5', 'K', 'V', '0', '2'};
+constexpr uint32_t kCacheVersion = 2;
 constexpr uint32_t kFlagQ8 = 1u << 0;
 constexpr uint32_t kFlagFp32 = 1u << 1;
 constexpr uint32_t kFlagHasLast = 1u << 2;
@@ -30,7 +35,12 @@ struct CacheHeader {
     int32_t pos;
     int32_t last_greedy_id;
     uint64_t payload_hash;
-    uint64_t reserved[3];
+    uint32_t backend_id;      // 1=ScalarFP32, 2=NeonFP32, 3=NeonA8
+    uint32_t math_version;    // kComputeMathVersion (attention exp / quant / reduction semantics)
+    uint32_t kv_policy;       // uint32_t(KvPrecision)
+    int32_t kv_q8_threshold;  // Auto threshold in tokens
+    int32_t promoted_at_pos;  // -1 if never promoted; exact pos where Auto promoted FP16->Q8
+    uint32_t reserved0;
 };
 static_assert(sizeof(CacheHeader) == 64, "CacheHeader must be 64 bytes");
 
@@ -259,6 +269,8 @@ void Session::reset() {
     promoted_to_q8_ = false;
     promoted_at_pos_ = -1;
     promote_ms_ = 0.0;
+    compute_backend_id_ = 0;
+    compute_math_version_ = kComputeMathVersion;
 }
 
 const char *Session::kv_mode_str() const {
@@ -344,10 +356,23 @@ void Session::write_kv(int layer, int abs_pos, const float *k_in, const float *v
     } else {
         uint16_t *kd = L.k16.data() + off;
         uint16_t *vd = L.v16.data() + off;
+#if defined(__aarch64__)
+        for (int d = 0; d < kKvRowElems; d += 16) {
+            vst1_u16(kd + d + 0, vreinterpret_u16_f16(vcvt_f16_f32(vld1q_f32(k_in + d + 0))));
+            vst1_u16(kd + d + 4, vreinterpret_u16_f16(vcvt_f16_f32(vld1q_f32(k_in + d + 4))));
+            vst1_u16(kd + d + 8, vreinterpret_u16_f16(vcvt_f16_f32(vld1q_f32(k_in + d + 8))));
+            vst1_u16(kd + d + 12, vreinterpret_u16_f16(vcvt_f16_f32(vld1q_f32(k_in + d + 12))));
+            vst1_u16(vd + d + 0, vreinterpret_u16_f16(vcvt_f16_f32(vld1q_f32(v_in + d + 0))));
+            vst1_u16(vd + d + 4, vreinterpret_u16_f16(vcvt_f16_f32(vld1q_f32(v_in + d + 4))));
+            vst1_u16(vd + d + 8, vreinterpret_u16_f16(vcvt_f16_f32(vld1q_f32(v_in + d + 8))));
+            vst1_u16(vd + d + 12, vreinterpret_u16_f16(vcvt_f16_f32(vld1q_f32(v_in + d + 12))));
+        }
+#else
         for (int d = 0; d < kKvRowElems; ++d) {
             kd[d] = scalar::f32_to_fp16(k_in[d]);
             vd[d] = scalar::f32_to_fp16(v_in[d]);
         }
+#endif
     }
 }
 
@@ -443,6 +468,12 @@ KvCacheSaveResult Session::save_kv_cache(const ModelView &model,
     hdr.model_hash = model.fingerprint();
     hdr.pos = pos_;
     hdr.last_greedy_id = save_last ? greedy_id : -1;
+    hdr.backend_id = compute_backend_id_;
+    hdr.math_version = compute_math_version_;
+    hdr.kv_policy = uint32_t(cfg_.kv_precision);
+    hdr.kv_q8_threshold = cfg_.kv_q8_threshold;
+    hdr.promoted_at_pos = promoted_at_pos_;
+    hdr.reserved0 = 0;
 
     std::string tmp_path = path + ".tmp." + std::to_string(long(getpid()));
     FILE *f = std::fopen(tmp_path.c_str(), "wb");
@@ -507,11 +538,23 @@ KvCacheLoadResult Session::load_kv_cache(const ModelView &model,
     if (std::fread(&hdr, 1, sizeof(hdr), f) != sizeof(hdr)) {
         std::fclose(f); res.reason = "truncated_header"; return res;
     }
+    if (std::memcmp(hdr.magic, kCacheMagicLegacy, 8) == 0) {
+        std::fclose(f); res.reason = "legacy_kv_version"; return res;
+    }
     if (std::memcmp(hdr.magic, kCacheMagic, 8) != 0 || hdr.version != kCacheVersion) {
         std::fclose(f); res.reason = "bad_magic"; return res;
     }
     if (hdr.model_hash != model.fingerprint()) {
         std::fclose(f); res.reason = "model_mismatch"; return res;
+    }
+    if (hdr.math_version != kComputeMathVersion) {
+        std::fclose(f); res.reason = "math_version_mismatch"; return res;
+    }
+    if (compute_backend_id_ != 0 && hdr.backend_id != 0 && hdr.backend_id != compute_backend_id_) {
+        std::fclose(f); res.reason = "backend_mismatch"; return res;
+    }
+    if (hdr.kv_policy != uint32_t(cfg_.kv_precision)) {
+        std::fclose(f); res.reason = "kv_policy_mismatch"; return res;
     }
     if (hdr.pos <= 0) {
         std::fclose(f); res.reason = "corrupt_header"; return res;
@@ -520,6 +563,18 @@ KvCacheLoadResult Session::load_kv_cache(const ModelView &model,
     const bool file_fp32 = (hdr.flags & kFlagFp32) != 0;
     const bool file_q8 = (!file_fp32 && (hdr.flags & kFlagQ8) != 0);
     const bool file_has_last = (hdr.flags & kFlagHasLast) != 0;
+    if (cfg_.kv_precision == KvPrecision::Auto) {
+        if (hdr.kv_q8_threshold != cfg_.kv_q8_threshold) {
+            std::fclose(f); res.reason = "auto_threshold_mismatch"; return res;
+        }
+        if (file_q8 && cfg_.kv_q8_threshold > 0 &&
+            (hdr.promoted_at_pos < 0 || hdr.promoted_at_pos > cfg_.kv_q8_threshold)) {
+            std::fclose(f); res.reason = "auto_promotion_mismatch"; return res;
+        }
+        if (!file_q8 && hdr.promoted_at_pos >= 0) {
+            std::fclose(f); res.reason = "auto_promotion_mismatch"; return res;
+        }
+    }
     res.cached_tokens = hdr.pos;
     res.mode = file_fp32 ? "fp32" : (file_q8 ? "q8" : "fp16");
 
@@ -670,6 +725,15 @@ KvCacheLoadResult Session::load_kv_cache(const ModelView &model,
     tokens_.assign(saved_tokens.begin(), saved_tokens.begin() + restore_len);
     last_greedy_id_ = exact_hit ? hdr.last_greedy_id : -1;
     has_last_state_ = exact_hit;
+    compute_backend_id_ = hdr.backend_id;
+    compute_math_version_ = hdr.math_version;
+    if (cfg_.kv_precision == KvPrecision::Auto && file_q8) {
+        promoted_at_pos_ = hdr.promoted_at_pos;
+        promoted_to_q8_ = (promoted_at_pos_ >= 0);
+    } else {
+        promoted_at_pos_ = -1;
+        promoted_to_q8_ = false;
+    }
 
     res.hit = true;
     res.exact_hit = exact_hit;

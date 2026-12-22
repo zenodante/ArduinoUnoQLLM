@@ -10,6 +10,10 @@
 
 namespace minicpm5 {
 
+// Compute/math compatibility version for serialized KV caches (independent of packed weight layout magics).
+// Bump whenever attention exp, activation quant, or reduction semantics change in a way that can alter KV/logits.
+constexpr uint32_t kComputeMathVersion = 2;  // v5/v6: NEON-A8 bias-cancelled sum_x + 4-wide neon_exp_f32
+
 enum class KvPrecision {
     Auto,  // FP16 up to kv_q8_threshold, then seamlessly promotes all 42 layers to Q8_0
     FP16,
@@ -98,6 +102,12 @@ public:
     int promoted_at_pos() const { return promoted_at_pos_; }
     double promote_ms() const { return promote_ms_; }
     const char *kv_mode_str() const;
+    uint32_t compute_backend_id() const { return compute_backend_id_; }
+    uint32_t compute_math_version() const { return compute_math_version_; }
+    void set_compute_signature(uint32_t backend_id, uint32_t math_ver) {
+        compute_backend_id_ = backend_id;
+        compute_math_version_ = math_ver;
+    }
 
     bool will_promote_for(int needed_len) const {
         return cfg_.kv_precision == KvPrecision::Auto && !is_q8_ && needed_len > kv_cap_;
@@ -160,6 +170,8 @@ public:
     std::vector<float> ffn_up;       // [6144]
     std::vector<float> ffn_out;      // [2048]
     std::vector<float> logits;       // [130560]
+    // Reusable long-context attention tile workspace (avoids 42x 1.03 MiB per-layer allocs at 32K)
+    mutable std::vector<uint8_t> attn_tile_scratch;
 
 private:
     struct KvLayer {
@@ -181,6 +193,8 @@ private:
     bool promoted_to_q8_ = false;
     int promoted_at_pos_ = -1;
     double promote_ms_ = 0.0;
+    uint32_t compute_backend_id_ = 0;  // 0=unset, 1=ScalarFP32, 2=NeonFP32, 3=NeonA8
+    uint32_t compute_math_version_ = kComputeMathVersion;
     int rope_table_len_ = 0;
     std::vector<int32_t> tokens_;
     int32_t last_greedy_id_ = -1;

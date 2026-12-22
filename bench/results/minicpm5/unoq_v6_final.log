@@ -1,0 +1,165 @@
+=== 1a. V6 Final --bench-verify 128,20 (default, no --pin) ===
+[init] model_open=319.7 ms pack=0.6 ms warm=283.0 ms rss=1520.9 MiB
+BENCH_VERIFY P=128 iters=20 threads=4 pin=0(ok=0) chunk=16 q6c=0/0 kv=auto:fp16 prefill=16504.3 ms (7.76 tok/s)
+  M=1: mean=203.63 med=197.47 ms (5.064 tok/s, 1.00x) p95=214.32 max=300.79 ms | qkv=18.80 o_proj=14.49 attn_core=7.23 ffn_gu=77.91 down_q4k=19.67 down_q6k=33.00 lm_head=32.02 | flt=+0/+0 csw=+141/+296
+    M=1 slowest(300.79 ms): qkv=33.18 o_proj=25.48 attn_core=16.72 ffn_gu=106.31 down_q4k=26.88 down_q6k=46.57 lm_head=45.14
+  M=2: mean=314.88 med=304.05 ms (6.578 tok/s, 1.54x) p95=407.55 max=419.12 ms | qkv=28.11 o_proj=21.20 attn_core=13.06 ffn_gu=114.93 down_q4k=30.70 down_q6k=58.27 lm_head=47.64 | flt=+0/+0 csw=+242/+784
+  M=3: mean=458.62 med=441.34 ms (6.797 tok/s, 2.23x) p95=559.84 max=562.69 ms | qkv=43.85 o_proj=33.32 attn_core=19.80 ffn_gu=172.31 down_q4k=54.75 down_q6k=72.02 lm_head=61.12 | flt=+0/+0 csw=+314/+876
+  M=4: mean=581.93 med=560.73 ms (7.134 tok/s, 2.84x) p95=673.98 max=684.84 ms | qkv=57.45 o_proj=42.41 attn_core=25.33 ffn_gu=217.07 down_q4k=65.30 down_q6k=93.76 lm_head=78.60 | flt=+0/+0 csw=+355/+1066
+  Sys: freq=2016 MHz temp=62.6 C rss=1615.6 MiB
+=== 1b. V6 Final --bench-verify 128,20 (--pin, apples-to-apples vs v5) ===
+[init] model_open=285.4 ms pack=0.6 ms warm=282.2 ms rss=1520.9 MiB
+BENCH_VERIFY P=128 iters=20 threads=4 pin=1(ok=4) chunk=16 q6c=0/0 kv=auto:fp16 prefill=16330.4 ms (7.84 tok/s)
+  M=1: mean=211.14 med=197.03 ms (5.075 tok/s, 1.00x) p95=334.42 max=340.06 ms | qkv=20.79 o_proj=14.59 attn_core=8.45 ffn_gu=78.83 down_q4k=21.13 down_q6k=35.34 lm_head=31.49 | flt=+0/+0 csw=+198/+472
+    M=1 slowest(340.06 ms): qkv=47.80 o_proj=24.65 attn_core=22.66 ffn_gu=106.91 down_q4k=42.55 down_q6k=63.72 lm_head=31.10
+  M=2: mean=316.57 med=300.89 ms (6.647 tok/s, 1.53x) p95=369.14 max=434.93 ms | qkv=28.83 o_proj=21.04 attn_core=13.69 ffn_gu=115.52 down_q4k=30.36 down_q6k=58.44 lm_head=47.82 | flt=+0/+0 csw=+183/+723
+  M=3: mean=460.68 med=439.60 ms (6.824 tok/s, 2.23x) p95=585.81 max=586.18 ms | qkv=45.12 o_proj=33.32 attn_core=20.61 ffn_gu=172.23 down_q4k=54.65 down_q6k=72.65 lm_head=60.79 | flt=+0/+0 csw=+292/+986
+  M=4: mean=586.19 med=557.25 ms (7.178 tok/s, 2.83x) p95=706.22 max=709.30 ms | qkv=58.09 o_proj=42.60 attn_core=26.45 ffn_gu=218.22 down_q4k=66.43 down_q6k=94.39 lm_head=78.22 | flt=+0/+0 csw=+370/+1055
+  Sys: freq=2016 MHz temp=66.0 C rss=1615.6 MiB
+=== 2a. V6 Final Continuous 128-step --bench-fixed 128,128 (default, no --pin, with --trace-steps) ===
+[init] model_open=287.6 ms pack=0.9 ms warm=282.0 ms rss=1520.9 MiB
+BENCH_FIXED P=128 D=128 threads=4 pin=0(ok=0) kv=auto:fp16
+  TTFT: 16210.2 ms (prefill 7.90 tok/s)
+  Decode M=1: 208.87 ms/tok (4.788 tok/s)
+  Breakdown/tok (ms): embed=0.02 qkv=19.32 o_proj=14.73 attn_core=10.60 ffn_gu=78.45 down_q4k=19.84 down_q6k=33.13 lm_head=31.55
+  Verify M=2: 340.27 ms/call (1.63x of M=1, 170.13 ms/tok if all accepted)
+  Verify M=3: 456.01 ms/call (2.18x of M=1, 152.00 ms/tok if all accepted)
+  Verify M=4: 606.45 ms/call (2.90x of M=1, 151.61 ms/tok if all accepted)
+  Memory: kv=84.00 MiB rss=1618.0 MiB temp=70.7 C
+=== 2b. V6 Final Continuous 128-step --bench-fixed 128,128 (--pin) ===
+[init] model_open=284.1 ms pack=0.6 ms warm=283.5 ms rss=1520.9 MiB
+BENCH_FIXED P=128 D=128 threads=4 pin=1(ok=4) kv=auto:fp16
+  TTFT: 16464.5 ms (prefill 7.77 tok/s)
+  Decode M=1: 210.23 ms/tok (4.757 tok/s)
+  Breakdown/tok (ms): embed=0.02 qkv=19.63 o_proj=14.40 attn_core=10.80 ffn_gu=78.11 down_q4k=19.98 down_q6k=34.42 lm_head=32.36
+  Verify M=2: 344.41 ms/call (1.64x of M=1, 172.20 ms/tok if all accepted)
+  Verify M=3: 456.44 ms/call (2.17x of M=1, 152.15 ms/tok if all accepted)
+  Verify M=4: 626.49 ms/call (2.98x of M=1, 156.62 ms/tok if all accepted)
+  Memory: kv=84.00 MiB rss=1618.0 MiB temp=72.6 C
+=== 3a. 4 Ordinary Prompts (default, no --pin) ===
+--- ZH ---
+[init] model_open=286.0 ms pack=0.6 ms warm=283.8 ms rss=1520.9 MiB
+Arduino UNO Q 是一款基于 Arduino UNO 开发板的改进版本，具有以下特点：
+
+1. **高性能**：相比于原版 UNO，UNO Q 具有更高的性能和更稳定的运行。
+2. **改进的接口**：提供了更稳定的 USB 接口和更好的 I/O
+[stats] prompt=28 (restored=0) gen=64 tok (128 chars) | TTFT=3595.0 ms | decode=4.990 tok/s (10.1 chars/s) | kv=auto:fp16 (84.00 MiB) | rss=1616.1 MiB | temp=74.8 C
+--- EN ---
+[init] model_open=287.1 ms pack=0.6 ms warm=283.8 ms rss=1520.9 MiB
+Here are three short bullet points explaining the value of edge AI on low-power ARM boards:
+
+*   **Reduced Power Consumption:** Running AI models directly on ARM processors allows for significant energy savings compared to cloud-based solutions, making devices like wearables and IoT sensors more sustainable.
+*   **Lower Latency:** By
+[stats] prompt=30 (restored=0) gen=64 tok (335 chars) | TTFT=3754.5 ms | decode=4.927 tok/s (26.2 chars/s) | kv=auto:fp16 (84.00 MiB) | rss=1616.3 MiB | temp=77.7 C
+--- CODE ---
+[init] model_open=284.2 ms pack=0.7 ms warm=280.6 ms rss=1520.9 MiB
+```c
+#include <stdint.h>
+
+static const uint32_t crc_table[256] = {
+    0x00000000, 0x77073096, 0xEE0E6124, 0x990651B2,
+    0x01FF840F, 0
+[stats] prompt=23 (restored=0) gen=64 tok (136 chars) | TTFT=2984.0 ms | decode=4.941 tok/s (10.7 chars/s) | kv=auto:fp16 (84.00 MiB) | rss=1615.5 MiB | temp=77.4 C
+--- JSON ---
+[init] model_open=284.6 ms pack=0.6 ms warm=280.2 ms rss=1520.9 MiB
+```json
+{"id": "temp_sensor_001", "unit": "C", "min_c": -10, "max_c": 45, "status": "active"}
+```
+[stats] prompt=37 (restored=0) gen=40 tok (97 chars) | TTFT=4800.5 ms | decode=4.875 tok/s (12.1 chars/s) | kv=auto:fp16 (84.00 MiB) | rss=1615.4 MiB | temp=77.0 C
+=== 3b. 4 Ordinary Prompts (--pin, apples-to-apples vs v5) ===
+--- ZH (pin) ---
+[init] model_open=284.5 ms pack=0.6 ms warm=286.1 ms rss=1520.9 MiB
+Arduino UNO Q 是一款基于 Arduino UNO 开发板的改进版本，具有以下特点：
+
+1. **高性能**：相比于原版 UNO，UNO Q 具有更高的性能和更稳定的运行。
+2. **改进的接口**：提供了更稳定的 USB 接口和更好的 I/O
+[stats] prompt=28 (restored=0) gen=64 tok (128 chars) | TTFT=3554.8 ms | decode=4.905 tok/s (10.0 chars/s) | kv=auto:fp16 (84.00 MiB) | rss=1616.1 MiB | temp=75.2 C
+--- EN (pin) ---
+[init] model_open=286.6 ms pack=0.7 ms warm=283.4 ms rss=1520.9 MiB
+Here are three short bullet points explaining the value of edge AI on low-power ARM boards:
+
+*   **Reduced Power Consumption:** Running AI models directly on ARM processors allows for significant energy savings compared to cloud-based solutions, making devices like wearables and IoT sensors more sustainable.
+*   **Lower Latency:** By
+[stats] prompt=30 (restored=0) gen=64 tok (335 chars) | TTFT=3778.8 ms | decode=4.881 tok/s (26.0 chars/s) | kv=auto:fp16 (84.00 MiB) | rss=1616.3 MiB | temp=78.9 C
+--- CODE (pin) ---
+[init] model_open=285.4 ms pack=0.6 ms warm=284.0 ms rss=1520.9 MiB
+```c
+#include <stdint.h>
+
+static const uint32_t crc_table[256] = {
+    0x00000000, 0x77073096, 0xEE0E6124, 0x990651B2,
+    0x01FF840F, 0
+[stats] prompt=23 (restored=0) gen=64 tok (136 chars) | TTFT=3030.3 ms | decode=4.927 tok/s (10.6 chars/s) | kv=auto:fp16 (84.00 MiB) | rss=1615.5 MiB | temp=78.9 C
+--- JSON (pin) ---
+[init] model_open=286.8 ms pack=0.8 ms warm=283.5 ms rss=1520.9 MiB
+```json
+{"id": "temp_sensor_001", "unit": "C", "min_c": -10, "max_c": 45, "status": "active"}
+```
+[stats] prompt=37 (restored=0) gen=40 tok (97 chars) | TTFT=4850.0 ms | decode=4.823 tok/s (12.0 chars/s) | kv=auto:fp16 (84.00 MiB) | rss=1615.4 MiB | temp=79.2 C
+=== 4. Spec-lookup 0 vs 2 vs 3 (repetitive, no --pin) ===
+[init] model_open=285.4 ms pack=0.6 ms warm=287.3 ms rss=1520.9 MiB
+Arduino UNO Q Cortex-A53 MiniCPM5-2B NEON engine.
+Arduino UNO Q Cortex-A53 MiniCPM5-2B NEON engine.
+Arduino UNO Q Cortex-A
+[stats] prompt=40 (restored=0) gen=48 tok (122 chars) | TTFT=5004.2 ms | decode=4.938 tok/s (12.8 chars/s) | kv=auto:fp16 (84.00 MiB) | rss=1614.5 MiB | temp=79.6 C
+[init] model_open=285.5 ms pack=0.7 ms warm=284.1 ms rss=1520.9 MiB
+Arduino UNO Q Cortex-A53 MiniCPM5-2B NEON engine.
+Arduino UNO Q Cortex-A53 MiniCPM5-2B NEON engine.
+Arduino UNO Q Cortex-A
+[stats] prompt=40 (restored=0) gen=48 tok (122 chars) | TTFT=5132.7 ms | decode=6.312 tok/s (16.4 chars/s) | kv=auto:fp16 (84.00 MiB) | rss=1614.5 MiB | temp=76.1 C | spec=26/26 (100.0%)
+[init] model_open=286.9 ms pack=0.7 ms warm=281.8 ms rss=1520.9 MiB
+Arduino UNO Q Cortex-A53 MiniCPM5-2B NEON engine.
+Arduino UNO Q Cortex-A53 MiniCPM5-2B NEON engine.
+Arduino UNO Q Cortex-A
+[stats] prompt=40 (restored=0) gen=48 tok (122 chars) | TTFT=5072.6 ms | decode=6.488 tok/s (16.8 chars/s) | kv=auto:fp16 (84.00 MiB) | rss=1614.5 MiB | temp=76.7 C | spec=29/30 (96.7%)
+=== 5. Flash KV Cache CPM5KV02 Roundtrip (Cold -> Exact Hit -> Partial Prefix Hit) ===
+--- Cold ---
+[init] model_open=285.7 ms pack=0.6 ms warm=290.5 ms rss=1520.9 MiB
+[kv-load] MISS (not_found)
+[kv-save] saved=62 tok (2.54 MiB) in 6.3 ms mode=fp16
+The board's limited memory and CPU power must be respected to keep the model efficient and responsive.
+[stats] prompt=62 (restored=0) gen=19 tok (102 chars) | TTFT=7766.6 ms | decode=4.658 tok/s (26.4 chars/s) | kv=auto:fp16 (84.00 MiB) | rss=1616.0 MiB | temp=77.4 C
+--- Exact Hit ---
+[init] model_open=282.3 ms pack=0.6 ms warm=282.2 ms rss=1520.9 MiB
+[kv-load] HIT restored=62/62 exact=1 mode=fp16 load=5.4 ms
+The board's limited memory and CPU power must be respected to keep the model efficient and responsive.
+[stats] prompt=62 (restored=62) gen=19 tok (102 chars) | TTFT=5.4 ms | decode=4.564 tok/s (25.9 chars/s) | kv=auto:fp16 (84.00 MiB) | rss=1614.0 MiB | temp=78.3 C
+--- Partial Prefix Hit ---
+[init] model_open=283.0 ms pack=0.6 ms warm=283.1 ms rss=1520.9 MiB
+[kv-load] HIT restored=37/59 exact=0 mode=fp16 load=4.5 ms
+[kv-save] saved=59 tok (2.42 MiB) in 7.6 ms mode=fp16
+The Arduino UNO Q has 1 MB of RAM.
+[stats] prompt=59 (restored=37) gen=12 tok (34 chars) | TTFT=2876.5 ms | decode=4.470 tok/s (13.8 chars/s) | kv=auto:fp16 (84.00 MiB) | rss=1614.3 MiB | temp=76.4 C
+=== 6. Long-Context 4K & 32K (Position-Varying KV, no --pin) ===
+[init] model_open=285.3 ms pack=0.6 ms warm=282.9 ms rss=1520.9 MiB
+BENCH_KV L=4096 D=4 kv=fp16 kv_mib=168.82 promote_ms=0.0 decode=2.705 tok/s (369.6 ms/tok, attn_core=175.17 ms/tok) rss=1699.2 MiB
+  KV_VERIFY M=2: 824.5 ms/call (attn_core=516.77 ms/call, 2.23x of M=1, 2.426 tok/s max)
+  KV_VERIFY M=4: 1634.2 ms/call (attn_core=1055.72 ms/call, 4.42x of M=1, 2.448 tok/s max)
+[init] model_open=285.1 ms pack=0.6 ms warm=283.2 ms rss=1520.9 MiB
+BENCH_KV L=4096 D=4 kv=q8 kv_mib=94.96 promote_ms=0.0 decode=2.454 tok/s (407.6 ms/tok, attn_core=192.58 ms/tok) rss=1625.7 MiB
+  KV_VERIFY M=2: 651.2 ms/call (attn_core=357.25 ms/call, 1.60x of M=1, 3.071 tok/s max)
+  KV_VERIFY M=4: 1305.5 ms/call (attn_core=744.30 ms/call, 3.20x of M=1, 3.064 tok/s max)
+[init] model_open=283.4 ms pack=0.6 ms warm=282.6 ms rss=1520.9 MiB
+BENCH_KV L=32768 D=4 kv=q8 kv_mib=756.46 promote_ms=0.0 decode=0.601 tok/s (1664.6 ms/tok, attn_core=1454.35 ms/tok) rss=2288.4 MiB
+  KV_VERIFY M=2: 3361.7 ms/call (attn_core=2962.33 ms/call, 2.02x of M=1, 0.595 tok/s max)
+  KV_VERIFY M=4: 6719.7 ms/call (attn_core=6046.75 ms/call, 4.04x of M=1, 0.595 tok/s max)
+=== 7. Top-10 Slowest Steps from /tmp/v6_final_steps.csv ===
+step,pos,token_id,total_ms,embed_ms,qkv_ms,o_proj_ms,attn_core_ms,ffn_gu_ms,down_q4k_ms,down_q6k_ms,lm_head_ms,min_flt,maj_flt,vcsw,ivcsw,freq_mhz,temp_c
+101,229,242,328.185,0.007,40.191,32.450,30.109,113.508,36.005,44.167,31.220,0,0,145,138,2016,70.7
+116,244,350,320.726,0.007,35.589,31.623,28.468,114.074,31.470,46.496,32.452,0,0,132,72,2016,71.1
+70,198,7429,318.423,0.007,36.329,30.206,24.788,114.544,31.303,49.138,31.586,0,0,136,104,2016,70.7
+39,167,350,312.495,0.013,37.333,25.926,20.213,114.115,37.379,45.304,31.691,0,0,133,86,2016,69.2
+8,136,37923,306.915,0.007,36.910,26.785,20.205,108.777,33.308,48.850,31.528,0,0,129,103,2016,68.2
+55,183,12281,301.909,0.025,35.078,26.975,23.456,111.458,28.137,45.291,30.953,1,0,108,82,2016,71.1
+86,214,1312,301.481,0.007,36.181,26.585,23.270,105.238,30.576,47.871,31.185,0,0,120,75,2016,71.7
+23,151,55,271.269,0.012,25.672,21.205,13.784,96.780,22.072,46.041,45.147,0,0,68,52,2016,67.6
+6,134,242,231.819,0.007,24.328,17.635,10.723,86.960,20.348,40.161,31.141,0,0,37,12,2016,69.2
+24,152,16913,227.955,0.008,24.644,16.944,10.910,84.768,19.078,40.111,30.968,0,0,32,52,2016,70.1
+=== Top-5 Embed Steps from /tmp/v6_final_steps.csv ===
+82,210,653,201.532,0.090,17.935,13.842,10.759,75.878,19.274,32.069,31.067,2,0,0,11,2016,71.7
+119,247,7838,203.835,0.081,18.196,14.014,12.369,76.694,18.831,31.733,31.392,1,0,0,8,2016,72.9
+111,239,7076,202.536,0.068,18.221,14.028,11.992,74.978,19.234,32.296,31.196,1,0,0,10,2016,73.3
+94,222,8657,201.843,0.067,18.373,13.794,11.417,76.048,18.883,31.762,30.971,1,0,0,5,2016,72.6
+124,252,31059,203.560,0.064,17.968,13.673,12.431,75.535,19.478,32.667,31.212,1,0,0,6,2016,72.6
+=== Step Distribution Summary ===
+n=128 mean=208.16 med=200.96 p90=207.27 p95=271.27 max=328.19 fast(<=205ms)=113 slow(>240ms)=8
