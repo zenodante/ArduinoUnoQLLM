@@ -1,0 +1,6 @@
+[meta] model_fp=96786603f1738444 load_ms=555.35 pack_ms=0.14 threads=4 pin=0 base(B=16,M=8,gu=1,dn=1) cand[K512](B=16,M=8,gu=1,dn=1) abba=2 K_tile=1536 kv=fp16 prune=1 profile=1 check_logits=0 prompt_kind=mixed ids_hash=e93cddcc5acbb671
+[sys start] freq_khz=2016000 temp=cpuss0-thermal=57200 rss=52624 kB mem_avail=3347188 kB swap_free=1747488 kB majflt=0 minflt=11086
+[summary P=168 tag=K1536 B=16 M=8] n=4 p50=10912.04 ms (15.40 tok/s) p95=11091.89 ms min=10842.55 max=11115.06 top1_diff=0 | p50_ffn=7828.90(gu=5260.51 dn=2568.40) pct: ffn=71.8% conv=15.1% proj=7.7% gqa=1.3% head=0.3% other=3.8%
+[summary P=168 tag=K512 B=16 M=8] n=4 p50=10747.84 ms (15.63 tok/s) p95=10792.80 ms min=10698.11 max=10800.24 top1_diff=0 | p50_ffn=7681.08(gu=5268.33 dn=2412.75) pct: ffn=71.5% conv=15.2% proj=7.8% gqa=1.4% head=0.3% other=3.9%
+[delta P=168 K512 vs K1536] total=-1.50% (10912.04 -> 10747.84 ms, 15.40 -> 15.63 tok/s) ffn=-1.89% gu=+0.15% dn=-6.06%
+[sys end] freq_khz=2016000 temp=cpuss0-thermal=69200 rss=1140084 kB mem_avail=3348976 kB swap_free=1747488 kB majflt=0 minflt=32336

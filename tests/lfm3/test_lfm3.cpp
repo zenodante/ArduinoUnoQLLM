@@ -668,6 +668,178 @@ int main(int argc, char **argv) try {
         std::cout << "[PASS] 6j. P0.4 LFM3KV02 policy/threshold, snapshot RNG/policy, verify & Down guards\n";
     }
 
+    // 6k. Prefill P1-P4 exact parity across all edge lengths (N=1..39) vs B=8,M=2 baseline
+    {
+        std::string corpus;
+        for (int i = 0; i < 40; ++i) {
+            corpus += "请分析边缘设备嵌入式AI与LFM3混合架构的优化。 Sensor " + std::to_string(i) + " OK.\n";
+        }
+        auto all_ids = tok.encode(corpus, false);
+        CHECK(all_ids.size() >= 300, "prefill corpus too short");
+
+        EngineOptions base_o = eng_neon.options();
+        base_o.chunk_size = 8;
+        base_o.prefill_tile = 2;
+        base_o.prefill_asm = false;
+        base_o.prefill_a8x4 = false;
+        base_o.prefill_conv_shared = false;
+        base_o.prefill_attn_shared = false;
+        base_o.prefill_down_sub_ktile = 0;
+        base_o.prefill_gqa_dual = false;
+        base_o.keep_full_logits = true;
+
+        EngineOptions opt_o = base_o;
+        opt_o.chunk_size = 16;
+        opt_o.prefill_tile = 8;
+        opt_o.prefill_asm = true;
+        opt_o.prefill_a8x4 = true;
+        opt_o.prefill_conv_shared = true;
+        opt_o.prefill_attn_shared = true;
+        opt_o.prefill_down_sub_ktile = 768;
+        opt_o.prefill_gqa_dual = true;
+
+        SessionConfig sc; sc.max_context = 512; sc.kv_precision = KvPrecision::FP16;
+        Session s_base, s_opt;
+        s_base.init(mv, sc);
+        s_opt.init(mv, sc);
+        SamplingParams sp; sp.greedy = true;
+
+        const int edge_lens[] = {1, 2, 3, 4, 6, 7, 8, 9, 15, 16, 17, 31, 32, 33, 39};
+        for (int N : edge_lens) {
+            std::vector<int32_t> ids(all_ids.begin(), all_ids.begin() + size_t(N));
+            s_base.reset();
+            eng_neon.set_prefill_runtime_options(base_o);
+            int32_t id_b = eng_neon.prefill(s_base, ids, sp, true);
+
+            s_opt.reset();
+            eng_neon.set_prefill_runtime_options(opt_o);
+            int32_t id_o = eng_neon.prefill(s_opt, ids, sp, true);
+
+            CHECK(id_b == id_o, "Prefill opt top1 mismatch at N=" + std::to_string(N));
+            size_t ldiff = 0;
+            for (size_t i = 0; i < s_base.logits.size(); ++i) ldiff += (s_base.logits[i] != s_opt.logits[i]);
+            CHECK(ldiff == 0, "Prefill opt logit_diff=" + std::to_string(ldiff) + " at N=" + std::to_string(N));
+            double conv_err = rel_l2(s_base.read_conv_hist(12, N - 1, false),
+                                     s_opt.read_conv_hist(12, N - 1, false), kHiddenSize);
+            CHECK(conv_err == 0.0, "Prefill opt conv12 history diverged at N=" + std::to_string(N));
+        }
+
+        // Also test cross-256 SWA boundary, P4 dual-query GlobalQ8, and future-input invariance
+        for (KvPrecision mode : {KvPrecision::FP16, KvPrecision::GlobalQ8SwaFP16}) {
+            SessionConfig sc2; sc2.max_context = 512; sc2.kv_precision = mode;
+            Session sa, sb; sa.init(mv, sc2); sb.init(mv, sc2);
+            std::vector<int32_t> p264(all_ids.begin(), all_ids.begin() + 264);
+            eng_neon.set_prefill_runtime_options(base_o);
+            int32_t nb = eng_neon.prefill(sa, p264, sp, true);
+            eng_neon.set_prefill_runtime_options(opt_o);
+            int32_t no = eng_neon.prefill(sb, p264, sp, true);
+            CHECK(nb == no, "Prefill opt cross-256 top1 mismatch");
+            size_t ldiff = 0;
+            for (size_t i = 0; i < sa.logits.size(); ++i) ldiff += (sa.logits[i] != sb.logits[i]);
+            CHECK(ldiff == 0, "Prefill opt cross-256 logit_diff=" + std::to_string(ldiff));
+        }
+        // Future-input invariance with opt_o enabled
+        {
+            Session sa, sb; sa.init(mv, sc); sb.init(mv, sc);
+            std::vector<int32_t> p264(all_ids.begin(), all_ids.begin() + 264);
+            eng_neon.set_prefill_runtime_options(opt_o);
+            eng_neon.prefill(sa, p264, sp, true);
+            p264[263] = (p264[263] + 1) % kVocabSize;
+            eng_neon.prefill(sb, p264, sp, true);
+            double fcr = rel_l2(sa.read_conv_hist(12, 260, false), sb.read_conv_hist(12, 260, false), kHiddenSize);
+            CHECK(fcr == 0.0, "Prefill opt future token mutated earlier conv12 history");
+        }
+        // Restore baseline engine options
+        eng_neon.set_prefill_runtime_options(base_o);
+        std::cout << "[PASS] 6k. Prefill P1-P4 exact 0-diff across N=1..39, cross-256 FP16/Q8 & future invariance\n";
+    }
+
+    // 6l. P5 Multi-boundary PrefixSnapshotCache (longest match, no truncation, fork isolation,
+    //     shared global page accounting, LRU eviction, non-greedy safe fallback, 64-step continuation)
+    {
+        std::string corpus;
+        for (int i = 0; i < 45; ++i) {
+            corpus += "System instruction block " + std::to_string(i) + ": keep replies concise and exact.\n";
+        }
+        auto all_ids = tok.encode(corpus, false);
+        CHECK(all_ids.size() >= 300, "P5 test corpus too short");
+
+        SessionConfig sc; sc.max_context = 512; sc.kv_precision = KvPrecision::FP16;
+        Session s_cold, s_work;
+        s_cold.init(mv, sc);
+        s_work.init(mv, sc);
+        SamplingParams sp; sp.greedy = true;
+
+        // Cold compute R=260 + N=12 = 272 tokens and continue 64 greedy tokens
+        std::vector<int32_t> ids272(all_ids.begin(), all_ids.begin() + 272);
+        auto cold_res = eng_neon.generate_from_prompt(s_cold, tok, ids272, 64, sp, 0, false);
+        CHECK(cold_res.generated_ids.size() > 0, "P5 cold generation produced 0 tokens");
+
+        PrefixSnapshotCache cache(64ULL * 1024ULL * 1024ULL);
+        // Save boundary 1: R=128 (pinned system prompt)
+        std::vector<int32_t> ids128(all_ids.begin(), all_ids.begin() + 128);
+        s_work.reset();
+        eng_neon.prefill(s_work, ids128, sp, true);
+        CHECK(cache.put(s_work, "sys128", true), "P5 put sys128 failed");
+        auto st1 = cache.stats();
+
+        // Advance same session to R=260 (crosses 256-token global KV page boundary!) & save boundary 2
+        std::vector<int32_t> tail132(all_ids.begin() + 128, all_ids.begin() + 260);
+        eng_neon.prefill(s_work, tail132, sp, true);
+        CHECK(cache.put(s_work, "turn260", false), "P5 put turn260 failed");
+        auto st2 = cache.stats();
+        CHECK(st2.entry_count == 2, "P5 expected 2 entries");
+        CHECK(st2.conv_swa_bytes > st1.conv_swa_bytes, "P5 conv_swa_bytes did not account for 2nd snapshot");
+        // Verify shared page deduplication: page 0 is shared between sys128? Note sys128 had partial page 0 (128 tokens)
+        // which was COW-cloned when extending to 260; now save a 3rd snapshot at 268 which MUST share full page 0!
+        std::vector<int32_t> tail8(all_ids.begin() + 260, all_ids.begin() + 268);
+        eng_neon.prefill(s_work, tail8, sp, true);
+        CHECK(cache.put(s_work, "turn268", false), "P5 put turn268 failed");
+        auto st3 = cache.stats();
+        // turn260 and turn268 share all 6 layers' page 0 (full 256-token page)!
+        // Total unique pages = 6 (sys128 partial p0) + 6 (shared full p0) + 6 (turn260 p1) + 6 (turn268 p1) = 24 < 30!
+        CHECK(st3.unique_global_pages == 24,
+              "P5 shared full global KV page was not deduplicated (got " + std::to_string(st3.unique_global_pages) + ")");
+
+        // Warm generate on ids272 must hit longest boundary turn268 (restored=268) and match cold 64-step IDs verbatim!
+        s_work.reset();
+        auto warm_res = eng_neon.generate_from_prompt(s_work, tok, ids272, 64, sp, 0, false,
+                                                      nullptr, nullptr, nullptr, nullptr, nullptr, &cache);
+        CHECK(warm_res.restored_tokens == 268, "P5 did not restore longest prefix 268");
+        CHECK(warm_res.generated_ids == cold_res.generated_ids, "P5 64-step continuation diverged from cold compute!");
+
+        // Fork isolation: querying a shorter prompt (len=140) must NOT truncate turn260/turn268; must restore sys128!
+        std::vector<int32_t> fork140(all_ids.begin(), all_ids.begin() + 140);
+        fork140[130] = (fork140[130] + 7) % kVocabSize;
+        s_work.reset();
+        auto fork_res = eng_neon.generate_from_prompt(s_work, tok, fork140, 2, sp, 0, false,
+                                                      nullptr, nullptr, nullptr, nullptr, nullptr, &cache);
+        CHECK(fork_res.restored_tokens == 128, "P5 fork140 should restore sys128, got " + std::to_string(fork_res.restored_tokens));
+
+        // Exact hit: greedy uses cached last_greedy_id (exact_prefix_hit=true); non-greedy safely falls back!
+        s_work.reset();
+        auto exact_g = eng_neon.generate_from_prompt(s_work, tok, ids128, 1, sp, 0, false,
+                                                     nullptr, nullptr, nullptr, nullptr, nullptr, &cache);
+        CHECK(exact_g.exact_prefix_hit && exact_g.restored_tokens == 128, "P5 exact greedy hit failed");
+
+        SamplingParams sp_ng; sp_ng.greedy = false; sp_ng.temperature = 0.5f;
+        s_work.reset();
+        auto exact_ng = eng_neon.generate_from_prompt(s_work, tok, ids128, 1, sp_ng, 0, false,
+                                                      nullptr, nullptr, nullptr, nullptr, nullptr, &cache);
+        CHECK(!exact_ng.exact_prefix_hit && exact_ng.restored_tokens == 0,
+              "P5 non-greedy exact match should safely fall back to cold compute when no shorter prefix exists");
+
+        // Tight byte budget forces LRU eviction (preserving pinned sys128 over unpinned turn260/turn268)
+        cache.set_max_bytes(st1.total_bytes + 1024);
+        auto st_ev = cache.stats();
+        CHECK(st_ev.entry_count == 1 && st_ev.evictions >= 2, "P5 LRU eviction failed");
+        s_work.reset();
+        auto rr = cache.restore_longest_prefix(s_work, ids272, true);
+        CHECK(rr.hit && rr.restored_tokens == 128 && rr.label == "sys128",
+              "P5 LRU eviction did not preserve pinned sys128 entry");
+        std::cout << "[PASS] 6l. P5 PrefixSnapshotCache (longest match, COW page dedup, fork isolation, LRU, 64-step exact)\n";
+    }
+
     std::cout << "ALL_LFM3_TESTS_PASS\n";
     return 0;
 } catch (const std::exception &e) {

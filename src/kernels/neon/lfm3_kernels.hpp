@@ -7,6 +7,7 @@
 #include "cpu/thread_pool.hpp"
 #include "kernels/neon/q4_0_common.hpp"
 #include "kernels/neon/q4k_q6k_common.hpp"
+#include "kernels/neon/lfm3_prefill_a53.hpp"
 #include "lfm3/model_view.hpp"
 #include "lfm3/session.hpp"
 
@@ -36,6 +37,7 @@ struct TopCandidate {
 // --- Basic NEON primitives (reusing Gemma 4 & MiniCPM5 implementations) ---
 void quantize_a8(const float *x, BlockA8 *out, size_t k);
 void quantize_a8_pair(const float *x, BlockA8Pair *out, size_t k);
+void quantize_a8x4(const float *const x[4], BlockA8x4 *out, size_t k);
 void quantize_a8k(const float *x, BlockA8K *out, int n);
 void quantize_a8k2(const float *x, BlockA8K2 *out, int n);
 void quantize_a8k_both(const float *x, BlockA8K *out_a8, BlockA8K2 *out_a82, int n);
@@ -81,6 +83,14 @@ void matvec_q4_super8_m4(const PackedQ4Super8 *W, int rows, int cols,
                          float *y0, float *y1, float *y2, float *y3, ThreadPool &pool);
 void matvec_q4_super8_prefill_batch(const PackedQ4Super8 *W, int rows, int cols, int B,
                                     const BlockA8 *const *xs, float *const *ys, ThreadPool &pool);
+void matvec_q4_super8_prefill_opt(const PackedQ4Super8 *W, int rows, int cols, int B,
+                                  int tile_m, bool use_asm, bool use_a8x4,
+                                  const BlockA8 *const *xs, const BlockA8x4 *const *xs4,
+                                  float *const *ys, ThreadPool &pool);
+void shortconv_bcx_interleaved_prefill_opt(const PackedQ4Super8 *W_bcx, int cols, int B,
+                                           int tile_m, bool use_asm, bool use_a8x4,
+                                           const BlockA8 *const *xs, const BlockA8x4 *const *xs4,
+                                           float *const *y_bcx, ThreadPool &pool);
 
 // Fused single-dispatch Q + K + V + Gate (2048 + 512 + 512 + 16 = 3088 rows in 1 parallel_for!)
 void matvec_qkvg_q4_super8_m1(const PackedQ4Super8 *Wq, const PackedQ4Super8 *Wk,
@@ -96,6 +106,12 @@ void matvec_qkvg_q4_super8_batch(const PackedQ4Super8 *Wq, const PackedQ4Super8 
                                  int cols, int B, const BlockA8 *const *xs,
                                  float *const *yqs, float *const *yks, float *const *yvs, float *const *ygs,
                                  ThreadPool &pool);
+void matvec_qkvg_q4_super8_prefill_opt(const PackedQ4Super8 *Wq, const PackedQ4Super8 *Wk,
+                                       const PackedQ4Super8 *Wv, const PackedQ4Super8 *Wg,
+                                       int cols, int B, int tile_m, bool use_asm, bool use_a8x4,
+                                       const BlockA8 *const *xs, const BlockA8x4 *const *xs4,
+                                       float *const *yqs, float *const *yks, float *const *yvs, float *const *ygs,
+                                       ThreadPool &pool);
 
 // Fused Gate+Up (PackedQ4Super8) + SiLU + inline BlockA8 quant (M=1..4 & prefill batch)
 void ffn_gate_up_silu_super8_m1(const PackedQ4Super8 *W_gu, int ffn_dim, int cols,
@@ -113,6 +129,13 @@ void ffn_gate_up_silu_super8_m4(const PackedQ4Super8 *W_gu, int ffn_dim, int col
                                 BlockA8 *y0_a8, BlockA8 *y1_a8, BlockA8 *y2_a8, BlockA8 *y3_a8, ThreadPool &pool);
 void ffn_gate_up_silu_super8_prefill_batch(const PackedQ4Super8 *W_gu, int ffn_dim, int cols, int B,
                                            const BlockA8 *const *xs, BlockA8 *const *ys_a8, ThreadPool &pool);
+void ffn_gate_up_silu_super8_prefill_tiled(const PackedQ4Super8 *W_gu, int ffn_dim, int cols, int B, int tile_m,
+                                           const BlockA8 *const *xs, BlockA8 *const *ys_a8, ThreadPool &pool);
+void ffn_gate_up_silu_super8_prefill_opt(const PackedQ4Super8 *W_gu, int ffn_dim, int cols, int B,
+                                         int tile_m, bool use_asm, bool use_a8x4,
+                                         const BlockA8 *const *xs, const BlockA8x4 *const *xs4,
+                                         BlockA8 *const *ys_a8, BlockA8x4 *const *ys_a8x4,
+                                         ThreadPool &pool);
 
 // K-tiled Down projection for PackedQ4Super8 (M=1..4 & prefill batch)
 void ffn_down_ktiled_super8_m1(const PackedQ4Super8 *W, int rows, int cols, int row_strip, int k_tile,
@@ -129,6 +152,13 @@ void ffn_down_ktiled_super8_m4(const PackedQ4Super8 *W, int rows, int cols, int 
                                float *y0, float *y1, float *y2, float *y3, ThreadPool &pool);
 void ffn_down_ktiled_super8_prefill_batch(const PackedQ4Super8 *W, int rows, int cols, int row_strip, int k_tile,
                                           int B, const BlockA8 *const *xs, float *const *ys, ThreadPool &pool);
+void ffn_down_ktiled_super8_prefill_tiled(const PackedQ4Super8 *W, int rows, int cols, int row_strip, int k_tile,
+                                          int B, int tile_m, const BlockA8 *const *xs, float *const *ys,
+                                          ThreadPool &pool);
+void ffn_down_ktiled_super8_prefill_opt(const PackedQ4Super8 *W, int rows, int cols, int row_strip, int k_tile,
+                                        int sub_k_tile, int B, int tile_m, bool use_asm, bool use_a8x4,
+                                        const BlockA8 *const *xs, const BlockA8x4 *const *xs4,
+                                        float *const *ys, ThreadPool &pool);
 
 // PackedQ4_4 & raw Q4_0 matvecs (for M4 ablation & zero-extra-RAM fallback)
 void matvec_q4_packed_m1(const PackedQ4_4 *W, int rows, int cols, const BlockA8 *x, float *y, ThreadPool &pool);
@@ -204,7 +234,7 @@ void gqa4_attention_single(const Session &sess, bool is_sliding, int type_idx, i
 
 void gqa4_attention_batch(const Session &sess, bool is_sliding, int type_idx, int abs_pos0, int M,
                           bool allow_staged, const float *const *qs, const float *const *gates16,
-                          float *const *outs, ThreadPool &pool);
+                          float *const *outs, ThreadPool &pool, bool dual_query_global = false);
 
 }  // namespace neon
 }  // namespace lfm3

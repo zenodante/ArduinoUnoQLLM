@@ -206,6 +206,11 @@ void Engine::init(const ModelView &model, const EngineOptions &opts) {
         bop_[b].resize(kHiddenSize);
         bffn_[b].resize(kHiddenSize);
     }
+    for (int g4 = 0; g4 < kMaxBatch / 4; ++g4) {
+        a8x4_h_[g4].resize(kHiddenSize / 32);
+        a8x4_op_[g4].resize(kHiddenSize / 32);
+        a8x4_ffn_[g4].resize(kFfnSize / 32);
+    }
     ba_chunk_.resize(size_t(kMaxBatch) * kHiddenSize);
     seen_bitset_.assign((kVocabSize + 7) / 8, 0);
 
@@ -713,6 +718,8 @@ void Engine::run_layer_scalar_single(Session &sess, int l, int abs_pos, bool sta
         float gsig[16];
         for (int h = 0; h < kNumQHeads; ++h) gsig[h] = sigmoid_f32(sess.gate[size_t(h)]);
 
+        std::chrono::steady_clock::time_point tgqa;
+        if (timing) tgqa = std::chrono::steady_clock::now();
         for (int h = 0; h < kNumQHeads; ++h) {
             const int kvh = h / kGqaGroup;
             const float *qh = sess.q.data() + size_t(h) * kHeadDim;
@@ -740,8 +747,9 @@ void Engine::run_layer_scalar_single(Session &sess, int l, int abs_pos, bool sta
                 for (int d = 0; d < kHeadDim; ++d) oh[d] += w * vh[d];
             }
         }
+        if (timing) timing->gqa_ms += ms_since(tgqa);
 
-        t0 = std::chrono::steady_clock::now();
+        if (timing) t0 = std::chrono::steady_clock::now();
         matvec_scalar_f32(*L.attn_output, sess.attn_out.data(), sess.op_out.data());
         if (timing) timing->attn_proj_ms += ms_since(t0);
 
@@ -757,12 +765,20 @@ void Engine::run_layer_scalar_single(Session &sess, int l, int abs_pos, bool sta
 
     // FFN: v = RMSNorm(r, ffn_norm); z = W_down(SiLU(W_gate v) * W_up v); y = r + RMSNorm(z, post_ffw_norm)
     rms_norm_scalar_f32(x, L.ffn_norm->f32(), sess.u.data(), kHiddenSize, eps);
-    auto tf = std::chrono::steady_clock::now();
+    std::chrono::steady_clock::time_point tf;
+    if (timing) tf = std::chrono::steady_clock::now();
     matvec_scalar_f32(*L.ffn_gate, sess.u.data(), sess.ffn_gate.data());
     matvec_scalar_f32(*L.ffn_up, sess.u.data(), sess.ffn_up.data());
     for (int i = 0; i < kFfnSize; ++i) sess.ffn_gate[size_t(i)] = silu_f32(sess.ffn_gate[size_t(i)]) * sess.ffn_up[size_t(i)];
+    double gu_ms = 0.0;
+    if (timing) { gu_ms = ms_since(tf); tf = std::chrono::steady_clock::now(); }
     matvec_scalar_f32(*L.ffn_down, sess.ffn_gate.data(), sess.ffn_out.data());
-    if (timing) timing->ffn_ms += ms_since(tf);
+    if (timing) {
+        const double dn_ms = ms_since(tf);
+        timing->ffn_gu_ms += gu_ms;
+        timing->ffn_down_ms += dn_ms;
+        timing->ffn_ms += gu_ms + dn_ms;
+    }
 
     rms_norm_scalar_f32(sess.ffn_out.data(), L.post_ffw_norm->f32(), sess.ffn_out.data(), kHiddenSize, eps);
     for (int i = 0; i < kHiddenSize; ++i) x[i] += sess.ffn_out[size_t(i)];
@@ -791,7 +807,8 @@ void Engine::run_layer_neon_single(Session &sess, int l, int abs_pos, bool stage
         if (P.q4_bcx_interleaved && P.q4_out_proj && !dump_this) {
             neon::quantize_a8_pair(sess.u.data(), a8p_h_[0].data(), kHiddenSize);
             float a_cur[kHiddenSize];
-            auto t0 = std::chrono::steady_clock::now();
+            std::chrono::steady_clock::time_point t0;
+            if (timing) t0 = std::chrono::steady_clock::now();
             neon::shortconv_fused_q4_super8_pair_m1(P.q4_bcx_interleaved, w_t, h_ptrs,
                                                     a8p_h_[0].data(), a_cur, a8p_op_[0].data(), *pool_);
             if (staged) sess.write_conv_staged(L.type_index, stage_m, a_cur);
@@ -800,7 +817,8 @@ void Engine::run_layer_neon_single(Session &sess, int l, int abs_pos, bool stage
                                            a8p_op_[0].data(), sess.op_out.data(), *pool_);
             if (timing) timing->conv_proj_ms += ms_since(t0);
         } else {
-            auto t0 = std::chrono::steady_clock::now();
+            std::chrono::steady_clock::time_point t0;
+            if (timing) t0 = std::chrono::steady_clock::now();
             if (P.q4_in_proj) {
                 neon::quantize_a8_pair(sess.u.data(), a8p_h_[0].data(), kHiddenSize);
                 neon::matvec_q4_super8_pair_m1(P.q4_in_proj, 3 * kHiddenSize, kHiddenSize,
@@ -823,7 +841,7 @@ void Engine::run_layer_neon_single(Session &sess, int l, int abs_pos, bool stage
             if (staged) sess.write_conv_staged(L.type_index, stage_m, a_cur);
             else sess.write_conv_committed(L.type_index, abs_pos, a_cur);
 
-            t0 = std::chrono::steady_clock::now();
+            if (timing) t0 = std::chrono::steady_clock::now();
             if (P.q4_out_proj) {
                 neon::quantize_a8_pair(sess.conv_y.data(), a8p_op_[0].data(), kHiddenSize);
                 neon::matvec_q4_super8_pair_m1(P.q4_out_proj, kHiddenSize, kHiddenSize,
@@ -837,7 +855,8 @@ void Engine::run_layer_neon_single(Session &sess, int l, int abs_pos, bool stage
         }
     } else {
         const bool is_swa = (L.type == LayerType::SlidingAttention);
-        auto t0 = std::chrono::steady_clock::now();
+        std::chrono::steady_clock::time_point t0;
+        if (timing) t0 = std::chrono::steady_clock::now();
         if (P.q4_q && P.q4_k && P.q4_v && P.q4_gate) {
             neon::quantize_a8_pair(sess.u.data(), a8p_h_[0].data(), kHiddenSize);
             neon::matvec_qkvg_q4_super8_pair_m1(P.q4_q, P.q4_k, P.q4_v, P.q4_gate, kHiddenSize,
@@ -879,10 +898,12 @@ void Engine::run_layer_neon_single(Session &sess, int l, int abs_pos, bool stage
             else sess.write_global_kv_committed(L.type_index, abs_pos, sess.k.data(), sess.v.data());
         }
 
+        if (timing) t0 = std::chrono::steady_clock::now();
         neon::gqa4_attention_single(sess, is_swa, L.type_index, abs_pos, staged,
                                     sess.q.data(), sess.gate.data(), sess.attn_out.data(), *pool_);
+        if (timing) timing->gqa_ms += ms_since(t0);
 
-        t0 = std::chrono::steady_clock::now();
+        if (timing) t0 = std::chrono::steady_clock::now();
         if (P.q4_o) {
             neon::quantize_a8_pair(sess.attn_out.data(), a8p_op_[0].data(), kHiddenSize);
             neon::matvec_q4_super8_pair_m1(P.q4_o, kHiddenSize, kHiddenSize, a8p_op_[0].data(), sess.op_out.data(), *pool_);
@@ -898,11 +919,14 @@ void Engine::run_layer_neon_single(Session &sess, int l, int abs_pos, bool stage
 
     // FFN
     neon::rms_norm_f32(x, L.ffn_norm->f32(), sess.u.data(), kHiddenSize, eps);
-    auto tf = std::chrono::steady_clock::now();
+    std::chrono::steady_clock::time_point tf;
+    if (timing) tf = std::chrono::steady_clock::now();
+    double gu_ms = 0.0;
     if (P.q4_ffn_gu && P.q4_ffn_down) {
         neon::quantize_a8_pair(sess.u.data(), a8p_h_[0].data(), kHiddenSize);
         neon::ffn_gate_up_silu_super8_pair_m1(P.q4_ffn_gu, kFfnSize, kHiddenSize,
                                               a8p_h_[0].data(), a8p_ffn_[0].data(), *pool_);
+        if (timing) { gu_ms = ms_since(tf); tf = std::chrono::steady_clock::now(); }
         if (opts_.ktiled_down) {
             neon::ffn_down_ktiled_super8_pair_m1(P.q4_ffn_down, kHiddenSize, kFfnSize,
                                                  opts_.down_row_strip, opts_.down_k_tile,
@@ -916,13 +940,19 @@ void Engine::run_layer_neon_single(Session &sess, int l, int abs_pos, bool stage
         neon::ffn_gate_up_silu_q4k4_m1(P.q4k_ffn_gu, kFfnSize, kHiddenSize, a82_h_[0].data(),
                                        P.q6k_ffn_down ? a8k_ffn_[0].data() : nullptr,
                                        P.q4k_ffn_down ? a82_ffn_[0].data() : nullptr, *pool_);
+        if (timing) { gu_ms = ms_since(tf); tf = std::chrono::steady_clock::now(); }
         if (P.q6k_ffn_down) {
             neon::matvec_q6k8_m1(P.q6k_ffn_down, kHiddenSize, kFfnSize, a8k_ffn_[0].data(), sess.ffn_out.data(), *pool_);
         } else {
             neon::matvec_q4k4_m1(P.q4k_ffn_down, kHiddenSize, kFfnSize, a82_ffn_[0].data(), sess.ffn_out.data(), *pool_);
         }
     }
-    if (timing) timing->ffn_ms += ms_since(tf);
+    if (timing) {
+        const double dn_ms = ms_since(tf);
+        timing->ffn_gu_ms += gu_ms;
+        timing->ffn_down_ms += dn_ms;
+        timing->ffn_ms += gu_ms + dn_ms;
+    }
 
     // Sandwich norm 2 + residual add (fused NEON)
     neon::residual_add_rmsnorm_f32(x, sess.ffn_out.data(), L.post_ffw_norm->f32(), kHiddenSize, eps);
@@ -946,6 +976,65 @@ void Engine::run_layer_neon_batch(Session &sess, int l, int abs_pos0, int B, boo
     const neon::BlockA8 *a8_op_ptrs[kMaxBatch];
     neon::BlockA8 *a8_ffn_ptrs[kMaxBatch];
     const neon::BlockA8 *a8_ffn_cptrs[kMaxBatch];
+    const neon::BlockA8x4 *a8x4_h_ptrs[kMaxBatch / 4];
+    const neon::BlockA8x4 *a8x4_op_ptrs[kMaxBatch / 4];
+    neon::BlockA8x4 *a8x4_ffn_ptrs[kMaxBatch / 4];
+    const neon::BlockA8x4 *a8x4_ffn_cptrs[kMaxBatch / 4];
+    for (int g4 = 0; g4 < kMaxBatch / 4; ++g4) {
+        a8x4_h_ptrs[g4] = a8x4_h_[g4].data();
+        a8x4_op_ptrs[g4] = a8x4_op_[g4].data();
+        a8x4_ffn_ptrs[g4] = a8x4_ffn_[g4].data();
+        a8x4_ffn_cptrs[g4] = a8x4_ffn_[g4].data();
+    }
+    auto quantize_batch_q4 = [&](std::vector<float> *src_vecs, std::vector<neon::BlockA8> *dst_a8,
+                                 std::vector<neon::BlockA8x4> *dst_a8x4, bool use_a8x4) {
+        if (use_a8x4 && B >= 4) {
+            const int n_g4 = B / 4;
+            if (!staged && pool_->num_threads() > 1 && B >= 4) {
+                constexpr int kNb = kHiddenSize / 32;  // 64
+                pool_->parallel_for([&](int tid, int nt) {
+                    const int b0 = kNb * tid / nt;
+                    const int b1 = kNb * (tid + 1) / nt;
+                    const size_t blk_elems = size_t(b1 - b0) * 32;
+                    const size_t elem_off = size_t(b0) * 32;
+                    for (int g4 = 0; g4 < n_g4; ++g4) {
+                        const float *p4[4] = {
+                            src_vecs[g4 * 4 + 0].data() + elem_off, src_vecs[g4 * 4 + 1].data() + elem_off,
+                            src_vecs[g4 * 4 + 2].data() + elem_off, src_vecs[g4 * 4 + 3].data() + elem_off};
+                        neon::quantize_a8x4(p4, dst_a8x4[g4].data() + b0, blk_elems);
+                    }
+                    for (int b = n_g4 * 4; b < B; ++b) {
+                        neon::quantize_a8(src_vecs[b].data() + elem_off, dst_a8[b].data() + b0, blk_elems);
+                    }
+                });
+            } else {
+                for (int g4 = 0; g4 < n_g4; ++g4) {
+                    const float *p4[4] = {src_vecs[g4 * 4 + 0].data(), src_vecs[g4 * 4 + 1].data(),
+                                          src_vecs[g4 * 4 + 2].data(), src_vecs[g4 * 4 + 3].data()};
+                    neon::quantize_a8x4(p4, dst_a8x4[g4].data(), kHiddenSize);
+                }
+                for (int b = n_g4 * 4; b < B; ++b) {
+                    neon::quantize_a8(src_vecs[b].data(), dst_a8[b].data(), kHiddenSize);
+                }
+            }
+        } else {
+            for (int b = 0; b < B; ++b) neon::quantize_a8(src_vecs[b].data(), dst_a8[b].data(), kHiddenSize);
+        }
+    };
+
+    if (!staged && B >= 4 && pool_->num_threads() > 1) {
+        pool_->parallel_for([&](int tid, int nt) {
+            const int b0 = B * tid / nt;
+            const int b1 = B * (tid + 1) / nt;
+            for (int b = b0; b < b1; ++b) {
+                neon::rms_norm_f32(xs[b], L.attn_norm->f32(), bu_[b].data(), kHiddenSize, eps);
+            }
+        });
+    } else {
+        for (int b = 0; b < B; ++b) {
+            neon::rms_norm_f32(xs[b], L.attn_norm->f32(), bu_[b].data(), kHiddenSize, eps);
+        }
+    }
 
     const neon::BlockA8K *a8k_h_ptrs[kMaxBatch];
     neon::BlockA8K *a8k_ffn_ptrs[kMaxBatch];
@@ -959,7 +1048,6 @@ void Engine::run_layer_neon_batch(Session &sess, int l, int abs_pos0, int B, boo
     float *g_ptrs[kMaxBatch], *attn_ptrs[kMaxBatch], *op_ptrs[kMaxBatch], *ffn_ptrs[kMaxBatch];
 
     for (int b = 0; b < B; ++b) {
-        neon::rms_norm_f32(xs[b], L.attn_norm->f32(), bu_[b].data(), kHiddenSize, eps);
         a8_h_ptrs[b] = a8_h_[b].data();
         a8_op_ptrs[b] = a8_op_[b].data();
         a8_ffn_ptrs[b] = a8_ffn_[b].data();
@@ -983,49 +1071,62 @@ void Engine::run_layer_neon_batch(Session &sess, int l, int abs_pos0, int B, boo
 
     if (L.type == LayerType::Conv) {
         const float *w_t = conv_w_t_[size_t(L.type_index)].data();
-        auto t0 = std::chrono::steady_clock::now();
+        const bool use_conv_opt = (!staged && opts_.prefill_conv_shared && opts_.prefill_tile > 2 && B >= 4);
+        const bool conv_a8x4 = (use_conv_opt && opts_.prefill_a8x4);
+        std::chrono::steady_clock::time_point t0;
+        if (timing) t0 = std::chrono::steady_clock::now();
         if (P.q4_in_proj) {
-            for (int b = 0; b < B; ++b) neon::quantize_a8(bu_[b].data(), a8_h_[b].data(), kHiddenSize);
-            neon::matvec_q4_super8_prefill_batch(P.q4_in_proj, 3 * kHiddenSize, kHiddenSize, B,
-                                                 a8_h_ptrs, bcx_ptrs, *pool_);
+            quantize_batch_q4(bu_, a8_h_, a8x4_h_, conv_a8x4);
+            if (use_conv_opt) {
+                neon::matvec_q4_super8_prefill_opt(P.q4_in_proj, 3 * kHiddenSize, kHiddenSize, B,
+                                                   opts_.prefill_tile, opts_.prefill_asm, conv_a8x4,
+                                                   a8_h_ptrs, conv_a8x4 ? a8x4_h_ptrs : nullptr, bcx_ptrs, *pool_);
+            } else {
+                neon::matvec_q4_super8_prefill_batch(P.q4_in_proj, 3 * kHiddenSize, kHiddenSize, B,
+                                                     a8_h_ptrs, bcx_ptrs, *pool_);
+            }
         } else if (P.q4_bcx_interleaved) {
-            // Interleaved B/C/X packed layout: evaluate all B positions in ONE weight scan into bbcx_!
-            for (int b = 0; b < B; ++b) neon::quantize_a8(bu_[b].data(), a8_h_[b].data(), kHiddenSize);
-            const int n_sp = kHiddenSize / 256;
-            const int nb_out = kHiddenSize / 32;
-            pool_->parallel_for([&](int tid, int nt) {
-                const int ob0 = nb_out * tid / nt;
-                const int ob1 = nb_out * (tid + 1) / nt;
-                for (int ob = ob0; ob < ob1; ++ob) {
-                    for (int t = 0; t < 8; ++t) {
-                        const int c = ob * 32 + t * 4;
-                        const size_t tile_idx = size_t(ob * 8 + t) * 3 * size_t(n_sp);
-                        const neon::PackedQ4Super8 *strips[3] = {
-                            &P.q4_bcx_interleaved[tile_idx + 0 * n_sp],
-                            &P.q4_bcx_interleaved[tile_idx + 1 * n_sp],
-                            &P.q4_bcx_interleaved[tile_idx + 2 * n_sp],
-                        };
-                        // L1-hot order: run all B positions per 4.6 KiB strip before advancing!
-                        for (int s = 0; s < 3; ++s) {
-                            const int off_c = s * kHiddenSize + c;
-                            int b = 0;
-                            for (; b + 2 <= B; b += 2) {
-                                const neon::BlockA8 *xp[2] = {a8_h_ptrs[b], a8_h_ptrs[b + 1]};
-                                float32x4_t v[2] = {vdupq_n_f32(0.0f), vdupq_n_f32(0.0f)};
-                                ::quant::neon::kernel_q4_super8_accum<2>(strips[s], n_sp, xp, v);
-                                vst1q_f32(bbcx_[b].data() + off_c, v[0]);
-                                vst1q_f32(bbcx_[b + 1].data() + off_c, v[1]);
-                            }
-                            if (b < B) {
-                                const neon::BlockA8 *xp[1] = {a8_h_ptrs[b]};
-                                float32x4_t v[1] = {vdupq_n_f32(0.0f)};
-                                ::quant::neon::kernel_q4_super8_accum<1>(strips[s], n_sp, xp, v);
-                                vst1q_f32(bbcx_[b].data() + off_c, v[0]);
+            quantize_batch_q4(bu_, a8_h_, a8x4_h_, conv_a8x4);
+            if (use_conv_opt) {
+                neon::shortconv_bcx_interleaved_prefill_opt(
+                    P.q4_bcx_interleaved, kHiddenSize, B, opts_.prefill_tile, opts_.prefill_asm, conv_a8x4,
+                    a8_h_ptrs, conv_a8x4 ? a8x4_h_ptrs : nullptr, bcx_ptrs, *pool_);
+            } else {
+                const int n_sp = kHiddenSize / 256;
+                const int nb_out = kHiddenSize / 32;
+                pool_->parallel_for([&](int tid, int nt) {
+                    const int ob0 = nb_out * tid / nt;
+                    const int ob1 = nb_out * (tid + 1) / nt;
+                    for (int ob = ob0; ob < ob1; ++ob) {
+                        for (int t = 0; t < 8; ++t) {
+                            const int c = ob * 32 + t * 4;
+                            const size_t tile_idx = size_t(ob * 8 + t) * 3 * size_t(n_sp);
+                            const neon::PackedQ4Super8 *strips[3] = {
+                                &P.q4_bcx_interleaved[tile_idx + 0 * n_sp],
+                                &P.q4_bcx_interleaved[tile_idx + 1 * n_sp],
+                                &P.q4_bcx_interleaved[tile_idx + 2 * n_sp],
+                            };
+                            for (int s = 0; s < 3; ++s) {
+                                const int off_c = s * kHiddenSize + c;
+                                int b = 0;
+                                for (; b + 2 <= B; b += 2) {
+                                    const neon::BlockA8 *xp[2] = {a8_h_ptrs[b], a8_h_ptrs[b + 1]};
+                                    float32x4_t v[2] = {vdupq_n_f32(0.0f), vdupq_n_f32(0.0f)};
+                                    ::quant::neon::kernel_q4_super8_accum<2>(strips[s], n_sp, xp, v);
+                                    vst1q_f32(bbcx_[b].data() + off_c, v[0]);
+                                    vst1q_f32(bbcx_[b + 1].data() + off_c, v[1]);
+                                }
+                                if (b < B) {
+                                    const neon::BlockA8 *xp[1] = {a8_h_ptrs[b]};
+                                    float32x4_t v[1] = {vdupq_n_f32(0.0f)};
+                                    ::quant::neon::kernel_q4_super8_accum<1>(strips[s], n_sp, xp, v);
+                                    vst1q_f32(bbcx_[b].data() + off_c, v[0]);
+                                }
                             }
                         }
                     }
-                }
-            });
+                });
+            }
         } else {
             for (int b = 0; b < B; ++b) neon::quantize_a8k2(bu_[b].data(), a82_h_[b].data(), kHiddenSize);
             neon::matvec_q4k4_batch(P.q4k_in_proj, 3 * kHiddenSize, kHiddenSize, B,
@@ -1052,11 +1153,17 @@ void Engine::run_layer_neon_batch(Session &sess, int l, int abs_pos0, int B, boo
             else sess.write_conv_committed(L.type_index, abs_pos, a_cur);
         }
 
-        t0 = std::chrono::steady_clock::now();
+        if (timing) t0 = std::chrono::steady_clock::now();
         if (P.q4_out_proj) {
-            for (int b = 0; b < B; ++b) neon::quantize_a8(bcy_[b].data(), a8_op_[b].data(), kHiddenSize);
-            neon::matvec_q4_super8_prefill_batch(P.q4_out_proj, kHiddenSize, kHiddenSize, B,
-                                                 a8_op_ptrs, op_ptrs, *pool_);
+            quantize_batch_q4(bcy_, a8_op_, a8x4_op_, conv_a8x4);
+            if (use_conv_opt) {
+                neon::matvec_q4_super8_prefill_opt(P.q4_out_proj, kHiddenSize, kHiddenSize, B,
+                                                   opts_.prefill_tile, opts_.prefill_asm, conv_a8x4,
+                                                   a8_op_ptrs, conv_a8x4 ? a8x4_op_ptrs : nullptr, op_ptrs, *pool_);
+            } else {
+                neon::matvec_q4_super8_prefill_batch(P.q4_out_proj, kHiddenSize, kHiddenSize, B,
+                                                     a8_op_ptrs, op_ptrs, *pool_);
+            }
         } else {
             for (int b = 0; b < B; ++b) neon::quantize_a8k2(bcy_[b].data(), a82_op_[b].data(), kHiddenSize);
             neon::matvec_q4k4_batch(P.q4k_out_proj, kHiddenSize, kHiddenSize, B,
@@ -1065,11 +1172,21 @@ void Engine::run_layer_neon_batch(Session &sess, int l, int abs_pos0, int B, boo
         if (timing) timing->conv_proj_ms += ms_since(t0);
     } else {
         const bool is_swa = (L.type == LayerType::SlidingAttention);
-        auto t0 = std::chrono::steady_clock::now();
+        const bool use_attn_opt = (!staged && opts_.prefill_attn_shared && opts_.prefill_tile > 2 && B >= 4);
+        const bool attn_a8x4 = (use_attn_opt && opts_.prefill_a8x4);
+        std::chrono::steady_clock::time_point t0;
+        if (timing) t0 = std::chrono::steady_clock::now();
         if (P.q4_q && P.q4_k && P.q4_v && P.q4_gate) {
-            for (int b = 0; b < B; ++b) neon::quantize_a8(bu_[b].data(), a8_h_[b].data(), kHiddenSize);
-            neon::matvec_qkvg_q4_super8_batch(P.q4_q, P.q4_k, P.q4_v, P.q4_gate, kHiddenSize, B,
-                                              a8_h_ptrs, q_ptrs, k_ptrs, v_ptrs, g_ptrs, *pool_);
+            quantize_batch_q4(bu_, a8_h_, a8x4_h_, attn_a8x4);
+            if (use_attn_opt) {
+                neon::matvec_qkvg_q4_super8_prefill_opt(
+                    P.q4_q, P.q4_k, P.q4_v, P.q4_gate, kHiddenSize, B,
+                    opts_.prefill_tile, opts_.prefill_asm, attn_a8x4,
+                    a8_h_ptrs, attn_a8x4 ? a8x4_h_ptrs : nullptr, q_ptrs, k_ptrs, v_ptrs, g_ptrs, *pool_);
+            } else {
+                neon::matvec_qkvg_q4_super8_batch(P.q4_q, P.q4_k, P.q4_v, P.q4_gate, kHiddenSize, B,
+                                                  a8_h_ptrs, q_ptrs, k_ptrs, v_ptrs, g_ptrs, *pool_);
+            }
         } else {
             for (int b = 0; b < B; ++b) {
                 if (P.q6k_v) neon::quantize_a8k_both(bu_[b].data(), a8k_h_[b].data(), a82_h_[b].data(), kHiddenSize);
@@ -1101,8 +1218,10 @@ void Engine::run_layer_neon_batch(Session &sess, int l, int abs_pos0, int B, boo
                 for (int h = 0; h < kNumQHeads; ++h) neon::apply_rope_head(bq_[b].data() + h * kHeadDim, kHeadDim, 64, c, s);
                 for (int h = 0; h < kNumKvHeads; ++h) neon::apply_rope_head(bk_[b].data() + h * kHeadDim, kHeadDim, 64, c, s);
                 sess.write_swa_kv_committed(L.type_index, abs_pos, bk_[b].data(), bv_[b].data());
+                if (timing) t0 = std::chrono::steady_clock::now();
                 neon::gqa4_attention_single(sess, true, L.type_index, abs_pos, false,
                                             bq_[b].data(), bg_[b].data(), battn_[b].data(), *pool_);
+                if (timing) timing->gqa_ms += ms_since(t0);
             }
         } else {
             for (int b = 0; b < B; ++b) {
@@ -1134,14 +1253,23 @@ void Engine::run_layer_neon_batch(Session &sess, int l, int abs_pos0, int B, boo
 
             const float *cq_ptrs[kMaxBatch], *cg_ptrs[kMaxBatch];
             for (int b = 0; b < B; ++b) { cq_ptrs[b] = bq_[b].data(); cg_ptrs[b] = bg_[b].data(); }
+            if (timing) t0 = std::chrono::steady_clock::now();
             neon::gqa4_attention_batch(sess, is_swa, L.type_index, abs_pos0, B, staged,
-                                       cq_ptrs, cg_ptrs, attn_ptrs, *pool_);
+                                       cq_ptrs, cg_ptrs, attn_ptrs, *pool_,
+                                       (!staged && !is_swa && opts_.prefill_gqa_dual));
+            if (timing) timing->gqa_ms += ms_since(t0);
         }
 
-        t0 = std::chrono::steady_clock::now();
+        if (timing) t0 = std::chrono::steady_clock::now();
         if (P.q4_o) {
-            for (int b = 0; b < B; ++b) neon::quantize_a8(battn_[b].data(), a8_op_[b].data(), kHiddenSize);
-            neon::matvec_q4_super8_prefill_batch(P.q4_o, kHiddenSize, kHiddenSize, B, a8_op_ptrs, op_ptrs, *pool_);
+            quantize_batch_q4(battn_, a8_op_, a8x4_op_, attn_a8x4);
+            if (use_attn_opt) {
+                neon::matvec_q4_super8_prefill_opt(P.q4_o, kHiddenSize, kHiddenSize, B,
+                                                   opts_.prefill_tile, opts_.prefill_asm, attn_a8x4,
+                                                   a8_op_ptrs, attn_a8x4 ? a8x4_op_ptrs : nullptr, op_ptrs, *pool_);
+            } else {
+                neon::matvec_q4_super8_prefill_batch(P.q4_o, kHiddenSize, kHiddenSize, B, a8_op_ptrs, op_ptrs, *pool_);
+            }
         } else {
             for (int b = 0; b < B; ++b) neon::quantize_a8k2(battn_[b].data(), a82_op_[b].data(), kHiddenSize);
             neon::matvec_q4k4_batch(P.q4k_o, kHiddenSize, kHiddenSize, B, a82_op_ptrs, op_ptrs, *pool_);
@@ -1150,21 +1278,67 @@ void Engine::run_layer_neon_batch(Session &sess, int l, int abs_pos0, int B, boo
     }
 
     // Sandwich norm 1 + residual add, then FFN pre-norm
-    for (int b = 0; b < B; ++b) {
-        neon::residual_add_rmsnorm_f32(xs[b], bop_[b].data(), L.post_attention_norm->f32(), kHiddenSize, eps);
-        neon::rms_norm_f32(xs[b], L.ffn_norm->f32(), bu_[b].data(), kHiddenSize, eps);
+    if (!staged && B >= 4 && pool_->num_threads() > 1) {
+        pool_->parallel_for([&](int tid, int nt) {
+            const int b0 = B * tid / nt;
+            const int b1 = B * (tid + 1) / nt;
+            for (int b = b0; b < b1; ++b) {
+                neon::residual_add_rmsnorm_f32(xs[b], bop_[b].data(), L.post_attention_norm->f32(), kHiddenSize, eps);
+                neon::rms_norm_f32(xs[b], L.ffn_norm->f32(), bu_[b].data(), kHiddenSize, eps);
+            }
+        });
+    } else {
+        for (int b = 0; b < B; ++b) {
+            neon::residual_add_rmsnorm_f32(xs[b], bop_[b].data(), L.post_attention_norm->f32(), kHiddenSize, eps);
+            neon::rms_norm_f32(xs[b], L.ffn_norm->f32(), bu_[b].data(), kHiddenSize, eps);
+        }
     }
 
     // Batched FFN
-    auto tf = std::chrono::steady_clock::now();
+    std::chrono::steady_clock::time_point tf;
+    if (timing) tf = std::chrono::steady_clock::now();
+    double gu_ms = 0.0;
     if (P.q4_ffn_gu && P.q4_ffn_down) {
-        for (int b = 0; b < B; ++b) neon::quantize_a8(bu_[b].data(), a8_h_[b].data(), kHiddenSize);
-        neon::ffn_gate_up_silu_super8_prefill_batch(P.q4_ffn_gu, kFfnSize, kHiddenSize, B,
-                                                    a8_h_ptrs, a8_ffn_ptrs, *pool_);
+        const bool use_pf_tile = (!staged && opts_.prefill_tile > 2 && B >= 4);
+        const bool use_gu_opt = (use_pf_tile && opts_.prefill_ffn_gu_shared);
+        const bool use_dn_opt = (use_pf_tile && opts_.prefill_ffn_down_shared && opts_.ktiled_down);
+        const bool gu_a8x4 = (use_gu_opt && opts_.prefill_a8x4);
+        const bool dn_a8x4 = (use_dn_opt && opts_.prefill_a8x4);
+        quantize_batch_q4(bu_, a8_h_, a8x4_h_, gu_a8x4);
+        if (use_gu_opt) {
+            if (opts_.prefill_asm || gu_a8x4 || dn_a8x4) {
+                neon::ffn_gate_up_silu_super8_prefill_opt(
+                    P.q4_ffn_gu, kFfnSize, kHiddenSize, B,
+                    opts_.prefill_tile, opts_.prefill_asm, gu_a8x4,
+                    a8_h_ptrs, gu_a8x4 ? a8x4_h_ptrs : nullptr,
+                    a8_ffn_ptrs, dn_a8x4 ? a8x4_ffn_ptrs : nullptr, *pool_);
+            } else {
+                neon::ffn_gate_up_silu_super8_prefill_tiled(
+                    P.q4_ffn_gu, kFfnSize, kHiddenSize, B, opts_.prefill_tile, a8_h_ptrs, a8_ffn_ptrs, *pool_);
+            }
+        } else {
+            neon::ffn_gate_up_silu_super8_prefill_batch(P.q4_ffn_gu, kFfnSize, kHiddenSize, B,
+                                                        a8_h_ptrs, a8_ffn_ptrs, *pool_);
+        }
+        if (timing) { gu_ms = ms_since(tf); tf = std::chrono::steady_clock::now(); }
         if (opts_.ktiled_down) {
-            neon::ffn_down_ktiled_super8_prefill_batch(P.q4_ffn_down, kHiddenSize, kFfnSize,
-                                                        opts_.down_row_strip, opts_.down_k_tile, B,
-                                                        a8_ffn_cptrs, ffn_ptrs, *pool_);
+            if (use_dn_opt) {
+                if (opts_.prefill_asm || dn_a8x4 || opts_.prefill_down_sub_ktile > 0) {
+                    neon::ffn_down_ktiled_super8_prefill_opt(
+                        P.q4_ffn_down, kHiddenSize, kFfnSize, opts_.down_row_strip, opts_.down_k_tile,
+                        opts_.prefill_down_sub_ktile, B, opts_.prefill_tile, opts_.prefill_asm,
+                        (dn_a8x4 && use_gu_opt), a8_ffn_cptrs,
+                        (dn_a8x4 && use_gu_opt) ? a8x4_ffn_cptrs : nullptr, ffn_ptrs, *pool_);
+                } else {
+                    neon::ffn_down_ktiled_super8_prefill_tiled(
+                        P.q4_ffn_down, kHiddenSize, kFfnSize, opts_.down_row_strip, opts_.down_k_tile, B,
+                        opts_.prefill_tile, a8_ffn_cptrs, ffn_ptrs, *pool_);
+                }
+            } else {
+                neon::ffn_down_ktiled_super8_prefill_batch(P.q4_ffn_down, kHiddenSize, kFfnSize,
+                                                           opts_.down_row_strip, opts_.down_k_tile, B,
+                                                           a8_ffn_cptrs, ffn_ptrs, *pool_);
+            }
         } else {
             neon::matvec_q4_super8_prefill_batch(P.q4_ffn_down, kHiddenSize, kFfnSize, B,
                                                  a8_ffn_cptrs, ffn_ptrs, *pool_);
@@ -1174,16 +1348,32 @@ void Engine::run_layer_neon_batch(Session &sess, int l, int abs_pos0, int B, boo
         neon::ffn_gate_up_silu_q4k4_batch(P.q4k_ffn_gu, kFfnSize, kHiddenSize, B, a82_h_ptrs,
                                           P.q6k_ffn_down ? a8k_ffn_ptrs : nullptr,
                                           P.q4k_ffn_down ? a82_ffn_ptrs : nullptr, *pool_);
+        if (timing) { gu_ms = ms_since(tf); tf = std::chrono::steady_clock::now(); }
         if (P.q6k_ffn_down) {
             neon::matvec_q6k8_batch(P.q6k_ffn_down, kHiddenSize, kFfnSize, B, a8k_ffn_cptrs, ffn_ptrs, *pool_);
         } else {
             neon::matvec_q4k4_batch(P.q4k_ffn_down, kHiddenSize, kFfnSize, B, a82_ffn_cptrs, ffn_ptrs, *pool_);
         }
     }
-    if (timing) timing->ffn_ms += ms_since(tf);
+    if (timing) {
+        const double dn_ms = ms_since(tf);
+        timing->ffn_gu_ms += gu_ms;
+        timing->ffn_down_ms += dn_ms;
+        timing->ffn_ms += gu_ms + dn_ms;
+    }
 
-    for (int b = 0; b < B; ++b) {
-        neon::residual_add_rmsnorm_f32(xs[b], bffn_[b].data(), L.post_ffw_norm->f32(), kHiddenSize, eps);
+    if (!staged && B >= 4 && pool_->num_threads() > 1) {
+        pool_->parallel_for([&](int tid, int nt) {
+            const int b0 = B * tid / nt;
+            const int b1 = B * (tid + 1) / nt;
+            for (int b = b0; b < b1; ++b) {
+                neon::residual_add_rmsnorm_f32(xs[b], bffn_[b].data(), L.post_ffw_norm->f32(), kHiddenSize, eps);
+            }
+        });
+    } else {
+        for (int b = 0; b < B; ++b) {
+            neon::residual_add_rmsnorm_f32(xs[b], bffn_[b].data(), L.post_ffw_norm->f32(), kHiddenSize, eps);
+        }
     }
 }
 
@@ -1612,8 +1802,39 @@ int32_t Engine::prefill_span(Session &sess,
     std::vector<std::vector<float>> tail7_h;
     if (use_prune) tail7_h.resize(7, std::vector<float>(kHiddenSize));
 
-    for (int off = 0; off < N; off += chunk_w) {
-        const int B = std::min(chunk_w, N - off);
+    // Build chunk width schedule for this span (strictly <= kMaxBatch = 16).
+    // P3.3: Adaptive tail scheduling avoids leaving tiny B=1..3 tails that scan full model weights alone.
+    std::vector<int> chunk_sizes;
+    if (opts_.prefill_adaptive_tail && chunk_w >= 4 && N > chunk_w) {
+        int rem = N;
+        while (rem > 0) {
+            if (rem <= chunk_w) {
+                chunk_sizes.push_back(rem);
+                rem = 0;
+            } else if (rem <= kMaxBatch && (rem - chunk_w) <= 4) {
+                // Merge trailing 1..4 remainder into previous chunk (e.g. 8+1->9, 8+4->12) to save 1 full weight pass!
+                chunk_sizes.push_back(rem);
+                rem = 0;
+            } else if (chunk_w > 8 && rem < 2 * chunk_w && (rem - chunk_w) <= 3) {
+                // Split e.g. 17 -> 9+8, 18 -> 10+8, 19 -> 11+8 instead of 16+1/2/3!
+                int second = 8;
+                int first = rem - second;
+                chunk_sizes.push_back(first);
+                chunk_sizes.push_back(second);
+                rem = 0;
+            } else {
+                chunk_sizes.push_back(chunk_w);
+                rem -= chunk_w;
+            }
+        }
+    } else {
+        for (int off = 0; off < N; off += chunk_w) {
+            chunk_sizes.push_back(std::min(chunk_w, N - off));
+        }
+    }
+
+    int off = 0;
+    for (int B : chunk_sizes) {
         const int chunk_pos0 = pos0 + off;
         float *x_ptrs[kMaxBatch];
         for (int b = 0; b < B; ++b) {
@@ -1670,6 +1891,7 @@ int32_t Engine::prefill_span(Session &sess,
                 sess.commit_token_id(chunk_pos0 + b, ids[size_t(off + b)]);
             }
         }
+        off += B;
     }
 
     if (use_prune) {
@@ -1708,10 +1930,13 @@ int32_t Engine::prefill_span(Session &sess,
     if (timing) {
         local_t.total_ms = ms_since(t_all);
         local_t.other_ms = std::max(0.0, local_t.total_ms - local_t.ffn_ms - local_t.conv_proj_ms -
-                                             local_t.attn_proj_ms - local_t.lm_head_ms);
+                                             local_t.attn_proj_ms - local_t.gqa_ms - local_t.lm_head_ms);
         timing->ffn_ms += local_t.ffn_ms;
+        timing->ffn_gu_ms += local_t.ffn_gu_ms;
+        timing->ffn_down_ms += local_t.ffn_down_ms;
         timing->conv_proj_ms += local_t.conv_proj_ms;
         timing->attn_proj_ms += local_t.attn_proj_ms;
+        timing->gqa_ms += local_t.gqa_ms;
         timing->lm_head_ms += local_t.lm_head_ms;
         timing->other_ms += local_t.other_ms;
         timing->total_ms += local_t.total_ms;
@@ -1746,10 +1971,13 @@ int32_t Engine::decode_step(Session &sess, int32_t token_id, const SamplingParam
     if (timing) {
         local_t.total_ms = ms_since(t_all);
         local_t.other_ms = std::max(0.0, local_t.total_ms - local_t.ffn_ms - local_t.conv_proj_ms -
-                                             local_t.attn_proj_ms - local_t.lm_head_ms);
+                                             local_t.attn_proj_ms - local_t.gqa_ms - local_t.lm_head_ms);
         timing->ffn_ms += local_t.ffn_ms;
+        timing->ffn_gu_ms += local_t.ffn_gu_ms;
+        timing->ffn_down_ms += local_t.ffn_down_ms;
         timing->conv_proj_ms += local_t.conv_proj_ms;
         timing->attn_proj_ms += local_t.attn_proj_ms;
+        timing->gqa_ms += local_t.gqa_ms;
         timing->lm_head_ms += local_t.lm_head_ms;
         timing->other_ms += local_t.other_ms;
         timing->total_ms += local_t.total_ms;
@@ -1806,10 +2034,13 @@ void Engine::verify_staged(Session &sess, const int32_t *tokens, int M,
     if (timing) {
         local_t.total_ms = ms_since(t_all);
         local_t.other_ms = std::max(0.0, local_t.total_ms - local_t.ffn_ms - local_t.conv_proj_ms -
-                                             local_t.attn_proj_ms - local_t.lm_head_ms);
+                                             local_t.attn_proj_ms - local_t.gqa_ms - local_t.lm_head_ms);
         timing->ffn_ms += local_t.ffn_ms;
+        timing->ffn_gu_ms += local_t.ffn_gu_ms;
+        timing->ffn_down_ms += local_t.ffn_down_ms;
         timing->conv_proj_ms += local_t.conv_proj_ms;
         timing->attn_proj_ms += local_t.attn_proj_ms;
+        timing->gqa_ms += local_t.gqa_ms;
         timing->lm_head_ms += local_t.lm_head_ms;
         timing->other_ms += local_t.other_ms;
         timing->total_ms += local_t.total_ms;
@@ -1828,7 +2059,8 @@ Engine::GenerateResult Engine::generate_from_prompt(
     const std::function<void(int32_t, bool)> &on_prefill_done,
     StepTiming *prefill_timing,
     StepTiming *decode_timing,
-    const CheckpointDumper *dumper) {
+    const CheckpointDumper *dumper,
+    PrefixSnapshotCache *prefix_cache) {
 
     GenerateResult res;
     auto t_start = std::chrono::steady_clock::now();
@@ -1836,6 +2068,7 @@ Engine::GenerateResult Engine::generate_from_prompt(
 
     // Prefix reuse check: for hybrid Conv+SWA models, can ONLY reuse if prompt_ids starts
     // with the ENTIRE committed session history (never mid-truncate without a snapshot!).
+    sess.set_compute_signature(uint32_t(opts_.backend), kComputeMathVersion);
     const auto &cur_toks = sess.tokens();
     bool can_reuse = (!cur_toks.empty() && int(prompt_ids.size()) >= sess.pos());
     if (can_reuse) {
@@ -1843,8 +2076,14 @@ Engine::GenerateResult Engine::generate_from_prompt(
             if (cur_toks[size_t(i)] != prompt_ids[size_t(i)]) { can_reuse = false; break; }
         }
     }
+    if (can_reuse && sess.pos() == int(prompt_ids.size()) && !(sess.has_last_state() && samp.greedy)) {
+        can_reuse = false;
+    }
     if (!can_reuse) {
         sess.reset();
+        if (prefix_cache) {
+            (void)prefix_cache->restore_longest_prefix(sess, prompt_ids, samp.greedy);
+        }
     }
     res.restored_tokens = sess.pos();
 

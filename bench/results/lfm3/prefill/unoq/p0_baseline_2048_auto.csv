@@ -1,0 +1,2 @@
+P,R,N,B,M,K_tile,kv,prune,trial,order,prefill_ms,ffn_ms,ffn_gu_ms,ffn_down_ms,conv_ms,proj_ms,gqa_ms,head_ms,other_ms,ttft_ms,first_visible_ms,logit_diff,top1_diff
+2048,0,2048,8,2,1536,auto,1,0,P0_2048_auto,187023.115,120421.389,79656.996,40764.393,25502.744,12875.677,21702.617,47.424,6473.253,187023.115,187023.120,,0

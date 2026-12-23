@@ -1,0 +1,223 @@
+--- lfm3_kernels.cpp
++++ lfm3_kernels.cpp
+@@ -11,6 +11,73 @@
+ #endif
+
+ #include "kernels/scalar/lfm3_quant.hpp"
++
++
++namespace quant::neon {
++template<int M>
++static inline __attribute__((always_inline)) void kernel_shared(
++    const PackedQ4Super8 *__restrict__ sp, int n_sp, const BlockA8 *const x[M], float32x4_t acc[M]) {
++    constexpr int PrefetchPanels=0;
++    const uint8x16_t mask0f = vdupq_n_u8(0x0Fu);
++    // Reuse one unpack over M input positions (4 or 8) for the offline benchmark.
++    const PackedQ4Super8 *__restrict__ end = sp + n_sp;
++    int blk_off = 0;
++    for (const PackedQ4Super8 *__restrict__ cur = sp; cur < end; ++cur, blk_off += 8) {
++        if constexpr (PrefetchPanels > 0) __builtin_prefetch(cur + PrefetchPanels, 0, 0);
++
++        for (int b = 0; b < 8; ++b) {
++            const uint8_t *__restrict__ wb = cur->w[b][0];
++            if constexpr (PrefetchPanels > 0) __builtin_prefetch(wb + 320, 0, 0);
++            uint8x16_t u0 = vld1q_u8(wb + 0);
++            uint8x16_t u1 = vld1q_u8(wb + 16);
++            uint8x16_t u2 = vld1q_u8(wb + 32);
++            uint8x16_t u3 = vld1q_u8(wb + 48);
++            float32x4_t d = load_fp16x4(cur->d[b]);
++
++            int8x16_t l0 = vreinterpretq_s8_u8(vandq_u8(u0, mask0f));
++            int8x16_t l1 = vreinterpretq_s8_u8(vandq_u8(u1, mask0f));
++            int8x16_t l2 = vreinterpretq_s8_u8(vandq_u8(u2, mask0f));
++            int8x16_t l3 = vreinterpretq_s8_u8(vandq_u8(u3, mask0f));
++            int8x16_t h0 = vreinterpretq_s8_u8(vshrq_n_u8(u0, 4));
++            int8x16_t h1 = vreinterpretq_s8_u8(vshrq_n_u8(u1, 4));
++            int8x16_t h2 = vreinterpretq_s8_u8(vshrq_n_u8(u2, 4));
++            int8x16_t h3 = vreinterpretq_s8_u8(vshrq_n_u8(u3, 4));
++
++            auto run_pos = [&](const BlockA8 &xb, float32x4_t &a) {
++                int8x16_t xlo = vld1q_s8(xb.q);
++                int8x16_t xhi = vld1q_s8(xb.q + 16);
++                int8x8_t xlo_l = vget_low_s8(xlo);
++                int8x8_t xhi_l = vget_low_s8(xhi);
++                int16x8_t p0 = vmull_s8(vget_low_s8(l0), xlo_l);
++                int16x8_t p1 = vmull_s8(vget_low_s8(l1), xlo_l);
++                int16x8_t p2 = vmull_s8(vget_low_s8(l2), xlo_l);
++                int16x8_t p3 = vmull_s8(vget_low_s8(l3), xlo_l);
++                p0 = vmlal_high_s8(p0, l0, xlo);
++                p1 = vmlal_high_s8(p1, l1, xlo);
++                p2 = vmlal_high_s8(p2, l2, xlo);
++                p3 = vmlal_high_s8(p3, l3, xlo);
++                p0 = vmlal_s8(p0, vget_low_s8(h0), xhi_l);
++                p1 = vmlal_s8(p1, vget_low_s8(h1), xhi_l);
++                p2 = vmlal_s8(p2, vget_low_s8(h2), xhi_l);
++                p3 = vmlal_s8(p3, vget_low_s8(h3), xhi_l);
++                p0 = vmlal_high_s8(p0, h0, xhi);
++                p1 = vmlal_high_s8(p1, h1, xhi);
++                p2 = vmlal_high_s8(p2, h2, xhi);
++                p3 = vmlal_high_s8(p3, h3, xhi);
++                int32x4_t sum = vpaddlq_s16(vpaddq_s16(vpaddq_s16(p0, p1), vpaddq_s16(p2, p3)));
++                sum = vsubq_s32(sum, vdupq_n_s32(xb.sum8));
++                a = vfmaq_f32(a, vcvtq_f32_s32(sum), vmulq_n_f32(d, xb.scale));
++            };
++            #pragma clang loop unroll(full)
++            for (int m = 0; m < M; ++m) {
++                run_pos(x[m][blk_off + b], acc[m]);
++            }
++        }
++    }
++}
++
++}
++int g_variant=2;
+
+ namespace lfm3::neon {
+
+@@ -659,8 +726,76 @@
+     ffn_gate_up_silu_super8_impl<4>(W_gu, ffn_dim, cols, xs, ys, pool);
+ }
+
++template<int T>
++void ffn_gate_up_silu_super8_prefill_batch_impl_pf(const PackedQ4Super8 *W_gu, int ffn_dim, int cols, int B,
++                                           const BlockA8 *const *xs, BlockA8 *const *ys_a8, ThreadPool &pool) {
++    if (B == 1) { ffn_gate_up_silu_super8_m1(W_gu, ffn_dim, cols, xs[0], ys_a8[0], pool); return; }
++    if (B == 2) { ffn_gate_up_silu_super8_m2(W_gu, ffn_dim, cols, xs[0], xs[1], ys_a8[0], ys_a8[1], pool); return; }
++    const int n_sp = cols / 256;
++    const int nb_out = ffn_dim / 32;
++    pool.parallel_for([&](int tid, int nt) {
++        const int b0 = nb_out * tid / nt;
++        const int b1 = nb_out * (tid + 1) / nt;
++        alignas(16) float act[16][32];
++        for (int ob = b0; ob < b1; ++ob) {
++            const int g_base = ob * 8;
++            for (int t = 0; t < 8; ++t) {
++                const PackedQ4Super8 *tile = &W_gu[size_t((g_base + t) * 2) * size_t(n_sp)];
++                float32x4_t og_all[16];
++                // L1-hot order: finish all B positions on gate strip (4.6 KiB) before loading up strip!
++                int b = 0;
++
++                for (; b + T <= B; b += T) {
++                    float32x4_t og[T] = {};
++                    ::quant::neon::kernel_shared<T>(tile, n_sp, xs+b, og);
++                    for(int j=0;j<T;j++) og_all[b+j]=og[j];
++                }
++                for (; b + 2 <= B; b += 2) {
++                    const BlockA8 *xp[2] = {xs[b], xs[b + 1]};
++                    float32x4_t og[2] = {vdupq_n_f32(0.0f), vdupq_n_f32(0.0f)};
++                    ::quant::neon::kernel_q4_super8_accum<2>(tile, n_sp, xp, og);
++                    og_all[b] = og[0];
++                    og_all[b + 1] = og[1];
++                }
++                if (b < B) {
++                    const BlockA8 *xp[1] = {xs[b]};
++                    float32x4_t og[1] = {vdupq_n_f32(0.0f)};
++                    ::quant::neon::kernel_q4_super8_accum<1>(tile, n_sp, xp, og);
++                    og_all[b] = og[0];
++                }
++                b = 0;
++
++                for (; b + T <= B; b += T) {
++                    float32x4_t ou[T] = {};
++                    ::quant::neon::kernel_shared<T>(tile+n_sp, n_sp, xs+b, ou);
++                    for(int j=0;j<T;j++) vst1q_f32(act[b+j] + t * 4, ::quant::neon::neon_silu_mul(og_all[b+j], ou[j]));
++                }
++                for (; b + 2 <= B; b += 2) {
++                    const BlockA8 *xp[2] = {xs[b], xs[b + 1]};
++                    float32x4_t ou[2] = {vdupq_n_f32(0.0f), vdupq_n_f32(0.0f)};
++                    ::quant::neon::kernel_q4_super8_accum<2>(tile + n_sp, n_sp, xp, ou);
++                    vst1q_f32(act[b] + t * 4, ::quant::neon::neon_silu_mul(og_all[b], ou[0]));
++                    vst1q_f32(act[b + 1] + t * 4, ::quant::neon::neon_silu_mul(og_all[b + 1], ou[1]));
++                }
++                if (b < B) {
++                    const BlockA8 *xp[1] = {xs[b]};
++                    float32x4_t ou[1] = {vdupq_n_f32(0.0f)};
++                    ::quant::neon::kernel_q4_super8_accum<1>(tile + n_sp, n_sp, xp, ou);
++                    vst1q_f32(act[b] + t * 4, ::quant::neon::neon_silu_mul(og_all[b], ou[0]));
++                }
++            }
++            for (int b = 0; b < B; ++b) {
++                ::quant::neon::quantize_a8_neon(act[b], &ys_a8[b][ob], 32);
++            }
++        }
++    });
++}
++
++
+ void ffn_gate_up_silu_super8_prefill_batch(const PackedQ4Super8 *W_gu, int ffn_dim, int cols, int B,
+                                            const BlockA8 *const *xs, BlockA8 *const *ys_a8, ThreadPool &pool) {
++    if (g_variant == 4) return ffn_gate_up_silu_super8_prefill_batch_impl_pf<4>(W_gu, ffn_dim, cols, B, xs, ys_a8, pool);
++    if (g_variant == 8) return ffn_gate_up_silu_super8_prefill_batch_impl_pf<8>(W_gu, ffn_dim, cols, B, xs, ys_a8, pool);
+     if (B == 1) { ffn_gate_up_silu_super8_m1(W_gu, ffn_dim, cols, xs[0], ys_a8[0], pool); return; }
+     if (B == 2) { ffn_gate_up_silu_super8_m2(W_gu, ffn_dim, cols, xs[0], xs[1], ys_a8[0], ys_a8[1], pool); return; }
+     const int n_sp = cols / 256;
+@@ -808,9 +943,69 @@
+     ffn_down_ktiled_super8_impl<4>(W, rows, cols, row_strip, k_tile, xs, ys, pool);
+ }
+
++template<int T>
++void ffn_down_ktiled_super8_prefill_batch_impl_pf(const PackedQ4Super8 *panels, int rows, int cols,
++                                          int row_strip, int k_tile, int B,
++                                          const BlockA8 *const *xs, float *const *ys, ThreadPool &pool) {
++    if (B == 1) { ffn_down_ktiled_super8_m1(panels, rows, cols, row_strip, k_tile, xs[0], ys[0], pool); return; }
++    if (B == 2) { ffn_down_ktiled_super8_m2(panels, rows, cols, row_strip, k_tile, xs[0], xs[1], ys[0], ys[1], pool); return; }
++    const int n_strips = rows / row_strip;
++    const int G = row_strip / 4;
++    const int n_ktiles = cols / k_tile;
++    const int SP = k_tile / 256;
++    const int BLK_PER_KT = k_tile / 32;
++
++    pool.parallel_for([&](int tid, int nt) {
++        const int s0 = n_strips * tid / nt;
++        const int s1 = n_strips * (tid + 1) / nt;
++        for (int strip = s0; strip < s1; ++strip) {
++            alignas(64) float32x4_t acc[16][16];
++            for (int g = 0; g < G; ++g) {
++                for (int b = 0; b < B; ++b) acc[g][b] = vdupq_n_f32(0.0f);
++            }
++            const PackedQ4Super8 *p = &panels[size_t(strip) * size_t(n_ktiles) * size_t(G) * size_t(SP)];
++            for (int kt = 0; kt < n_ktiles; ++kt) {
++                const size_t xoff = size_t(kt) * size_t(BLK_PER_KT);
++                for (int g = 0; g < G; ++g) {
++                    int b = 0;
++
++                    for (; b + T <= B; b += T) {
++                        const BlockA8 *xp[T];
++                        float32x4_t sm[T];
++                        for(int j=0;j<T;j++){xp[j]=xs[b+j]+xoff;sm[j]=acc[g][b+j];}
++                        ::quant::neon::kernel_shared<T>(p,SP,xp,sm);
++                        for(int j=0;j<T;j++)acc[g][b+j]=sm[j];
++                    }
++                    for (; b + 2 <= B; b += 2) {
++                        const BlockA8 *xp[2] = {xs[b] + xoff, xs[b + 1] + xoff};
++                        float32x4_t a2[2] = {acc[g][b], acc[g][b + 1]};
++                        ::quant::neon::kernel_q4_super8_accum<2>(p, SP, xp, a2);
++                        acc[g][b] = a2[0];
++                        acc[g][b + 1] = a2[1];
++                    }
++                    if (b < B) {
++                        const BlockA8 *xp[1] = {xs[b] + xoff};
++                        float32x4_t a1[1] = {acc[g][b]};
++                        ::quant::neon::kernel_q4_super8_accum<1>(p, SP, xp, a1);
++                        acc[g][b] = a1[0];
++                    }
++                    p += SP;
++                }
++            }
++            const int row_base = strip * row_strip;
++            for (int g = 0; g < G; ++g) {
++                for (int b = 0; b < B; ++b) vst1q_f32(ys[b] + row_base + g * 4, acc[g][b]);
++            }
++        }
++    });
++}
++
++
+ void ffn_down_ktiled_super8_prefill_batch(const PackedQ4Super8 *panels, int rows, int cols,
+                                           int row_strip, int k_tile, int B,
+                                           const BlockA8 *const *xs, float *const *ys, ThreadPool &pool) {
++    if (g_variant == 4) return ffn_down_ktiled_super8_prefill_batch_impl_pf<4>(panels, rows, cols, row_strip, k_tile, B, xs, ys, pool);
++    if (g_variant == 8) return ffn_down_ktiled_super8_prefill_batch_impl_pf<8>(panels, rows, cols, row_strip, k_tile, B, xs, ys, pool);
+     if (B == 1) { ffn_down_ktiled_super8_m1(panels, rows, cols, row_strip, k_tile, xs[0], ys[0], pool); return; }
+     if (B == 2) { ffn_down_ktiled_super8_m2(panels, rows, cols, row_strip, k_tile, xs[0], xs[1], ys[0], ys[1], pool); return; }
+     const int n_strips = rows / row_strip;

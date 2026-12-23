@@ -240,6 +240,8 @@ public:
                                  const std::vector<int32_t> *target_ids = nullptr,
                                  bool allow_exact_last_state = true);
 
+    uint64_t model_fingerprint() const { return model_fingerprint_; }
+    uint64_t template_hash() const { return template_hash_; }
     size_t state_bytes() const;
     std::mt19937_64 &rng() { return rng_; }
 
@@ -325,6 +327,83 @@ private:
     void fill_rope_global(int abs_pos) const;
     void fill_rope_swa(int abs_pos) const;
     void ensure_page_writable(int fi, int page_idx);
+};
+
+// P5: Bounded-memory multi-boundary in-memory prefix snapshot cache (LRU eviction).
+// Stores multiple committed SessionSnapshot boundaries (e.g., system prompt end + turn forks),
+// shares read-only global KV pages across entries (counted once in memory accounting),
+// and matches only exact complete tokenized prefixes (never truncating Conv/SWA state).
+struct PrefixCacheStats {
+    size_t entry_count = 0;
+    size_t max_bytes = 0;
+    size_t total_bytes = 0;         // conv_swa_bytes + shared_global_bytes
+    size_t conv_swa_bytes = 0;      // copied ShortConv + SWA + token metadata bytes
+    size_t shared_global_bytes = 0; // unique GlobalKvPage bytes counted ONCE across entries
+    size_t unique_global_pages = 0;
+    uint64_t puts = 0;
+    uint64_t lookups = 0;
+    uint64_t hits = 0;
+    uint64_t exact_hits = 0;
+    uint64_t evictions = 0;
+    double last_put_ms = 0.0;
+    double last_lookup_ms = 0.0;
+    double last_restore_ms = 0.0;
+    double last_evict_ms = 0.0;
+};
+
+struct PrefixRestoreResult {
+    bool hit = false;
+    bool exact_hit = false;
+    bool usable_exact_last_state = false;
+    int restored_tokens = 0;
+    int32_t last_greedy_id = -1;
+    double lookup_ms = 0.0;
+    double restore_ms = 0.0;
+    std::string label;
+};
+
+class PrefixSnapshotCache {
+public:
+    explicit PrefixSnapshotCache(size_t max_bytes = 64ULL * 1024ULL * 1024ULL)
+        : max_bytes_(max_bytes) {}
+
+    void set_max_bytes(size_t max_bytes);
+    size_t max_bytes() const { return max_bytes_; }
+    void clear();
+
+    // Save a committed Session boundary (rejects pos == 0 or max_bytes == 0).
+    // Returns true if stored (or refreshed), false if disabled or single entry exceeds budget.
+    bool put(const Session &sess, const std::string &label = "", bool pin = false);
+
+    // Find the longest compatible committed prefix matching target_ids[0..pos-1] verbatim,
+    // and restore it into `sess`. Never truncates a longer snapshot.
+    // If an exact match exists without a usable greedy last state (e.g. non-greedy sampling),
+    // prefers the longest strictly shorter prefix if available; otherwise leaves `sess` untouched
+    // and reports hit=false (caller safely falls back to cold recompute).
+    PrefixRestoreResult restore_longest_prefix(Session &sess,
+                                               const std::vector<int32_t> &target_ids,
+                                               bool allow_exact_last_state = true);
+
+    PrefixCacheStats stats() const;
+    size_t size() const { return entries_.size(); }
+
+private:
+    struct Entry {
+        std::string label;
+        bool pinned = false;
+        uint64_t last_used_seq = 0;
+        size_t conv_swa_bytes = 0;
+        SessionSnapshot snap;
+    };
+
+    static size_t measure_conv_swa_bytes(const SessionSnapshot &snap);
+    void recompute_memory_locked() const;
+    void evict_to_budget(size_t keep_idx);
+
+    size_t max_bytes_ = 64ULL * 1024ULL * 1024ULL;
+    uint64_t use_clock_ = 0;
+    std::vector<Entry> entries_;
+    mutable PrefixCacheStats stats_{};
 };
 
 }  // namespace lfm3

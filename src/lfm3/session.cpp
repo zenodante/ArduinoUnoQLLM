@@ -5,7 +5,9 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <limits>
 #include <stdexcept>
+#include <unordered_set>
 
 #include "kernels/scalar/lfm3_quant.hpp"
 
@@ -1043,6 +1045,245 @@ KvCacheLoadResult Session::load_cache(const ModelView &model,
     res.mode = kv_mode_str();
     res.load_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
     return res;
+}
+
+// ============================================================================
+// P5: Bounded-memory multi-boundary PrefixSnapshotCache (LRU eviction)
+// ============================================================================
+size_t PrefixSnapshotCache::measure_conv_swa_bytes(const SessionSnapshot &snap) {
+    size_t total = sizeof(SessionSnapshot) + snap.tokens.size() * sizeof(int32_t);
+    for (int ci = 0; ci < kNumConvLayers; ++ci) {
+        total += snap.conv_hist[size_t(ci)].size() * sizeof(float);
+    }
+    for (int si = 0; si < kNumSlidingAttnLayers; ++si) {
+        total += (snap.swa_k16[size_t(si)].size() + snap.swa_v16[size_t(si)].size()) * sizeof(uint16_t);
+        total += (snap.swa_k32[size_t(si)].size() + snap.swa_v32[size_t(si)].size()) * sizeof(float);
+    }
+    return total;
+}
+
+void PrefixSnapshotCache::recompute_memory_locked() const {
+    size_t cs_bytes = 0;
+    size_t g_bytes = 0;
+    std::unordered_set<const GlobalKvPage *> seen;
+    for (const auto &e : entries_) {
+        cs_bytes += e.conv_swa_bytes;
+        for (int fi = 0; fi < kNumFullAttnLayers; ++fi) {
+            for (const auto &pg : e.snap.global_pages[size_t(fi)]) {
+                if (pg && seen.insert(pg.get()).second) {
+                    g_bytes += pg->mem_bytes();
+                }
+            }
+        }
+    }
+    stats_.entry_count = entries_.size();
+    stats_.max_bytes = max_bytes_;
+    stats_.conv_swa_bytes = cs_bytes;
+    stats_.shared_global_bytes = g_bytes;
+    stats_.unique_global_pages = seen.size();
+    stats_.total_bytes = cs_bytes + g_bytes;
+}
+
+void PrefixSnapshotCache::set_max_bytes(size_t max_bytes) {
+    max_bytes_ = max_bytes;
+    if (max_bytes_ == 0) {
+        clear();
+        return;
+    }
+    evict_to_budget(size_t(-1));
+}
+
+void PrefixSnapshotCache::clear() {
+    entries_.clear();
+    recompute_memory_locked();
+}
+
+void PrefixSnapshotCache::evict_to_budget(size_t keep_idx) {
+    auto t0 = std::chrono::steady_clock::now();
+    bool evicted_any = false;
+    recompute_memory_locked();
+    while (stats_.total_bytes > max_bytes_ && !entries_.empty()) {
+        size_t victim = size_t(-1);
+        uint64_t best_seq = std::numeric_limits<uint64_t>::max();
+        for (size_t i = 0; i < entries_.size(); ++i) {
+            if (i == keep_idx || entries_[i].pinned) continue;
+            if (entries_[i].last_used_seq < best_seq) {
+                best_seq = entries_[i].last_used_seq;
+                victim = i;
+            }
+        }
+        if (victim == size_t(-1)) {
+            for (size_t i = 0; i < entries_.size(); ++i) {
+                if (i == keep_idx) continue;
+                if (entries_[i].last_used_seq < best_seq) {
+                    best_seq = entries_[i].last_used_seq;
+                    victim = i;
+                }
+            }
+        }
+        if (victim == size_t(-1)) break;
+        entries_.erase(entries_.begin() + ptrdiff_t(victim));
+        if (keep_idx != size_t(-1) && victim < keep_idx) --keep_idx;
+        stats_.evictions++;
+        evicted_any = true;
+        recompute_memory_locked();
+    }
+    if (evicted_any) {
+        stats_.last_evict_ms =
+            std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+    }
+}
+
+bool PrefixSnapshotCache::put(const Session &sess, const std::string &label, bool pin) {
+    if (max_bytes_ == 0 || sess.pos() <= 0 || sess.staged_m() != 0) return false;
+    auto t0 = std::chrono::steady_clock::now();
+
+    SessionSnapshot snap = sess.snapshot();
+    const size_t cs_bytes = measure_conv_swa_bytes(snap);
+
+    size_t idx = size_t(-1);
+    for (size_t i = 0; i < entries_.size(); ++i) {
+        const auto &es = entries_[i].snap;
+        if (es.pos == snap.pos &&
+            es.model_fingerprint == snap.model_fingerprint &&
+            es.template_hash == snap.template_hash &&
+            normalize_kv_policy(es.kv_precision) == normalize_kv_policy(snap.kv_precision) &&
+            es.kv_q8_threshold == snap.kv_q8_threshold &&
+            es.compute_backend_id == snap.compute_backend_id &&
+            es.compute_math_version == snap.compute_math_version &&
+            es.tokens == snap.tokens) {
+            idx = i;
+            break;
+        }
+    }
+
+    if (idx != size_t(-1)) {
+        entries_[idx].snap = std::move(snap);
+        entries_[idx].conv_swa_bytes = cs_bytes;
+        if (!label.empty()) entries_[idx].label = label;
+        entries_[idx].pinned = entries_[idx].pinned || pin;
+        entries_[idx].last_used_seq = ++use_clock_;
+    } else {
+        Entry e;
+        e.label = label;
+        e.pinned = pin;
+        e.last_used_seq = ++use_clock_;
+        e.conv_swa_bytes = cs_bytes;
+        e.snap = std::move(snap);
+        entries_.push_back(std::move(e));
+        idx = entries_.size() - 1;
+    }
+
+    evict_to_budget(idx);
+    if (stats_.total_bytes > max_bytes_ && idx < entries_.size()) {
+        entries_.erase(entries_.begin() + ptrdiff_t(idx));
+        stats_.evictions++;
+        recompute_memory_locked();
+        stats_.last_put_ms =
+            std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+        return false;
+    }
+
+    stats_.puts++;
+    stats_.last_put_ms =
+        std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+    return true;
+}
+
+PrefixRestoreResult PrefixSnapshotCache::restore_longest_prefix(Session &sess,
+                                                                const std::vector<int32_t> &target_ids,
+                                                                bool allow_exact_last_state) {
+    PrefixRestoreResult res;
+    auto t_lu0 = std::chrono::steady_clock::now();
+    stats_.lookups++;
+
+    if (entries_.empty() || target_ids.empty()) {
+        res.lookup_ms =
+            std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_lu0).count();
+        stats_.last_lookup_ms = res.lookup_ms;
+        return res;
+    }
+
+    const uint64_t mf = sess.model_fingerprint();
+    const uint64_t th = sess.template_hash();
+    const uint32_t bid = sess.compute_backend_id();
+    const uint32_t mver = sess.compute_math_version();
+    const KvPrecision kvp = normalize_kv_policy(sess.kv_precision());
+    const int kv_thr = sess.kv_q8_threshold();
+    const PagePrec swa_p = sess.swa_prec();
+    const int max_ctx = sess.max_context();
+    const int target_len = int(target_ids.size());
+
+    size_t best_idx = size_t(-1);
+    int best_pos = -1;
+    uint64_t best_seq = 0;
+    bool saw_unusable_exact = false;
+
+    for (size_t i = 0; i < entries_.size(); ++i) {
+        const auto &s = entries_[i].snap;
+        if (s.pos <= 0 || s.pos > target_len || s.pos > max_ctx) continue;
+        if (s.model_fingerprint != mf || s.template_hash != th) continue;
+        if (s.swa_prec != swa_p || normalize_kv_policy(s.kv_precision) != kvp) continue;
+        if (sess.kv_precision() == KvPrecision::Auto && s.kv_q8_threshold != kv_thr) continue;
+        if (bid != 0 && s.compute_backend_id != 0 && s.compute_backend_id != bid) continue;
+        if (s.compute_math_version != mver) continue;
+        if (int(s.tokens.size()) < s.pos) continue;
+
+        bool match = true;
+        for (int p = 0; p < s.pos; ++p) {
+            if (s.tokens[size_t(p)] != target_ids[size_t(p)]) {
+                match = false;
+                break;
+            }
+        }
+        if (!match) continue;
+
+        const bool is_exact = (s.pos == target_len);
+        const bool usable_exact = (is_exact && allow_exact_last_state && s.has_last_state && s.last_greedy_id >= 0);
+        if (is_exact && !usable_exact) {
+            saw_unusable_exact = true;
+            continue;
+        }
+
+        if (s.pos > best_pos || (s.pos == best_pos && entries_[i].last_used_seq > best_seq)) {
+            best_pos = s.pos;
+            best_seq = entries_[i].last_used_seq;
+            best_idx = i;
+        }
+    }
+
+    res.lookup_ms =
+        std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_lu0).count();
+    stats_.last_lookup_ms = res.lookup_ms;
+
+    if (best_idx == size_t(-1)) {
+        res.exact_hit = saw_unusable_exact;
+        return res;
+    }
+
+    auto t_res0 = std::chrono::steady_clock::now();
+    entries_[best_idx].last_used_seq = ++use_clock_;
+    sess.restore_snapshot(entries_[best_idx].snap);
+    res.restore_ms =
+        std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_res0).count();
+    stats_.last_restore_ms = res.restore_ms;
+
+    res.hit = true;
+    res.restored_tokens = sess.pos();
+    res.exact_hit = (res.restored_tokens == target_len);
+    res.usable_exact_last_state =
+        (res.exact_hit && allow_exact_last_state && sess.has_last_state() && sess.last_greedy_id() >= 0);
+    res.last_greedy_id = res.usable_exact_last_state ? sess.last_greedy_id() : -1;
+    res.label = entries_[best_idx].label;
+
+    stats_.hits++;
+    if (res.exact_hit) stats_.exact_hits++;
+    return res;
+}
+
+PrefixCacheStats PrefixSnapshotCache::stats() const {
+    recompute_memory_locked();
+    return stats_;
 }
 
 }  // namespace lfm3

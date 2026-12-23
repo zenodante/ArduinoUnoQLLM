@@ -1,0 +1,15 @@
+[meta] model_fp=96786603f1738444 load_ms=554.41 pack_ms=0.15 threads=4 pin=0 base(B=8,M=2,gu=1,dn=1) cand[FINAL_B16](B=16,M=8,gu=1,dn=1) abba=5 K_tile=1536 kv=fp16 prune=1 profile=0 check_logits=0 prompt_kind=mixed ids_hash=e93cddcc5acbb671
+[sys start] freq_khz=2016000 temp=cpuss0-thermal=44000 rss=52664 kB mem_avail=3332088 kB swap_free=1747488 kB majflt=0 minflt=11088
+[summary P=39 tag=P0_M2 B=8 M=2] n=10 p50=3227.55 ms (12.08 tok/s) p95=3257.06 ms min=3217.99 max=3274.09 top1_diff=0
+[summary P=39 tag=FINAL_B16 B=16 M=8] n=10 p50=2612.72 ms (14.93 tok/s) p95=2629.51 ms min=2517.87 max=2632.62 top1_diff=0
+[delta P=39 FINAL_B16 vs P0_M2] total=-19.05% (3227.55 -> 2612.72 ms, 12.08 -> 14.93 tok/s)
+[summary P=88 tag=P0_M2 B=8 M=2] n=10 p50=7138.95 ms (12.33 tok/s) p95=7235.22 ms min=7103.34 max=7239.12 top1_diff=0
+[summary P=88 tag=FINAL_B16 B=16 M=8] n=10 p50=5576.97 ms (15.78 tok/s) p95=5612.11 ms min=5475.69 max=5624.21 top1_diff=0
+[delta P=88 FINAL_B16 vs P0_M2] total=-21.88% (7138.95 -> 5576.97 ms, 12.33 -> 15.78 tok/s)
+[summary P=128 tag=P0_M2 B=8 M=2] n=10 p50=10446.69 ms (12.25 tok/s) p95=10522.62 ms min=10381.29 max=10551.92 top1_diff=0
+[summary P=128 tag=FINAL_B16 B=16 M=8] n=10 p50=8082.85 ms (15.84 tok/s) p95=8133.84 ms min=8026.51 max=8141.39 top1_diff=0
+[delta P=128 FINAL_B16 vs P0_M2] total=-22.63% (10446.69 -> 8082.85 ms, 12.25 -> 15.84 tok/s)
+[summary P=168 tag=P0_M2 B=8 M=2] n=10 p50=13733.73 ms (12.23 tok/s) p95=13758.03 ms min=13706.53 max=13758.87 top1_diff=0
+[summary P=168 tag=FINAL_B16 B=16 M=8] n=10 p50=10693.20 ms (15.71 tok/s) p95=10764.76 ms min=10630.01 max=10772.48 top1_diff=0
+[delta P=168 FINAL_B16 vs P0_M2] total=-22.14% (13733.73 -> 10693.20 ms, 12.23 -> 15.71 tok/s)
+[sys end] freq_khz=2016000 temp=cpuss0-thermal=69800 rss=1140124 kB mem_avail=3347264 kB swap_free=1747492 kB majflt=0 minflt=91459

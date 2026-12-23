@@ -1,0 +1,12 @@
+[meta] model_fp=96786603f1738444 load_ms=576.82 pack_ms=0.14 threads=4 pin=0 base(B=8,M=8,gu=1,dn=1) cand[M8_all_proj](B=8,M=8,gu=1,dn=1) abba=2 K_tile=1536 kv=fp16 prune=1 profile=1 check_logits=1 prompt_kind=mixed ids_hash=e93cddcc5acbb671
+[sys start] freq_khz=2016000 temp=cpuss0-thermal=58800 rss=52588 kB mem_avail=3351532 kB swap_free=1747452 kB majflt=0 minflt=11081
+[summary P=39 tag=M8_ffn B=8 M=8] n=4 p50=2927.46 ms (13.32 tok/s) p95=2944.42 ms min=2859.41 max=2947.15 top1_diff=0 max_logit_diff=0 | p50_ffn=2023.85(gu=1377.52 dn=646.33) pct: ffn=69.1% conv=16.8% proj=8.5% gqa=0.4% head=1.2% other=4.0%
+[summary P=39 tag=M8_all_proj B=8 M=8] n=4 p50=2862.35 ms (13.63 tok/s) p95=3012.53 ms min=2843.06 max=3037.84 top1_diff=0 max_logit_diff=0 | p50_ffn=2032.18(gu=1387.52 dn=645.15) pct: ffn=71.0% conv=15.7% proj=7.9% gqa=0.4% head=1.1% other=4.0%
+[delta P=39 M8_all_proj vs M8_ffn] total=-2.22% (2927.46 -> 2862.35 ms, 13.32 -> 13.63 tok/s) ffn=+0.41% gu=+0.73% dn=-0.18%
+[summary P=128 tag=M8_ffn B=8 M=8] n=4 p50=9319.35 ms (13.73 tok/s) p95=9343.89 ms min=9240.80 max=9347.08 top1_diff=0 max_logit_diff=0 | p50_ffn=6412.32(gu=4392.99 dn=2019.32) pct: ffn=68.8% conv=17.1% proj=8.7% gqa=1.0% head=0.3% other=4.1%
+[summary P=128 tag=M8_all_proj B=8 M=8] n=4 p50=9038.44 ms (14.16 tok/s) p95=9050.41 ms min=8988.75 max=9051.45 top1_diff=0 max_logit_diff=0 | p50_ffn=6415.36(gu=4395.62 dn=2017.92) pct: ffn=71.1% conv=15.5% proj=7.9% gqa=1.0% head=0.4% other=4.1%
+[delta P=128 M8_all_proj vs M8_ffn] total=-3.01% (9319.35 -> 9038.44 ms, 13.73 -> 14.16 tok/s) ffn=+0.05% gu=+0.06% dn=-0.07%
+[summary P=168 tag=M8_ffn B=8 M=8] n=4 p50=12191.54 ms (13.78 tok/s) p95=12225.87 ms min=12167.02 max=12230.34 top1_diff=0 max_logit_diff=0 | p50_ffn=8349.49(gu=5729.16 dn=2619.02) pct: ffn=68.5% conv=17.2% proj=8.6% gqa=1.3% head=0.3% other=4.1%
+[summary P=168 tag=M8_all_proj B=8 M=8] n=4 p50=11914.93 ms (14.10 tok/s) p95=11945.60 ms min=11879.98 max=11950.90 top1_diff=0 max_logit_diff=0 | p50_ffn=8421.80(gu=5775.20 dn=2646.60) pct: ffn=70.7% conv=15.8% proj=7.7% gqa=1.3% head=0.3% other=4.2%
+[delta P=168 M8_all_proj vs M8_ffn] total=-2.27% (12191.54 -> 11914.93 ms, 13.78 -> 14.10 tok/s) ffn=+0.87% gu=+0.80% dn=+1.05%
+[sys end] freq_khz=2016000 temp=cpuss0-thermal=67300 rss=1139988 kB mem_avail=3348600 kB swap_free=1747488 kB majflt=0 minflt=45374

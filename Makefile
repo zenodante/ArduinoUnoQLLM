@@ -27,7 +27,8 @@ LFM3_COMMON_HDRS := src/kernels/scalar/dequant.hpp src/kernels/scalar/minicpm5_q
                     src/lfm3/model_view.hpp src/lfm3/text.hpp
 LFM3_COMMON_SRCS := src/lfm3/model_view.cpp src/lfm3/text.cpp
 LFM3_HDRS := $(LFM3_COMMON_HDRS) src/cpu/thread_pool.hpp \
-             src/kernels/neon/q4_0_common.hpp src/kernels/neon/q4k_q6k_common.hpp src/kernels/neon/lfm3_kernels.hpp \
+             src/kernels/neon/q4_0_common.hpp src/kernels/neon/q4k_q6k_common.hpp \
+             src/kernels/neon/lfm3_prefill_a53.hpp src/kernels/neon/lfm3_kernels.hpp \
              src/lfm3/session.hpp src/lfm3/forward.hpp src/lfm3/c_api.h
 LFM3_ENGINE_SRCS := $(LFM3_COMMON_SRCS) src/lfm3/session.cpp src/lfm3/forward.cpp src/kernels/neon/lfm3_kernels.cpp
 LFM3_LIB_SRCS := $(LFM3_ENGINE_SRCS) src/lfm3/c_api.cpp
@@ -125,9 +126,9 @@ test-minicpm5: $(BUILD_HOST)/test_minicpm5 $(BUILD_HOST)/v4_check $(BUILD_HOST)/
 
 lfm3: lfm3-host lfm3-a53
 
-lfm3-host: $(BUILD_HOST)/lfm3_inspect $(BUILD_HOST)/lfm3_cli $(BUILD_HOST)/liblfm3.a $(BUILD_HOST)/lfm3_microbench
+lfm3-host: $(BUILD_HOST)/lfm3_inspect $(BUILD_HOST)/lfm3_cli $(BUILD_HOST)/liblfm3.a $(BUILD_HOST)/lfm3_microbench $(BUILD_HOST)/lfm3_prefill_bench
 
-lfm3-a53: $(BUILD_A53)/lfm3_inspect $(BUILD_A53)/lfm3_cli $(BUILD_A53)/liblfm3.a $(BUILD_A53)/lfm3_microbench
+lfm3-a53: $(BUILD_A53)/lfm3_inspect $(BUILD_A53)/lfm3_cli $(BUILD_A53)/liblfm3.a $(BUILD_A53)/lfm3_microbench $(BUILD_A53)/lfm3_prefill_bench
 
 $(BUILD_HOST)/lfm3_inspect: app/lfm3_inspect.cpp $(LFM3_COMMON_SRCS) $(LFM3_COMMON_HDRS) | $(BUILD_HOST)
 	$(HOST_CXX) $(HOST_CXXFLAGS) $(REF_FLAGS) app/lfm3_inspect.cpp $(LFM3_COMMON_SRCS) -o $@
@@ -146,6 +147,12 @@ $(BUILD_HOST)/lfm3_microbench: bench/lfm3_microbench.cpp $(LFM3_COMMON_SRCS) src
 
 $(BUILD_A53)/lfm3_microbench: bench/lfm3_microbench.cpp $(LFM3_COMMON_SRCS) src/lfm3/session.cpp src/kernels/neon/lfm3_kernels.cpp $(LFM3_HDRS) | $(BUILD_A53)
 	mkdir -p $(LFM3_STAGE) && $(TARGET_CXX) $(TARGET_CXXFLAGS) $(REF_FLAGS) bench/lfm3_microbench.cpp $(LFM3_COMMON_SRCS) src/lfm3/session.cpp src/kernels/neon/lfm3_kernels.cpp -o $(LFM3_STAGE)/lfm3_microbench && cp $(LFM3_STAGE)/lfm3_microbench $@
+
+$(BUILD_HOST)/lfm3_prefill_bench: bench/lfm3_prefill_bench.cpp $(LFM3_ENGINE_SRCS) $(LFM3_HDRS) | $(BUILD_HOST)
+	$(HOST_CXX) $(HOST_CXXFLAGS) $(REF_FLAGS) bench/lfm3_prefill_bench.cpp $(LFM3_ENGINE_SRCS) -o $@
+
+$(BUILD_A53)/lfm3_prefill_bench: bench/lfm3_prefill_bench.cpp $(LFM3_ENGINE_SRCS) $(LFM3_HDRS) | $(BUILD_A53)
+	mkdir -p $(LFM3_STAGE) && $(TARGET_CXX) $(TARGET_CXXFLAGS) $(REF_FLAGS) bench/lfm3_prefill_bench.cpp $(LFM3_ENGINE_SRCS) -o $(LFM3_STAGE)/lfm3_prefill_bench && cp $(LFM3_STAGE)/lfm3_prefill_bench $@
 
 $(BUILD_HOST)/liblfm3.a: $(LFM3_LIB_SRCS) $(LFM3_HDRS) | $(BUILD_HOST)
 	mkdir -p $(LFM3_STAGE)/obj_host

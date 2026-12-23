@@ -1,0 +1,4 @@
+[meta] model_fp=96786603f1738444 load_ms=553.95 pack_ms=0.15 threads=4 pin=0 B=8 K_tile=1536 kv=auto prune=1 profile=1 check_logits=0 prompt_kind=mixed ids_hash=ca54fd108e89dfad
+[sys start] freq_khz=2016000 temp=cpuss0-thermal=57500 rss=52412 kB mem_avail=3342212 kB swap_free=1747388 kB majflt=0 minflt=11020
+[summary P=2048 B=8 kv=auto tag=P0_2048_auto] p50=187023.12 ms (10.95 tok/s) p95=187023.12 ms min=187023.12 max=187023.12 | avg_pct: ffn=64.4%(gu=42.6% dn=21.8%) conv=13.6% proj=6.9% gqa=11.6% head=0.0% other=3.5%
+[sys end] freq_khz=2016000 temp=cpuss0-thermal=66000 rss=1151112 kB mem_avail=3334572 kB swap_free=1747388 kB majflt=0 minflt=34839

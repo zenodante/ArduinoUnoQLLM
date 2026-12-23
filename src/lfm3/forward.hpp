@@ -37,10 +37,13 @@ struct SamplingParams {
 
 struct StepTiming {
     double ffn_ms = 0.0;        // Gate/Up + Down
+    double ffn_gu_ms = 0.0;     // Gate/Up + SiLU + A8 quant (fused)
+    double ffn_down_ms = 0.0;   // FFN Down projection
     double conv_proj_ms = 0.0;  // ShortConv in_proj + out_proj (or fused)
     double attn_proj_ms = 0.0;  // Q/K/V/Gate + O_proj
+    double gqa_ms = 0.0;        // Attention core (GQA-4 global/sliding)
     double lm_head_ms = 0.0;    // Tied Q6_K LM head
-    double other_ms = 0.0;      // Embed, norms, conv core, attn core, sampling, misc
+    double other_ms = 0.0;      // Embed, norms, conv core, RoPE/KV write, sampling, misc
     double total_ms = 0.0;
 };
 
@@ -54,12 +57,22 @@ struct EngineOptions {
     Backend backend = Backend::NeonA8;
     HeadLayout head_layout = HeadLayout::Auto;
     int threads = 4;
-    int chunk_size = 8;               // Layer-major prefill chunk width (1/2/4/8/16)
+    int chunk_size = 16;              // Layer-major prefill chunk width (1..16; default 16 w/ K_sub=768)
     bool prune_tail_layers = true;    // Tail two-layer prefill pruning (LFM3_PLAN 6.1)
     bool fuse_shortconv = true;       // Fused B/C/X + 7-tap conv for M=1 Q4_0
     bool ktiled_down = true;          // K-tiled Q4Super8 Down projection
     int down_row_strip = 64;          // 2048 / 64 = 32 strips
     int down_k_tile = 1536;           // 7680 / 1536 = 5 tiles (or 512 -> 15 tiles)
+    int prefill_down_sub_ktile = 768; // P3.2: logical sub-tile inside down_k_tile (0=off, 512, 768)
+    int prefill_tile = 8;             // P1/P2: Q4_0 prefill shared-unpack tile width M (2=baseline, 4, 8)
+    bool prefill_ffn_gu_shared = true;   // Apply prefill_tile to FFN Gate/Up (when prefill_tile > 2)
+    bool prefill_ffn_down_shared = true; // Apply prefill_tile to FFN Down (when prefill_tile > 2)
+    bool prefill_asm = true;             // P2: hand-scheduled A53 NEON assembly micro-kernel
+    bool prefill_a8x4 = true;            // P3.1: 4-row interleaved 160B BlockA8x4 activations
+    bool prefill_conv_shared = true;     // P3.4: promote prefill_tile/asm/a8x4 to ShortConv projections
+    bool prefill_attn_shared = true;     // P3.4: promote prefill_tile/asm/a8x4 to Attention projections
+    bool prefill_adaptive_tail = false;  // P3.3: adaptive tail chunking (default off: +1.0% slower on N=33)
+    bool prefill_gqa_dual = true;        // P4: dual-query global GQA sharing K/V loads & decode
     bool pin_threads = false;
     bool keep_full_logits = false;
     std::string pack_cache_path;      // optional mmap sidecar for packed weights
@@ -137,7 +150,8 @@ public:
         const std::function<void(int32_t, bool)> &on_prefill_done = nullptr,
         StepTiming *prefill_timing = nullptr,
         StepTiming *decode_timing = nullptr,
-        const CheckpointDumper *dumper = nullptr);
+        const CheckpointDumper *dumper = nullptr,
+        PrefixSnapshotCache *prefix_cache = nullptr);
 
     static int32_t sample_from_logits(const float *logits, size_t vocab,
                                       const SamplingParams &samp,
@@ -149,6 +163,23 @@ public:
 
     const ModelView &model() const { return *model_; }
     const EngineOptions &options() const { return opts_; }
+    // Update runtime-only prefill dispatch flags (chunk_size, prune_tail_layers, prefill_tile, etc.)
+    // without re-packing weights; used for zero-overhead in-process ABBA comparisons.
+    void set_prefill_runtime_options(const EngineOptions &opts) {
+        opts_.chunk_size = opts.chunk_size;
+        opts_.prune_tail_layers = opts.prune_tail_layers;
+        opts_.prefill_down_sub_ktile = opts.prefill_down_sub_ktile;
+        opts_.prefill_tile = opts.prefill_tile;
+        opts_.prefill_ffn_gu_shared = opts.prefill_ffn_gu_shared;
+        opts_.prefill_ffn_down_shared = opts.prefill_ffn_down_shared;
+        opts_.prefill_asm = opts.prefill_asm;
+        opts_.prefill_a8x4 = opts.prefill_a8x4;
+        opts_.prefill_conv_shared = opts.prefill_conv_shared;
+        opts_.prefill_attn_shared = opts.prefill_attn_shared;
+        opts_.prefill_adaptive_tail = opts.prefill_adaptive_tail;
+        opts_.prefill_gqa_dual = opts.prefill_gqa_dual;
+        opts_.keep_full_logits = opts.keep_full_logits;
+    }
     HeadLayout active_head_layout() const { return active_head_layout_; }
     double init_pack_ms() const { return init_pack_ms_; }
     int pinned_ok_count() const { return pool_ ? pool_->pinned_ok_count() : 0; }
@@ -220,6 +251,9 @@ private:
     std::vector<neon::BlockA8Pair> a8p_h_[kMaxBatch];  // [32] (2048/64, 16B aligned)
     std::vector<neon::BlockA8Pair> a8p_op_[kMaxBatch]; // [32]
     std::vector<neon::BlockA8Pair> a8p_ffn_[kMaxBatch];// [120] (7680/64, 16B aligned)
+    std::vector<neon::BlockA8x4> a8x4_h_[kMaxBatch / 4];   // [64] (4-row interleaved 160B, 16B aligned)
+    std::vector<neon::BlockA8x4> a8x4_op_[kMaxBatch / 4];  // [64]
+    std::vector<neon::BlockA8x4> a8x4_ffn_[kMaxBatch / 4]; // [240]
     std::vector<neon::BlockA8K> a8k_h_[kMaxBatch];   // [64]
     std::vector<neon::BlockA8K> a8k_op_[kMaxBatch];  // [64]
     std::vector<neon::BlockA8K> a8k_ffn_[kMaxBatch]; // [240]

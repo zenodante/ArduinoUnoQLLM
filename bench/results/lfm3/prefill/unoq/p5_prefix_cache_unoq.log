@@ -1,0 +1,9 @@
+[meta] model_fp=96786603f1738444 load_ms=554.40 pack_ms=0.14 threads=4 pin=0 base(B=16,M=8,gu=1,dn=1) K_tile=1536 kv=fp16 prune=1 profile=0 check_logits=0 prompt_kind=mixed ids_hash=79c3b4bed24079b8
+[sys start] freq_khz=2016000 temp=cpuss0-thermal=58800 rss=52664 kB mem_avail=3344620 kB swap_free=1747588 kB majflt=0 minflt=11090
+=== P5 Multi-Boundary PrefixSnapshotCache Benchmark ===
+[p5 sys128_add20] cold_ttft=9374.69 ms -> warm_ttft=1410.05 ms (6.6x) restore=1.57 ms cache=6.11 MiB (conv_swa=3.11 global_shared=3.00 pages=6) cont_diff=0
+[p5 turn253_add11] cold_ttft=16777.86 ms -> warm_ttft=939.30 ms (17.9x) restore=1.78 ms cache=12.23 MiB (conv_swa=6.23 global_shared=6.00 pages=12) cont_diff=0
+[p5 long2040_add16] cold_ttft=141893.52 ms -> warm_ttft=1249.37 ms (113.6x) restore=1.84 ms cache=39.35 MiB (conv_swa=9.35 global_shared=30.00 pages=60) cont_diff=0
+[p5 exact_hit_128] exact=1 restored=128 ttft=2.11 ms first_vis=2.12 ms
+[p5 mismatch_40] restored=0 ttft=2471.61 ms (clean cold fallback)
+[sys end] freq_khz=2016000 temp=cpuss0-thermal=70700 rss=1225136 kB mem_avail=3259400 kB swap_free=1747596 kB majflt=0 minflt=52633

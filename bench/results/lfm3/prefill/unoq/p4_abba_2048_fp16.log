@@ -1,0 +1,6 @@
+[meta] model_fp=96786603f1738444 load_ms=597.53 pack_ms=0.15 threads=4 pin=0 base(B=16,M=8,gu=1,dn=1) cand[GQA_dual](B=16,M=8,gu=1,dn=1) abba=1 K_tile=1536 kv=fp16 prune=1 profile=1 check_logits=1 prompt_kind=mixed ids_hash=ca54fd108e89dfad
+[sys start] freq_khz=2016000 temp=cpuss0-thermal=58800 rss=52664 kB mem_avail=3348596 kB swap_free=1747492 kB majflt=0 minflt=11087
+[summary P=2048 tag=GQA_single B=16 M=8] n=2 p50=149322.21 ms (13.72 tok/s) p95=149377.70 ms min=149260.54 max=149383.87 top1_diff=0 max_logit_diff=0 | p50_ffn=92252.89(gu=62802.22 dn=29450.67) pct: ffn=61.8% conv=13.4% proj=6.9% gqa=14.5% head=0.0% other=3.5%
+[summary P=2048 tag=GQA_dual B=16 M=8] n=2 p50=142654.72 ms (14.36 tok/s) p95=142717.85 ms min=142584.59 max=142724.86 top1_diff=0 max_logit_diff=0 | p50_ffn=92171.00(gu=62778.08 dn=29392.92) pct: ffn=64.6% conv=13.9% proj=7.2% gqa=10.7% head=0.0% other=3.6%
+[delta P=2048 GQA_dual vs GQA_single] total=-4.47% (149322.21 -> 142654.72 ms, 13.72 -> 14.36 tok/s) ffn=-0.09% gu=-0.04% dn=-0.20%
+[sys end] freq_khz=2016000 temp=cpuss0-thermal=68500 rss=1162112 kB mem_avail=3320660 kB swap_free=1747588 kB majflt=0 minflt=51074

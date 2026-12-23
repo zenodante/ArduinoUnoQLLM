@@ -4,7 +4,7 @@ A standalone, zero-dependency C++17 / Armv8-A NEON inference suite built specifi
 
 1. **Google Gemma 4 E2B IT QAT Q4_0** (`e2b_cli`, `libe2b.a`) — multimodal vision + MTP Assistant speculative decoding + 32K hybrid KV cache.
 2. **OpenBMB MiniCPM5-2B-Q4_K_M** (`minicpm5_cli`, `libminicpm5.a`) — compact 1.45 GiB GGUF, 42-layer mixed `Q4_K`/`Q6_K` NEON engine, 130K Chinese/English BPE, optional `--thinking`, prompt-lookup speculative decode, Flash KV cache, and up to 32K `Q8_0` KV cache.
-3. **Liquid AI LFM3-1.7B QAD Q4_0 / Q4_K_M** (`lfm3_cli`, `liblfm3.a`) — 1.00 GiB GGUF, 24-layer hybrid ShortConv (13) + Global GQA (6) + Sliding-256 GQA (5) engine reusing Gemma 4 `Q4_0`/`Q6_8` and MiniCPM5 `Q4_K`/`Q6_K`/`SiLU` NEON kernels with a hand-pipelined AArch64 NEON `BlockA8Pair` `Super8` kernel (`8.26 GB/s`), reaching **7.05 tok/s** sustained 128-token decode (**7.037 tok/s** across 4 unseen chat prompts, **7.26 tok/s** median at `P=128`, **8.63 tok/s** on copy tasks with `--spec-lookup 3`) on UNO Q, `0.15 ms` mmap packed-weight reload, `LFM3KV02` persistent session cache, COW forking, and C11 API.
+3. **Liquid AI LFM3-1.7B QAD Q4_0 / Q4_K_M** (`lfm3_cli`, `liblfm3.a`) — 1.00 GiB GGUF, 24-layer hybrid ShortConv (13) + Global GQA (6) + Sliding-256 GQA (5) engine reusing Gemma 4 `Q4_0`/`Q6_8` and MiniCPM5 `Q4_K`/`Q6_K`/`SiLU` NEON kernels with a hand-pipelined AArch64 NEON `BlockA8Pair` `Super8` decode kernel (`8.26 GB/s`) and a zero-spill Signed-W `M=8` `BlockA8x4` A53 prefill assembly kernel (`3.03 MACs/cycle/core`), reaching **7.05 tok/s** sustained 128-token decode (**7.037 tok/s** across 4 unseen chat prompts, **7.26 tok/s** median at `P=128`, **8.63 tok/s** on copy tasks with `--spec-lookup 3`), **15.84 / 15.71 tok/s** uncached prefill at `P=128/168` (`14.36 tok/s` at `P=2048` with dual-query GQA), **6.6–113.6×** multi-turn TTFT acceleration via `PrefixSnapshotCache`, `0.15 ms` mmap packed-weight reload, `LFM3KV02` persistent session cache, COW forking, and C11 API.
 
 No `llama.cpp`, no `ggml`, no Python runtime, no GPU/NPU/cloud — pure C++17 + hand-tuned Armv8-A NEON reading official GGUF weights directly.
 
@@ -54,7 +54,7 @@ The [v6 board logs](bench/results/minicpm5/unoq_v6_final.log) use the official 1
 
 ### Liquid AI LFM3-1.7B QAD Q4_0 (`lfm3_cli`)
 
-On UNO Q, four threads (default unpinned OS scheduling avoids CPU 0 IRQ jitter, matching MiniCPM5) with the hand-pipelined `BlockA8Pair` `Super8` NEON kernel (`pf=0`, K-tiled Down 1536, fused ShortConv, `q6_8` head) reach **7.05 tok/s** sustained 128-token Chinese decode (**7.037 tok/s** combined across 4 unseen chat prompts, **7.26 tok/s** median at `P=128`). See the [v2 board log](bench/results/lfm3/unoq_v2_final.log), [v2 plan](docs/lfm3-v2-plan.md), and [benchmark report](docs/lfm3-benchmark-report.md).
+On UNO Q, four threads (default unpinned OS scheduling avoids CPU 0 IRQ jitter, matching MiniCPM5) with the hand-pipelined `BlockA8Pair` `Super8` decode kernel (`pf=0`, K-tiled Down 1536, fused ShortConv, `q6_8` head) reach **7.05 tok/s** sustained 128-token Chinese decode (**7.037 tok/s** combined across 4 unseen chat prompts, **7.26 tok/s** median at `P=128`), while the zero-spill Signed-W `M=8` `BlockA8x4` A53 prefill assembly kernel (`B=16`, `K_sub=768`, dual-query global GQA, parallel norms) pushes uncached prefill to **15.84 / 15.71 tok/s** (`P=128 / 168`, 10-trial wall-clock ABBA=5; `16.02 / 15.99 tok/s` profiled, `max_logit_diff=0`). See the [v2 board log](bench/results/lfm3/unoq_v2_final.log), [prefill plan](docs/lfm3-prefill-plan.md), and [benchmark report](docs/lfm3-benchmark-report.md).
 
 | Workload | Result (`4T`, `QAD-Q4_0`) | Measurement |
 |---|---:|---|
@@ -63,9 +63,11 @@ On UNO Q, four threads (default unpinned OS scheduling avoids CPU 0 IRQ jitter, 
 | **Unseen 4-prompt chat suite (ZH / EN / C / JSON, unpinned)** | **6.97 / 7.10 / 7.20 / 6.84 tok/s** | Combined **7.037 tok/s** (`238` tok in `33.82 s`, `142.11 ms/tok`) |
 | Copy task (`P=88, D=63`) lookup off / `--spec-lookup 3` | **6.94 / 8.63 tok/s** | `144.01 → 115.94 ms/tok` (**+24.4%**, `45/45 = 100.0%` accepted, bit-exact) |
 | Multi-position verify `M=2 / 3 / 4` (`P=128`, `q6k8`, 10 repeats) | **207.8 / 338.1 / 412.8 ms** | Median (`q6_8`: `208.8 / 342.4 / 472.6 ms`, all `diff=0`) |
-| Long context `P=2048` (`FP16` vs `Q8_0` global / FP16 SWA) | **6.32 / 6.39 tok/s** med | `158.11 / 156.60 ms` (`M=2`: `242.8 / 241.7 ms`, `diff=0`, Q8 saves ~44% KV RAM) |
-| Prefill (`P=168`, `chunk=8` + tail 2-layer exact pruning) | **12.34 tok/s** (`13.62 s`) | **1.54×** vs `chunk=1` (`8.00 tok/s`); tail pruning **+8.3%** |
-| Mmap pack cache (`LFM3PK01`) + persistent KV (`LFM3KV02`, `P=168`) | **`pack=0.15 ms` / `kv-load=42.85 ms`** | Model load `616 ms` + KV reload precede `ttft=0.01 ms`; strict policy/threshold validation |
+| Long context decode `P=2048` (`FP16` vs `Q8_0` global / FP16 SWA) | **6.32 / 6.39 tok/s** med | `158.11 / 156.60 ms` (`M=2`: `242.8 / 241.7 ms`, `diff=0`, Q8 saves ~44% KV RAM) |
+| **Uncached Prefill `P=39 / 88 / 128 / 168` (`B=16, M=8S a8x4`, wall ABBA=5)** | **14.93 / 15.78 / 15.84 / 15.71 tok/s** | **`2.61 / 5.58 / 8.08 / 10.69 s`** (**`-19.1%` to `-22.6%`** vs `B=8, M=2`; profiled `16.02 / 15.99 tok/s`, `max_logit_diff=0`) |
+| **Long-context Prefill `P=2048` (`FP16 KV`, P4 dual-query GQA)** | **14.36 tok/s** (`142.65 s`) | **GQA `-29.5%`**, total **`-4.47%`** vs single-query (`-23.8%` vs P0 `187.15 s`, `max_logit_diff=0`) |
+| **In-memory Multi-Boundary Prefix Cache (`PrefixSnapshotCache`)** | **6.6× / 17.9× / 113.6× TTFT** | `R=128+20`: `1.41 s`, `R=253+11`: `0.94 s`, `R=2040+16`: `1.25 s`, exact hit **`2.11 ms`** (`cont_diff=0`, `39.35 MiB` for 3 entries) |
+| Mmap pack cache (`LFM3PK01`) + persistent KV (`LFM3KV02`, `P=168`) | **`pack=0.15 ms` / `kv-load=42.85 ms`** | Model load `~554–616 ms` + KV reload precede `ttft=0.01 ms`; strict policy/threshold validation |
 
 - **Correctness & KV cache safety (`LFM3KV02`)** — All P0.1–P0.4 state issues from [docs/lfm3-v2-plan.md](docs/lfm3-v2-plan.md) are fixed and verified with **0 error** on both `QAD-Q4_0` and `Q4_K_M` on host ([host_v2_state_fixed.log](bench/results/lfm3/host_v2_state_fixed.log)) and real UNO Q hardware ([unoq_v2_final.log](bench/results/lfm3/unoq_v2_final.log)), plus permanent regressions (`6d`, `6g–6j`) in `make test-lfm3`. Keep `--spec-lookup 0` default for general chat (`V_M > 100·M` rules out external drafters for 10 tok/s today); enable `--spec-lookup 3` on copy/template tasks. See the [benchmark report](docs/lfm3-benchmark-report.md).
 
@@ -111,7 +113,7 @@ make test-lfm3 MODEL=/path/to/LFM3-1.7B-QAD-Q4_0.gguf     # runs lfm3_inspect, t
 # Or individually:
 make a53          # build/a53/{e2b_cli,e2b_inspect,mem_bw,libe2b.a}
 make minicpm5-a53 # build/a53/{minicpm5_cli,minicpm5_inspect,libminicpm5.a}
-make lfm3-a53     # build/a53/{lfm3_cli,lfm3_inspect,lfm3_microbench,liblfm3.a}
+make lfm3-a53     # build/a53/{lfm3_cli,lfm3_inspect,lfm3_microbench,lfm3_prefill_bench,liblfm3.a}
 ```
 
 ### 2. Download Official Weights
@@ -251,12 +253,13 @@ curl -fL -C - -o LFM3-1.7B-QAD-Q4_0.gguf \
 - [docs/benchmark-report.md](docs/benchmark-report.md) — Gemma 4 E2B UNO Q hardware measurements, `v3` FFN split, accuracy gates, and soak logs
 - [docs/minicpm5-benchmark-report.md](docs/minicpm5-benchmark-report.md) — MiniCPM5-2B UNO Q hardware measurements, Cortex-A53 Q4_K/Q6_K tuning, 1K–32K KV sweep, and head-to-head comparison with Gemma 4 E2B
 - [docs/lfm3-v2-plan.md](docs/lfm3-v2-plan.md) — LFM3 state checks, fixed-prefix verification benchmarks and next optimization steps
-- [docs/lfm3-benchmark-report.md](docs/lfm3-benchmark-report.md) — LFM3-1.7B host & UNO Q hardware measurements (**7.05–7.26 tok/s** single-step, **8.63 tok/s** copy-task lookup), P0 state fixes, Cortex-A53 `BlockA8Pair` pipelined NEON kernel, `M=2..4` & `P=2048` benchmarks, and verification matrix
+- [docs/lfm3-prefill-plan.md](docs/lfm3-prefill-plan.md) — LFM3-1.7B CPU Prefill optimization plan (P0–P6) and UNO Q implementation outcomes
+- [docs/lfm3-benchmark-report.md](docs/lfm3-benchmark-report.md) — LFM3-1.7B host & UNO Q hardware measurements (**7.05–7.26 tok/s** single-step, **8.63 tok/s** copy-task lookup, **15.84 / 15.71 tok/s** uncached prefill, **14.36 tok/s** `P=2048` dual-query GQA, **6.6–113.6×** `PrefixSnapshotCache` TTFT), P0 state fixes, Cortex-A53 `BlockA8Pair` / `BlockA8x4` Signed-W `M=8` NEON kernels, `M=2..4` & `P=2048` benchmarks, and verification matrix
 - `src/e2b/` — Gemma 4 E2B engine (`model_view.*`, `text.*`, `session.*`, `forward.*`, `assistant.*`, `vision.*`, `c_api.*`)
 - `src/minicpm5/` — MiniCPM5-2B engine (`model_view.*`, `text.*`, `session.*`, `forward.*`, `c_api.*`)
 - `src/lfm3/` — LFM3-1.7B hybrid engine (`model_view.*`, `text.*`, `session.*`, `forward.*`, `c_api.*`)
-- `src/kernels/{scalar,neon}/` — Exact scalar dequantizers (`dequant.hpp`, `minicpm5_quant.hpp`, `lfm3_quant.hpp`), shared decoupled NEON panel headers (`q4_0_common.hpp`, `q4k_q6k_common.hpp`), and engine NEON kernels (`neon_kernels.*`, `minicpm5_kernels.*`, `lfm3_kernels.*`)
+- `src/kernels/{scalar,neon}/` — Exact scalar dequantizers (`dequant.hpp`, `minicpm5_quant.hpp`, `lfm3_quant.hpp`), shared decoupled NEON panel headers (`q4_0_common.hpp`, `q4k_q6k_common.hpp`, `lfm3_prefill_a53.hpp`), and engine NEON kernels (`neon_kernels.*`, `minicpm5_kernels.*`, `lfm3_kernels.*`)
 - `src/cpu/thread_pool.hpp` — Persistent zero-allocation worker pool with main-thread participation
 - `app/` — `e2b_cli.cpp`, `e2b_inspect.cpp`, `e2b_eval.cpp`, `minicpm5_cli.cpp`, `minicpm5_inspect.cpp`, `lfm3_cli.cpp`, `lfm3_inspect.cpp`
-- `bench/` — `mem_bw.cpp`, `e2b_probe.cpp`, `minicpm5_microbench.cpp`, `lfm3_microbench.cpp`, `compare.py`, and UNO Q `results/` (including `results/minicpm5/` and `results/lfm3/`)
+- `bench/` — `mem_bw.cpp`, `e2b_probe.cpp`, `minicpm5_microbench.cpp`, `lfm3_microbench.cpp`, `lfm3_prefill_bench.cpp`, `compare.py`, and UNO Q `results/` (including `results/minicpm5/` and `results/lfm3/prefill/unoq/`)
 - `tests/` — Independent Python/NumPy references (`ref_gemma4_e2b.py`, `ref_assistant.py`, `minicpm5/ref_minicpm5.py`, `lfm3/ref_lfm3.py`, `lfm3/test_tokenizer_ref.py`), C++ regression suites (`minicpm5/test_minicpm5.cpp`, `lfm3/test_lfm3.cpp`), and pure C11 API tests (`test_c_api.c`, `minicpm5/test_c_api.c`, `lfm3/test_c_api.c`)

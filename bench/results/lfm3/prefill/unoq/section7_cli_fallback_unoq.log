@@ -1,0 +1,4 @@
+嵌入式人工智能（Embedded AI）与边缘计算（
+[stats] load=615.98 ms (pack=0.17 ms, 1054.15 MiB) tok=0.38 ms prompt=32 (restored=0, new=32) prefill=2701.59 ms (11.84 tok/s) ttft=2702.17 ms first_vis=2835.65 ms gen=16 decode=2157.32 ms (6.95 tok/s, 143.82 ms/tok) e2e=5475.86 ms kv=auto(fp16) state=6.11 MiB
+[profile prefill ms] N=32 total=2701.38 ffn=1926.79 (gu=1276.37 down=650.42) conv_proj=408.75 attn_proj=215.56 gqa=8.57 lm_head=38.46 other=103.25 (11.85 tok/s)
+[profile decode ms/tok] total=143.67 ffn=81.86 (gu=53.89 down=27.97) conv_proj=18.03 attn_proj=9.26 gqa=1.11 lm_head=31.73 other=1.68

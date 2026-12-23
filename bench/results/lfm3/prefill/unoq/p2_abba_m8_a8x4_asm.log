@@ -1,0 +1,9 @@
+[meta] model_fp=96786603f1738444 load_ms=554.68 pack_ms=0.16 threads=4 pin=0 base(B=8,M=4,gu=1,dn=1) cand[M8_a8x4_asm](B=8,M=8,gu=1,dn=1) abba=2 K_tile=1536 kv=fp16 prune=1 profile=1 check_logits=1 prompt_kind=mixed ids_hash=e93cddcc5acbb671
+[sys start] freq_khz=2016000 temp=cpuss0-thermal=56900 rss=52596 kB mem_avail=3348772 kB swap_free=1747452 kB majflt=0 minflt=11085
+[summary P=39 tag=P31_M4_a8x4 B=8 M=4] n=4 p50=2987.82 ms (13.05 tok/s) p95=3003.17 ms min=2907.41 max=3005.68 top1_diff=0 max_logit_diff=0 | p50_ffn=2070.97(gu=1408.15 dn=662.83) pct: ffn=69.3% conv=16.9% proj=8.3% gqa=0.4% head=1.2% other=4.0%
+[summary P=39 tag=M8_a8x4_asm B=8 M=8] n=4 p50=2958.42 ms (13.18 tok/s) p95=2966.73 ms min=2955.85 max=2967.76 top1_diff=0 max_logit_diff=0 | p50_ffn=2044.80(gu=1398.09 dn=645.50) pct: ffn=69.1% conv=16.9% proj=8.5% gqa=0.4% head=1.1% other=4.0%
+[delta P=39 M8_a8x4_asm vs P31_M4_a8x4] total=-0.98% (2987.82 -> 2958.42 ms, 13.05 -> 13.18 tok/s) ffn=-1.26% gu=-0.71% dn=-2.61%
+[summary P=168 tag=P31_M4_a8x4 B=8 M=4] n=4 p50=12473.77 ms (13.47 tok/s) p95=12479.65 ms min=12460.31 max=12480.42 top1_diff=0 max_logit_diff=0 | p50_ffn=8598.97(gu=5841.56 dn=2751.42) pct: ffn=68.9% conv=16.9% proj=8.5% gqa=1.3% head=0.3% other=4.1%
+[summary P=168 tag=M8_a8x4_asm B=8 M=8] n=4 p50=12268.90 ms (13.69 tok/s) p95=12286.54 ms min=12204.86 max=12288.33 top1_diff=0 max_logit_diff=0 | p50_ffn=8397.74(gu=5754.78 dn=2641.95) pct: ffn=68.5% conv=17.1% proj=8.7% gqa=1.3% head=0.3% other=4.2%
+[delta P=168 M8_a8x4_asm vs P31_M4_a8x4] total=-1.64% (12473.77 -> 12268.90 ms, 13.47 -> 13.69 tok/s) ffn=-2.34% gu=-1.49% dn=-3.98%
+[sys end] freq_khz=2016000 temp=cpuss0-thermal=67600 rss=1139988 kB mem_avail=3348096 kB swap_free=1747452 kB majflt=0 minflt=38858

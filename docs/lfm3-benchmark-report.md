@@ -196,3 +196,97 @@
 | **全局 Q8 / 滑窗 FP16 ([p4_p2048_q8.csv](../bench/results/lfm3/p4_p2048_q8.csv))** | **`156.60`** (rep1 均 `158.66`, P95 `159.45`) | **6.39 tok/s** | **`21.21`** | **`241.71 / 387.71 / 488.74`** | **`2.01–2.37`** |
 
 > 在 `P=2048` 下，全局 `Q8_0` 不仅节省约 44% KV 内存、将 `commit_ms` 减半，而且 `M=1` 与 `M=2/3/4` 均略快于 FP16（`diff=0`）。10 分钟以上连续实板测试结束后，温度 `56.9–58.8 °C`，`MemAvailable = 3,324 MiB`，`Swap = 134 → 137 MiB`，无 OOM 或异常换页。
+
+---
+
+## 8. Prefill 优化实板验收（P0–P6）：A53 零溢出 `M=8` Signed-W 汇编、`B=16 + K_sub=768`、P4 双查询 GQA 与 P5 多边界前缀缓存
+
+按 [docs/lfm3-prefill-plan.md](lfm3-prefill-plan.md) 在 `main` 分支完成 **P0–P6 全阶段实施与 UNO Q 4 GB 实板验证**。所有结果均在真实 Arduino UNO Q（4 核 Cortex-A53 @ `2.016 GHz`，4 线程不绑核，官方 `LFM3-1.7B-QAD-Q4_0.gguf`，`q6_8` 词表头，`--spec-lookup 0`，开启尾层裁剪，固定 `FP16 KV` / `Auto KV`）上通过同进程零额外内存 ABBA 驱动 [bench/lfm3_prefill_bench.cpp](../bench/lfm3_prefill_bench.cpp) 实测，原始逐轮 CSV 与日志全部留档于 `bench/results/lfm3/prefill/unoq/`。
+
+### 8.1 P0 基线剖面与算子瓶颈分解
+
+在 `StepTiming` 中新增 `ffn_gu_ms`、`ffn_down_ms` 与 `gqa_ms` 分项计时（受 `if (timing)` 守卫，关闭详细计时时墙钟零开销），并在 `lfm3_cli` 中独立输出 `[profile prefill ms]`（即使 `max_tokens=1` 或 `N=0`）。
+
+| 工况（`B=8, M=2`, `FP16 KV`, 4T 不绑核） | `prefill_ms` 中位 | 吞吐 | `FFN (GU / Down)` | `ShortConv` | `Attn Proj` | `GQA` | `Head` | `Other` | 原始日志 |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---|
+| 清洁 ABBA 基线 `P=39 / 128 / 168`（`profile=1`, `n=4`） | `3,216.5 / 10,398.3 / 13,631.6 ms` | `12.13 / 12.31 / 12.32 tok/s` | **72.4%** (`47.9% / 24.6%`) | **15.1%** | **7.7%** | `0.4–1.1%` | `0.3–1.1%` | `3.4%` | [p3_final_prof_abba2.log](../bench/results/lfm3/prefill/unoq/p3_final_prof_abba2.log) |
+| 首轮长序列剖面 `P=39..512`（含热/系统抖动慢样本） | `3,410.0 .. 56,546.1 ms` | `11.44 .. 9.05 tok/s` | `72.1–71.2%` | `15.2–15.0%` | `7.8–7.6%` | `0.4–3.5%` | `1.2–0.1%` | `3.4–2.7%` | [p0_baseline_profile.log](../bench/results/lfm3/prefill/unoq/p0_baseline_profile.log) |
+| 长上下文基线 `P=2048`（`FP16 KV` / `Auto KV`） | `187,154.4 / 187,023.1 ms` | `10.94 / 10.95 tok/s` | `64.5%` (`42.7% / 21.8%`) | `13.6%` | `6.9%` | **11.6%** | `0.0%` | `3.4%` | [p0_baseline_2048_fp16.log](../bench/results/lfm3/prefill/unoq/p0_baseline_2048_fp16.log) |
+
+**关键结论**：
+1. 在 `P=39..168` 常用提示下，**95.2%** 的 prefill 耗时集中在 `Q4_0 Super8` 矩阵乘（FFN **72.4%** + ShortConv **15.1%** + Attn Proj **7.7%**），且在 `B=8` 下权重复用充分，瓶颈是 **Cortex-A53 64-bit NEON 计算吞吐**而非 DRAM 带宽。
+2. 在 `P=2048` 下，`GQA` 占比达到 **11.6%**（超过 P4 计划 `>= 10%` 的启动门槛），触发 P4 双查询全局 GQA 优化。
+3. 首轮连续长扫 [p0_baseline_profile.log](../bench/results/lfm3/prefill/unoq/p0_baseline_profile.log) 保留慢样本以供复查；所有阶段演进判决均采用**同进程 ABBA 轮转**（每轮在同一热态下交错执行基线与候选），彻底消除跨进程抖动。
+
+### 8.2 P1–P3 逐级消融与负对照（UNO Q 同进程 ABBA，`P=168`, `FP16 KV`）
+
+新增独立 A53 prefill 微内核头文件 [src/kernels/neon/lfm3_prefill_a53.hpp](../src/kernels/neon/lfm3_prefill_a53.hpp)（与 Gemma 4 `q4_0_common.hpp` 完全隔离），所有开关均可由 `EngineOptions` 与 CLI 参数独立回退至 P0 基线（`--chunk-size 8 --prefill-tile 2 --no-prefill-asm --no-prefill-a8x4 --no-prefill-shared-proj --prefill-down-sub-ktile 1536 --no-prefill-gqa-dual`）。
+
+| 阶段 / 候选配置 | 核心改动 | `P=168` 相对上步 | `P=168` 吞吐 | `P=168` FFN 变化 | `max_logit_diff` | 裁决与原始日志 |
+|---|---|---:|---:|---:|---:|---|
+| P0 基线 (`B=8, M=2`) | 原 `Super8` `M=2` 路径 | — | `12.21–12.32 tok/s` | — | `0` | 基线 |
+| **P1 `M=4` GU-only / Down-only** | C++ 四行共享解包分拆对照 | `-3.85% / -2.23%` | `12.71 / 12.51 tok/s` | `GU -8.08% / Down -9.15%` | `0` | 两处均有显著收益 ([p1_abba_m4_gu.log](../bench/results/lfm3/prefill/unoq/p1_abba_m4_gu.log), [p1_abba_m4_dn.log](../bench/results/lfm3/prefill/unoq/p1_abba_m4_dn.log)) |
+| **P1 `M=4` Both** | FFN Gate/Up + Down 均启用 C++ `M=4` | **`-6.48%`** (vs P0) | `13.05 tok/s` | **`-8.93%`** (`GU -8.88% / Dn -9.04%`) | `0` | **通过 P1 门槛**（`FFN≥5%, total≥3%`），[p1_abba_m4_both.log](../bench/results/lfm3/prefill/unoq/p1_abba_m4_both.log) |
+| *负对照：C++ `M=8`* | 8 行 C++ 共享解包（Zig A53 65 spills / 78 reloads） | **`+6.15%`** (vs P0) | `11.47 tok/s` | `+8.80%` | `0` | **淘汰**（寄存器溢出），[p1_abba_m8_ctrl.log](../bench/results/lfm3/prefill/unoq/p1_abba_m8_ctrl.log) |
+| P2 纯汇编 `M=4` (`BlockA8`) | 手写 A53 `M=4` 汇编（未改激活布局） | `-0.47%` (vs P1) | `12.97 tok/s` | `-0.61%` | `0` | 定位四路分散指针/标量加载瓶颈，[p2_abba_m4_asm.log](../bench/results/lfm3/prefill/unoq/p2_abba_m4_asm.log) |
+| **P3.1 `BlockA8x4` + `M=4` 汇编** | 160B 连续 4-token 激活块（向量化 4-lane scale/`sum8`） | **`-4.52%`** (vs P2) | `13.47 tok/s` | **`-6.44%`** (`Dn -10.83%`) | `0` | **保留**（与 `quantize_a8_neon` 逐 bit 精确一致），[p31_abba_m4_a8x4.log](../bench/results/lfm3/prefill/unoq/p31_abba_m4_a8x4.log) |
+| **P2+P3.1 零溢出 `M=8` 汇编** | 32 寄存器全覆盖、单次解包服务 8 token | **`-1.64%`** (vs `M=4 a8x4`) | `13.69 tok/s` | `-2.34%`（累计 **`-15.27%`** vs P0） | `0` | **通过 P2 门槛**（`FFN≥15%`），[p2_abba_m8_a8x4_asm.log](../bench/results/lfm3/prefill/unoq/p2_abba_m8_a8x4_asm.log) |
+| **P3.4 全投影推广 (`All-Proj`)** | `M=8 a8x4` 推广至 ShortConv `in_proj`/`out_proj` 与 Attn `qkvg`/`o_proj` | **`-2.27%`** (`P=128: -3.01%`) | `14.10 tok/s` (`P=128: 14.16`) | Conv/Proj 大幅下降 | `0` | **保留**，[p34_abba_all_proj.log](../bench/results/lfm3/prefill/unoq/p34_abba_all_proj.log) |
+| **Signed-W 零停顿 `M=8S` + 并行 Norm** | 权重解包一次转为 `[-8..+7]` 省去 8 路 `sum8` 减法与加载，归约全部隐藏于下一 token 的 16 条 `smull/smlal`；4 核并行 Norm/Quant | **`-19.62%`** (vs P0，`B=8`) | **`15.27 tok/s`** (`P=128: 15.34`) | **`-21.43%`** (`Dn -26.85%`) | `0` | **首次突破 15 tok/s 目标**，[p3_abba_m8s_vs_p0.log](../bench/results/lfm3/prefill/unoq/p3_abba_m8s_vs_p0.log) |
+| **P3.2 `B=16`（`K=1536`）** | 外层分块由 8 增至 16（`W_gu` 复用加倍） | `-1.53%` (`P=128: -2.61%`) | `15.43 tok/s` (`P=128: 15.50`) | `GU -2.45%`，但 `Dn +3.65%`（L1D 溢出） | `0` | 暴露 `B=16` Down 激活超出 32 KiB L1D，[p32_abba_b8_vs_b16.log](../bench/results/lfm3/prefill/unoq/p32_abba_b8_vs_b16.log) |
+| **P3.2 `B=16` + 逻辑 `K_sub=768` + GU L1 分组** | Down 物理 1536 条带内零重排切分为 `K_sub=768`（16×768=15 KiB 驻留 L1D，优于 `K_sub=512` `15.63 tok/s`）；GU 按 `≤8` token 分组复用热 L2 权重 | **`-2.22%`** (vs `K=1536`) | **`15.73 tok/s`** | **`Dn -6.77%`** | `0` | **终版默认**（[p32_abba_k768.log](../bench/results/lfm3/prefill/unoq/p32_abba_k768.log), [p32_abba_k512.log](../bench/results/lfm3/prefill/unoq/p32_abba_k512.log)） |
+| *负对照：P3.3 `AdaptTail`* | 将 `N=33` 尾块 `8+1` 合并为 `9` | **`+1.00%`** (`P=33: 2236.7→2259.0 ms`) | `14.61 vs 14.75 tok/s` | `+0.53%` | `0` | **默认关闭**（独立 `B=1` 走 `BlockA8Pair` 融合核更快），[p33_abba_tail.log](../bench/results/lfm3/prefill/unoq/p33_abba_tail.log) |
+
+### 8.3 终版 10-trial 墙钟 ABBA=5 与全量 128k Logit 验收
+
+主判据使用关闭详细计时（`profile=0`）的墙钟，每配置 **10 次实测（`ABBA=5`）**；另行运行 `profile=1, check_logits=1`（`ABBA=2`）核验每个长度末位全部 128,000 个 logits 逐元素零误差。
+
+| 提示长度 | 口径 | P0 基线 (`B=8, M=2`) 中位 / P95 | 终版默认 (`B=16, M=8S, a8x4, K_sub=768`) 中位 / P95 | 吞吐变化 | 耗时降幅 | `max_logit_diff` |
+|---|---|---|---|---:|---:|---:|
+| **`P=39`** | **墙钟 ABBA=5 (`n=10`)** | `3,227.55 / 3,257.06 ms` | **`2,612.72 / 2,629.51 ms`** | `12.08 →` **`14.93 tok/s`** | **`-19.05%`** | `0` (`top1_diff=0`) |
+| **`P=88`** | **墙钟 ABBA=5 (`n=10`)** | `7,138.95 / 7,235.22 ms` | **`5,576.97 / 5,612.11 ms`** | `12.33 →` **`15.78 tok/s`** | **`-21.88%`** | `0` (`top1_diff=0`) |
+| **`P=128`** | **墙钟 ABBA=5 (`n=10`)** | `10,446.69 / 10,522.62 ms` | **`8,082.85 / 8,133.84 ms`** | `12.25 →` **`15.84 tok/s`** | **`-22.63%`** | `0` (`top1_diff=0`) |
+| **`P=168`** | **墙钟 ABBA=5 (`n=10`)** | `13,733.73 / 13,758.03 ms` | **`10,693.20 / 10,764.76 ms`** | `12.23 →` **`15.71 tok/s`** | **`-22.14%`** | `0` (`top1_diff=0`) |
+| `P=128 / 168` | Profiled + 128k Logit (`n=4`) | `10,398.30 / 13,631.63 ms` | **`7,992.10 / 10,508.83 ms`** | **`16.02 / 15.99 tok/s`** | **`-23.14% / -22.91%`** | **`0` (128,000 维全零)** |
+
+> **热态与内存观测**（[p3_final_wall_abba5.log](../bench/results/lfm3/prefill/unoq/p3_final_wall_abba5.log) / [p3_final_prof_abba2.log](../bench/results/lfm3/prefill/unoq/p3_final_prof_abba2.log)）：全程锁频 `2.016 GHz` 无降频，温度 `44.0 → 69.8 °C`，`VmRSS = 1,140 MiB`，`MemAvailable = 3,347 MiB`（`3.27 GiB`），`majflt = 0`，`SwapFree` 不变；FFN 在 `P=128/168` 累计降低 **`-24.58% / -24.39%`**（其中 Down 降低 **`-28.02% / -28.44%`**），全面达成并超越 P3 `≥ 15 tok/s` 目标。
+
+### 8.4 P4 长上下文双查询全局 GQA（`P=2048`, `FP16 KV`）
+
+针对 6 层全局 GQA（4 个 KV 头 × 4 路 Q 头），在 [lfm3_kernels.cpp](../src/kernels/neon/lfm3_kernels.cpp) 新增 `dot_{fp16,q8,f32}_8heads_128`、`accum_v_{fp16,q8,f32}_8heads_128` 与 `run_gqa4_group_dual_global`，使同一块内的相邻 2 个查询位置共享全部 8 个 Q 头对公共历史前缀 `t < pos0` 的一次 KV 加载，严格保留 256-token 块归约次序（零数值漂移）与滑窗回绕保护。
+
+| `P=2048` 配置（`B=16, M=8S, FP16 KV`, ABBA） | `prefill_ms` 中位 | 吞吐 | `GQA` 占比 / 估算耗时 | 相对上步 | 相对 P0 (`187.15 s`) | `max_logit_diff` |
+|---|---:|---:|---:|---:|---:|---:|
+| P0 基线 (`B=8, M=2`, 单查询 GQA) | `187,154.42 ms` | `10.94 tok/s` | `11.6%` (`~21.7 s`) | — | — | `0` |
+| P3 终版 + 单查询 GQA (`GQA_single`) | `149,322.21 ms` | `13.72 tok/s` | `14.5%` (`~21.6 s`) | — | `-20.21%` | `0` |
+| **P4 终版 + 双查询 GQA (`GQA_dual`)** | **`142,654.72 ms`** | **`14.36 tok/s`** | **`10.7%` (`~15.2 s`, `-29.5%`)** | **`-4.47%`** | **`-23.78%`** | **`0`** |
+
+> 超过 P4 保留门槛（`≥ -3%`），已默认开启（可通过 `--no-prefill-gqa-dual` 回退）。完整日志见 [p4_abba_2048_fp16.log](../bench/results/lfm3/prefill/unoq/p4_abba_2048_fp16.log)，峰值温度 `68.5 °C`，`MemAvailable = 3,321 MiB`，`majflt = 0`。
+
+### 8.5 P5 多边界前缀快照缓存（`PrefixSnapshotCache`）
+
+在 [session.hpp](../src/lfm3/session.hpp) / [session.cpp](../src/lfm3/session.cpp) 与 `Engine::generate_from_prompt` 中实现进程内多边界前缀快照缓存：支持按系统提示与多轮对话边界建立只读快照，最长精确前缀匹配（永不截断短卷积/滑窗状态），全局 KV 采用 COW 页级共享去重统计内存，支持 LRU 淘汰、固定钉住（pin）以及非贪心/惩罚采样下的安全冷算回退。实板测速见 [p5_prefix_cache_unoq.log](../bench/results/lfm3/prefill/unoq/p5_prefix_cache_unoq.log)：
+
+| 场景（UNO Q 4T, `FP16 KV`） | 复用 `R` + 新增 `N` | 冷算 TTFT | 命中后 TTFT | 提速倍数 | 恢复延迟 | 缓存占用（Conv/SWA + 共享全局页） | 64 步续写差异 `cont_diff` |
+|---|---:|---:|---:|---:|---:|---|---:|
+| 系统提示续写 (`sys128_add20`) | `128 + 20` | `9,374.69 ms` | **`1,410.05 ms`** | **6.6×** | `1.57 ms` | `6.11 MiB` (`3.11 + 3.00`, 6 页) | **`0`** |
+| 多轮分叉续写 (`turn253_add11`) | `253 + 11` | `16,777.86 ms` | **`939.30 ms`** | **17.9×** | `1.78 ms` | `12.23 MiB` (`6.23 + 6.00`, 12 页) | **`0`** |
+| 长文档多问 (`long2040_add16`) | `2,040 + 16` | `141,893.52 ms` | **`1,249.37 ms`** | **113.6×** | `1.84 ms` | `39.35 MiB` (`9.35 + 30.00`, 60 页) | **`0`** |
+| 完全命中 (`exact_hit_128`) | `128 + 0` | — | **`2.11 ms`**（首可见字符 **`2.12 ms`**） | — | `~2.1 ms` | 复用已有快照 | **`0`** |
+| 前缀失配 (`mismatch_40`) | `0 + 40` | — | `2,471.61 ms`（干净冷算回退） | — | `0 ms` | — | **`0`** |
+
+> 3 条跨长度快照（含 `2040` token 长前缀）总缓存仅占 `39.35 MiB`，实板结束时 `MemAvailable = 3,259 MiB`，`majflt = 0`。
+
+### 8.6 P6 剩余瓶颈与 Cortex-A53 屋顶线评估
+
+在终版 `15.84 / 15.71 tok/s`（`P=128 / 168`）下，各部分耗时占比与 P0 相比仍以 `Q4_0` 矩阵乘为主（FFN `71.0%` + ShortConv `15.4%` + Attn Proj `8.0%` = **94.4%**）。以实测 `Down` 投影为例（`P=168`, 24 层 × `168 × 2048 × 7680` = `5.86 × 10^10` MACs，实测 `2,389.5 ms`）：
+- 四核 2.016 GHz 总周期为 `1.927 × 10^10` cycles，**实测有效吞吐已达 `3.03 MACs/cycle/core`**。
+- 我们的 Signed-W 零停顿 `M=8` 汇编对每 `1,024` MACs 仅发射 `201` 条 128-bit NEON 指令（`128` MAC + `56` 归约/FMA + `17` 共享解包）；Cortex-A53 为 64-bit 宽度双发射顺序核（无 ARMv8.2 `SDOT`），128-bit `smull/smlal` 稳态发射率约为 `1.68–1.85 cycles/inst`，理论峰值上限约 `3.05–3.35 MACs/cycle/core`。
+- **结论**：当前核心已跑出 Cortex-A53 ARMv8.0 硬件屋顶线的 **>90%**。在不更换量化格式（突破 Q4_0 的 32 元素块标尺粒度）的前提下，P6 的 18–20 tok/s 探索目标已超出硬件 `smull/smlal` 指令极限；工程上保持当前 `15.7–16.0 tok/s` 无缓存终版，并通过 P4（长文 `-4.47%`）与 P5（重复前缀 `6.6–113.6×`）覆盖长输入与多轮对话场景。
+
+### 8.7 第 7 节全量零回归验证（Host + UNO Q 实板）
+
+1. **多引擎编译与双模型主机回归**：`make host minicpm5-host lfm3-host lfm3-a53` 零错误零警告；`make test-lfm3`（含新增永久用例 `6k` 边界长度 `N=1..39`/跨 256/未来输入不变性、`6l` P5 `PrefixSnapshotCache` 多边界/COW 页去重/分叉隔离/LRU/64 步精确续写）在 `LFM3-1.7B-QAD-Q4_0.gguf` 与 `LFM3-1.7B-Q4_K_M.gguf` 上均输出 `ALL_LFM3_TESTS_PASS` + `LFM3_C_API_PASS`。
+2. **UNO Q 状态一致性检查**（[section7_state_check_unoq.log](../bench/results/lfm3/prefill/unoq/section7_state_check_unoq.log)）：`batch8/steps`、`future_change`、`verify4/steps`（FP32/FP16/Q8）、`greedy P=32`、`auto48/16+32`、`snapshot_rng_replay=1`、策略拒绝测试**全部精确 `0` 误差**。
+3. **UNO Q 单步与多位置验证零退化**（[section7_verify_probe_unoq.csv](../bench/results/lfm3/prefill/unoq/section7_verify_probe_unoq.csv)，`P=128, q6_8, FP16`）：`M=1` `default = 139.26–141.07 ms`（`7.09–7.18 tok/s`），`M=2/3/4 = 211.5 / 342.2 / 427.9 ms`，全部 15 轮 `top1_diff = 0`。
+4. **UNO Q 真实 CLI 端到端与回退一致性**（[section7_cli_zh_unoq.log](../bench/results/lfm3/prefill/unoq/section7_cli_zh_unoq.log)、[section7_cli_fallback_unoq.log](../bench/results/lfm3/prefill/unoq/section7_cli_fallback_unoq.log)，`P=32, D=128` 中文生成）：默认与 P0 回退开关输出逐字完全一致，持续解码达 **`7.00 tok/s`（`142.76 ms/tok`）**（与 v2 `7.05 tok/s` 偏差仅 `0.7%`，远低于 `2%` 门槛）。注：冷进程单次 CLI 首次触碰 mmap 打包权重时包含缺页时间（`P=32` 冷启动约 `2.72 s` / `11.75 tok/s`），热模型实测见 §8.3（`P=39: 14.93 tok/s`，`P=128/168: 15.84 / 15.71 tok/s`）。

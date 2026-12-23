@@ -1,0 +1,8 @@
+嵌入式人工智能（Embedded AI）与边缘计算（Edge Computing）是人工智能技术在嵌入式系统中的两个核心组成部分，它们在目标部署、处理方式和应用场景上有明显区别：
+
+**嵌入式人工智能** 指的是将人工智能算法直接嵌入到嵌入式设备（如微控制器、单片机、嵌入式芯片等）中，用于设备内部的实时数据处理和决策。其特点包括：
+- 资源受限（CPU、内存、功耗）
+- 实时
+[stats] load=699.53 ms (pack=1.08 ms, 1054.15 MiB) tok=0.35 ms prompt=32 (restored=0, new=32) prefill=2742.87 ms (11.67 tok/s) ttft=2743.47 ms first_vis=2927.82 ms gen=128 decode=18130.39 ms (7.00 tok/s, 142.76 ms/tok) e2e=21573.76 ms kv=auto(fp16) state=6.11 MiB
+[profile prefill ms] N=32 total=2722.88 ffn=1884.91 (gu=1275.22 down=609.69) conv_proj=451.91 attn_proj=219.27 gqa=8.65 lm_head=57.71 other=100.42 (11.75 tok/s)
+[profile decode ms/tok] total=142.57 ffn=80.93 (gu=53.52 down=27.41) conv_proj=17.74 attn_proj=8.93 gqa=1.83 lm_head=31.51 other=1.64

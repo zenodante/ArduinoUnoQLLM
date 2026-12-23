@@ -1,0 +1,12 @@
+[meta] model_fp=96786603f1738444 load_ms=547.50 pack_ms=0.14 threads=4 pin=0 base(B=8,M=2,gu=1,dn=1) cand[M4_both](B=8,M=4,gu=1,dn=1) abba=3 K_tile=1536 kv=fp16 prune=1 profile=1 check_logits=1 prompt_kind=mixed ids_hash=e93cddcc5acbb671
+[sys start] freq_khz=2016000 temp=cpuss0-thermal=49000 rss=52324 kB mem_avail=3322800 kB swap_free=1747404 kB majflt=0 minflt=11019
+[summary P=39 tag=M2 B=8 M=2] n=6 p50=3251.52 ms (11.99 tok/s) p95=3265.34 ms min=3248.67 max=3266.75 top1_diff=0 max_logit_diff=0 | p50_ffn=2346.25(gu=1555.58 dn=791.75) pct: ffn=72.1% conv=15.2% proj=7.8% gqa=0.3% head=1.0% other=3.6%
+[summary P=39 tag=M4_both B=8 M=4] n=6 p50=3072.28 ms (12.69 tok/s) p95=3109.28 ms min=3064.43 max=3111.41 top1_diff=0 max_logit_diff=0 | p50_ffn=2166.42(gu=1433.62 dn=732.80) pct: ffn=70.4% conv=16.2% proj=8.2% gqa=0.3% head=1.1% other=3.8%
+[delta P=39 M4_both vs M2] total=-5.51% (3251.52 -> 3072.28 ms, 11.99 -> 12.69 tok/s) ffn=-7.66% gu=-7.84% dn=-7.45%
+[summary P=128 tag=M2 B=8 M=2] n=6 p50=10459.63 ms (12.24 tok/s) p95=10491.95 ms min=10430.68 max=10496.76 top1_diff=0 max_logit_diff=0 | p50_ffn=7547.56(gu=4996.54 dn=2552.71) pct: ffn=72.2% conv=15.2% proj=7.7% gqa=0.9% head=0.3% other=3.7%
+[summary P=128 tag=M4_both B=8 M=4] n=6 p50=9801.26 ms (13.06 tok/s) p95=9811.93 ms min=9782.58 max=9812.44 top1_diff=0 max_logit_diff=0 | p50_ffn=6892.05(gu=4569.06 dn=2322.56) pct: ffn=70.3% conv=16.3% proj=8.2% gqa=0.9% head=0.3% other=3.9%
+[delta P=128 M4_both vs M2] total=-6.29% (10459.63 -> 9801.26 ms, 12.24 -> 13.06 tok/s) ffn=-8.68% gu=-8.56% dn=-9.02%
+[summary P=168 tag=M2 B=8 M=2] n=6 p50=13760.15 ms (12.21 tok/s) p95=13801.89 ms min=13700.31 max=13806.22 top1_diff=0 max_logit_diff=0 | p50_ffn=9910.77(gu=6558.51 dn=3352.76) pct: ffn=72.0% conv=15.2% proj=7.7% gqa=1.1% head=0.2% other=3.7%
+[summary P=168 tag=M4_both B=8 M=4] n=6 p50=12868.88 ms (13.05 tok/s) p95=12925.96 ms min=12850.19 max=12937.10 top1_diff=0 max_logit_diff=0 | p50_ffn=9025.87(gu=5976.32 dn=3049.58) pct: ffn=70.2% conv=16.3% proj=8.2% gqa=1.2% head=0.3% other=3.9%
+[delta P=168 M4_both vs M2] total=-6.48% (13760.15 -> 12868.88 ms, 12.21 -> 13.05 tok/s) ffn=-8.93% gu=-8.88% dn=-9.04%
+[sys end] freq_khz=2016000 temp=cpuss0-thermal=68200 rss=1139716 kB mem_avail=3344828 kB swap_free=1747404 kB majflt=0 minflt=56496

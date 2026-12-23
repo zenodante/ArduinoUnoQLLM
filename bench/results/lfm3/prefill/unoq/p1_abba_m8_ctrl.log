@@ -1,0 +1,6 @@
+[meta] model_fp=96786603f1738444 load_ms=555.20 pack_ms=0.18 threads=4 pin=0 base(B=8,M=2,gu=1,dn=1) cand[M8_ctrl](B=8,M=8,gu=1,dn=1) abba=2 K_tile=1536 kv=fp16 prune=1 profile=1 check_logits=1 prompt_kind=mixed ids_hash=e93cddcc5acbb671
+[sys start] freq_khz=2016000 temp=cpuss0-thermal=58800 rss=52316 kB mem_avail=3347836 kB swap_free=1747420 kB majflt=0 minflt=11021
+[summary P=168 tag=M2 B=8 M=2] n=4 p50=13802.88 ms (12.17 tok/s) p95=13848.57 ms min=13715.71 max=13852.12 top1_diff=0 max_logit_diff=0 | p50_ffn=9939.51(gu=6576.02 dn=3363.49) pct: ffn=72.0% conv=15.3% proj=7.7% gqa=1.1% head=0.2% other=3.7%
+[summary P=168 tag=M8_ctrl B=8 M=8] n=4 p50=14651.55 ms (11.47 tok/s) p95=14747.35 ms min=14611.20 max=14763.99 top1_diff=0 max_logit_diff=0 | p50_ffn=10813.75(gu=7346.40 dn=3467.35) pct: ffn=73.8% conv=14.3% proj=7.1% gqa=1.0% head=0.2% other=3.5%
+[delta P=168 M8_ctrl vs M2] total=+6.15% (13802.88 -> 14651.55 ms, 12.17 -> 11.47 tok/s) ffn=+8.80% gu=+11.71% dn=+3.09%
+[sys end] freq_khz=2016000 temp=cpuss0-thermal=67600 rss=1139716 kB mem_avail=3347088 kB swap_free=1747428 kB majflt=0 minflt=32278

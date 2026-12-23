@@ -1,0 +1,12 @@
+[meta] model_fp=96786603f1738444 load_ms=547.81 pack_ms=0.14 threads=4 pin=0 base(B=8,M=2,gu=1,dn=1) cand[FINAL_B16](B=16,M=8,gu=1,dn=1) abba=2 K_tile=1536 kv=fp16 prune=1 profile=1 check_logits=1 prompt_kind=mixed ids_hash=e93cddcc5acbb671
+[sys start] freq_khz=2016000 temp=cpuss0-thermal=60000 rss=52664 kB mem_avail=3342496 kB swap_free=1747492 kB majflt=0 minflt=11087
+[summary P=39 tag=P0_M2 B=8 M=2] n=4 p50=3216.46 ms (12.13 tok/s) p95=3223.90 ms min=3204.82 max=3224.04 top1_diff=0 max_logit_diff=0 | p50_ffn=2328.67(gu=1539.63 dn=789.04) pct: ffn=72.5% conv=15.0% proj=7.8% gqa=0.4% head=1.1% other=3.3%
+[summary P=39 tag=FINAL_B16 B=16 M=8] n=4 p50=2607.29 ms (14.96 tok/s) p95=2619.62 ms min=2527.04 max=2620.75 top1_diff=0 max_logit_diff=0 | p50_ffn=1851.99(gu=1250.76 dn=601.23) pct: ffn=71.1% conv=15.5% proj=8.0% gqa=0.4% head=1.2% other=3.8%
+[delta P=39 FINAL_B16 vs P0_M2] total=-18.94% (3216.46 -> 2607.29 ms, 12.13 -> 14.96 tok/s) ffn=-20.47% gu=-18.76% dn=-23.80%
+[summary P=128 tag=P0_M2 B=8 M=2] n=4 p50=10398.30 ms (12.31 tok/s) p95=10427.07 ms min=10336.49 max=10430.25 top1_diff=0 max_logit_diff=0 | p50_ffn=7542.52(gu=4990.54 dn=2548.24) pct: ffn=72.5% conv=15.2% proj=7.7% gqa=0.9% head=0.3% other=3.4%
+[summary P=128 tag=FINAL_B16 B=16 M=8] n=4 p50=7992.10 ms (16.02 tok/s) p95=8031.06 ms min=7930.51 max=8035.44 top1_diff=0 max_logit_diff=0 | p50_ffn=5688.83(gu=3854.55 dn=1834.27) pct: ffn=71.2% conv=15.5% proj=7.9% gqa=1.1% head=0.4% other=3.9%
+[delta P=128 FINAL_B16 vs P0_M2] total=-23.14% (10398.30 -> 7992.10 ms, 12.31 -> 16.02 tok/s) ffn=-24.58% gu=-22.76% dn=-28.02%
+[summary P=168 tag=P0_M2 B=8 M=2] n=4 p50=13631.63 ms (12.32 tok/s) p95=13686.99 ms min=13614.27 max=13695.13 top1_diff=0 max_logit_diff=0 | p50_ffn=9871.30(gu=6526.19 dn=3349.62) pct: ffn=72.4% conv=15.1% proj=7.7% gqa=1.1% head=0.3% other=3.4%
+[summary P=168 tag=FINAL_B16 B=16 M=8] n=4 p50=10508.83 ms (15.99 tok/s) p95=10539.00 ms min=10478.92 max=10541.13 top1_diff=0 max_logit_diff=0 | p50_ffn=7463.50(gu=5058.25 dn=2396.94) pct: ffn=71.0% conv=15.4% proj=8.0% gqa=1.4% head=0.3% other=3.9%
+[delta P=168 FINAL_B16 vs P0_M2] total=-22.91% (13631.63 -> 10508.83 ms, 12.32 -> 15.99 tok/s) ffn=-24.39% gu=-22.49% dn=-28.44%
+[sys end] freq_khz=2016000 temp=cpuss0-thermal=69200 rss=1140128 kB mem_avail=3348500 kB swap_free=1747492 kB majflt=0 minflt=45489

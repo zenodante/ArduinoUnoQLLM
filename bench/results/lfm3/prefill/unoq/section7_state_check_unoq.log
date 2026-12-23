@@ -1,0 +1,11 @@
+batch8/steps N=256 next=37354/37354 logits_rel=0
+batch8/steps N=264 next=278/278 logits_rel=0
+future_change pos=267 observed=264 conv12_rel=0
+verify4/steps mode=fp32 start=18 top1_diff=0/64 first=-1 next=-1/-1 max_conv12_rel=0
+verify4/steps mode=fp16 start=18 top1_diff=0/64 first=-1 next=-1/-1 max_conv12_rel=0
+verify4/steps mode=global-q8/swa-fp16 start=18 top1_diff=0/64 first=-1 next=-1/-1 max_conv12_rel=0
+greedy P=32 top1_diff=0/32
+auto48/16+32 N=48 next=229/229 logits_rel=0
+snapshot_rng_replay=1
+auto16->fp16 hit=0 exact=0 global_q8_warm/cold=0/0
+auto16->auto64 hit=0 exact=0 global_q8_warm/cold=0/0

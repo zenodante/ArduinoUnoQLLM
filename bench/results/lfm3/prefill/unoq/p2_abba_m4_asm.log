@@ -1,0 +1,9 @@
+[meta] model_fp=96786603f1738444 load_ms=551.11 pack_ms=0.20 threads=4 pin=0 base(B=8,M=4,gu=1,dn=1) cand[P2_M4_asm](B=8,M=4,gu=1,dn=1) abba=2 K_tile=1536 kv=fp16 prune=1 profile=1 check_logits=1 prompt_kind=mixed ids_hash=e93cddcc5acbb671
+[sys start] freq_khz=2016000 temp=cpuss0-thermal=38700 rss=52588 kB mem_avail=3337260 kB swap_free=1747452 kB majflt=0 minflt=11079
+[summary P=39 tag=P1_M4_cpp B=8 M=4] n=4 p50=3093.34 ms (12.61 tok/s) p95=3107.12 ms min=3082.02 max=3109.53 top1_diff=0 max_logit_diff=0 | p50_ffn=2182.06(gu=1447.87 dn=734.19) pct: ffn=70.6% conv=16.0% proj=8.1% gqa=0.4% head=1.2% other=3.8%
+[summary P=39 tag=P2_M4_asm B=8 M=4] n=4 p50=3084.28 ms (12.64 tok/s) p95=3089.68 ms min=2997.91 max=3090.34 top1_diff=0 max_logit_diff=0 | p50_ffn=2174.28(gu=1442.57 dn=731.71) pct: ffn=70.6% conv=16.1% proj=8.1% gqa=0.3% head=1.0% other=3.8%
+[delta P=39 P2_M4_asm vs P1_M4_cpp] total=-0.29% (3093.34 -> 3084.28 ms, 12.61 -> 12.64 tok/s) ffn=-0.36% gu=-0.37% dn=-0.34%
+[summary P=168 tag=P1_M4_cpp B=8 M=4] n=4 p50=13017.75 ms (12.91 tok/s) p95=13024.32 ms min=12986.74 max=13024.68 top1_diff=0 max_logit_diff=0 | p50_ffn=9159.04(gu=6093.23 dn=3062.20) pct: ffn=70.4% conv=16.1% proj=8.1% gqa=1.2% head=0.3% other=3.9%
+[summary P=168 tag=P2_M4_asm B=8 M=4] n=4 p50=12956.46 ms (12.97 tok/s) p95=12985.67 ms min=12941.71 max=12990.74 top1_diff=0 max_logit_diff=0 | p50_ffn=9102.90(gu=6032.92 dn=3070.41) pct: ffn=70.3% conv=16.2% proj=8.2% gqa=1.2% head=0.2% other=3.9%
+[delta P=168 P2_M4_asm vs P1_M4_cpp] total=-0.47% (13017.75 -> 12956.46 ms, 12.91 -> 12.97 tok/s) ffn=-0.61% gu=-0.99% dn=+0.27%
+[sys end] freq_khz=2016000 temp=cpuss0-thermal=63200 rss=1139988 kB mem_avail=3348136 kB swap_free=1747452 kB majflt=0 minflt=38854

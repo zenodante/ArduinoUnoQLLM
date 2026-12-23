@@ -30,11 +30,21 @@ static void print_usage() {
         << "  --max-context <N>         Max context length (default 4096)\n"
         << "  --threads <N>             Worker threads (default 4)\n"
         << "  --pin                     Pin threads to CPU cores 0..N-1 (Linux)\n"
-        << "  --chunk-size <N>          Prefill chunk width 1..16 (default 8)\n"
+        << "  --chunk-size <N>          Prefill chunk width 1..16 (default 16)\n"
         << "  --no-prune-tail           Disable tail two-layer prefill pruning\n"
         << "  --no-fuse-conv            Disable fused ShortConv in_proj+conv\n"
         << "  --no-ktiled-down          Disable K-tiled FFN down projection\n"
         << "  --down-ktile <512|1536>   Down K-tile width (default 1536)\n"
+        << "  --prefill-tile <2|4|8>    Q4_0 prefill shared-unpack tile M (default 8)\n"
+        << "  --prefill-asm / --no-prefill-asm       Toggle P2 A53 NEON assembly kernel (default on)\n"
+        << "  --prefill-a8x4 / --no-prefill-a8x4     Toggle P3.1 BlockA8x4 layout (default on)\n"
+        << "  --prefill-conv-shared / --no-prefill-conv-shared Toggle P3.4 ShortConv opt (default on)\n"
+        << "  --prefill-attn-shared / --no-prefill-attn-shared Toggle P3.4 Attn opt (default on)\n"
+        << "  --prefill-down-sub-ktile <0|512|768>   P3.2 logical Down K sub-tiling (default 768)\n"
+        << "  --prefill-adaptive-tail / --no-prefill-adaptive-tail Toggle P3.3 tail merge (default off)\n"
+        << "  --prefill-gqa-dual / --no-prefill-gqa-dual Toggle P4 dual-query global GQA (default on)\n"
+        << "  --no-prefill-gu-shared    Disable shared-unpack on FFN Gate/Up\n"
+        << "  --no-prefill-down-shared  Disable shared-unpack on FFN Down\n"
         << "  --pack-cache <path>       Mmap sidecar for packed weights\n"
         << "  --kv-load <path>          Load persistent LFM3KV01 session cache\n"
         << "  --kv-save <path>          Save persistent LFM3KV01 session cache after prefill\n"
@@ -105,6 +115,22 @@ int main(int argc, char **argv) try {
         else if (a == "--no-fuse-conv") eopts.fuse_shortconv = false;
         else if (a == "--no-ktiled-down") eopts.ktiled_down = false;
         else if (a == "--down-ktile") eopts.down_k_tile = std::stoi(need("--down-ktile"));
+        else if (a == "--prefill-tile") eopts.prefill_tile = std::stoi(need("--prefill-tile"));
+        else if (a == "--prefill-asm") eopts.prefill_asm = true;
+        else if (a == "--no-prefill-asm") eopts.prefill_asm = false;
+        else if (a == "--prefill-a8x4") eopts.prefill_a8x4 = true;
+        else if (a == "--no-prefill-a8x4") eopts.prefill_a8x4 = false;
+        else if (a == "--prefill-conv-shared") eopts.prefill_conv_shared = true;
+        else if (a == "--no-prefill-conv-shared") eopts.prefill_conv_shared = false;
+        else if (a == "--prefill-attn-shared") eopts.prefill_attn_shared = true;
+        else if (a == "--no-prefill-attn-shared") eopts.prefill_attn_shared = false;
+        else if (a == "--prefill-down-sub-ktile") eopts.prefill_down_sub_ktile = std::stoi(need("--prefill-down-sub-ktile"));
+        else if (a == "--prefill-adaptive-tail") eopts.prefill_adaptive_tail = true;
+        else if (a == "--no-prefill-adaptive-tail") eopts.prefill_adaptive_tail = false;
+        else if (a == "--prefill-gqa-dual") eopts.prefill_gqa_dual = true;
+        else if (a == "--no-prefill-gqa-dual") eopts.prefill_gqa_dual = false;
+        else if (a == "--no-prefill-gu-shared") eopts.prefill_ffn_gu_shared = false;
+        else if (a == "--no-prefill-down-shared") eopts.prefill_ffn_down_shared = false;
         else if (a == "--pack-cache") eopts.pack_cache_path = need("--pack-cache");
         else if (a == "--kv-load") kv_load_path = need("--kv-load");
         else if (a == "--kv-save") kv_save_path = need("--kv-save");
@@ -199,22 +225,28 @@ int main(int argc, char **argv) try {
     }
 
     const int decode_toks = std::max(0, res.generated_tokens - 1);
+    const int prefill_new = std::max(0, int(prompt_ids.size()) - res.restored_tokens);
     const double dec_tps = (decode_toks > 0 && res.decode_ms > 0.0)
                                ? (1000.0 * double(decode_toks) / res.decode_ms) : 0.0;
-    const double pf_tps = (res.prefill_ms > 0.0 && int(prompt_ids.size()) > res.restored_tokens)
-                              ? (1000.0 * double(int(prompt_ids.size()) - res.restored_tokens) / res.prefill_ms) : 0.0;
+    const double pf_tps = (res.prefill_ms > 0.0 && prefill_new > 0)
+                              ? (1000.0 * double(prefill_new) / res.prefill_ms) : 0.0;
+    const double e2e_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_load0).count();
 
     std::cerr << std::fixed << std::setprecision(2)
               << "[stats] load=" << load_ms << " ms (pack=" << eng.init_pack_ms() << " ms, "
               << (double(eng.packed_bytes()) / (1024.0 * 1024.0)) << " MiB)"
               << " tok=" << tok_ms << " ms"
-              << " prompt=" << prompt_ids.size() << " (restored=" << res.restored_tokens << ")"
-              << " prefill=" << res.prefill_ms << " ms (" << pf_tps << " tok/s)"
-              << " ttft=" << res.first_token_ms << " ms"
+              << " prompt=" << prompt_ids.size() << " (restored=" << res.restored_tokens
+              << ", new=" << prefill_new << ")"
+              << " prefill=" << res.prefill_ms << " ms (";
+    if (prefill_new > 0) std::cerr << pf_tps << " tok/s)";
+    else std::cerr << "N/A, exact_hit=" << (res.exact_prefix_hit ? 1 : 0) << ")";
+    std::cerr << " ttft=" << res.first_token_ms << " ms"
               << " first_vis=" << res.first_visible_ms << " ms"
               << " gen=" << res.generated_tokens
               << " decode=" << res.decode_ms << " ms (" << dec_tps << " tok/s, "
               << (decode_toks > 0 ? res.decode_ms / decode_toks : 0.0) << " ms/tok)"
+              << " e2e=" << e2e_ms << " ms"
               << " kv=" << sess.kv_mode_str()
               << " state=" << (double(sess.state_bytes()) / (1024.0 * 1024.0)) << " MiB\n";
 
@@ -226,12 +258,34 @@ int main(int argc, char **argv) try {
                   << (100.0 * double(res.spec_accepted) / double(std::max(1, res.spec_proposed))) << "%\n";
     }
 
+    if (profile) {
+        std::cerr << std::fixed << std::setprecision(2)
+                  << "[profile prefill ms] N=" << prefill_new
+                  << " total=" << pf_t.total_ms
+                  << " ffn=" << pf_t.ffn_ms
+                  << " (gu=" << pf_t.ffn_gu_ms << " down=" << pf_t.ffn_down_ms << ")"
+                  << " conv_proj=" << pf_t.conv_proj_ms
+                  << " attn_proj=" << pf_t.attn_proj_ms
+                  << " gqa=" << pf_t.gqa_ms
+                  << " lm_head=" << pf_t.lm_head_ms
+                  << " other=" << pf_t.other_ms;
+        if (prefill_new > 0 && pf_t.total_ms > 0.0) {
+            std::cerr << " (" << (1000.0 * double(prefill_new) / pf_t.total_ms) << " tok/s)";
+        } else {
+            std::cerr << " (tok/s=N/A)";
+        }
+        std::cerr << "\n";
+    }
+
     if (profile && decode_toks > 0) {
         const double d = double(decode_toks);
-        std::cerr << "[profile decode ms/tok] total=" << dec_t.total_ms / d
+        std::cerr << std::fixed << std::setprecision(2)
+                  << "[profile decode ms/tok] total=" << dec_t.total_ms / d
                   << " ffn=" << dec_t.ffn_ms / d
+                  << " (gu=" << dec_t.ffn_gu_ms / d << " down=" << dec_t.ffn_down_ms / d << ")"
                   << " conv_proj=" << dec_t.conv_proj_ms / d
                   << " attn_proj=" << dec_t.attn_proj_ms / d
+                  << " gqa=" << dec_t.gqa_ms / d
                   << " lm_head=" << dec_t.lm_head_ms / d
                   << " other=" << dec_t.other_ms / d << "\n";
     }

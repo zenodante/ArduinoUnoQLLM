@@ -1,0 +1,6 @@
+[meta] model_fp=96786603f1738444 load_ms=602.90 pack_ms=0.15 threads=4 pin=0 base(B=8,M=2,gu=1,dn=1) cand[M4_dn](B=8,M=4,gu=0,dn=1) abba=2 K_tile=1536 kv=fp16 prune=1 profile=1 check_logits=0 prompt_kind=mixed ids_hash=e93cddcc5acbb671
+[sys start] freq_khz=2016000 temp=cpuss0-thermal=59100 rss=52324 kB mem_avail=3344252 kB swap_free=1747420 kB majflt=0 minflt=11021
+[summary P=168 tag=M2 B=8 M=2] n=4 p50=13739.28 ms (12.23 tok/s) p95=13806.11 ms min=13725.93 max=13815.58 top1_diff=0 | p50_ffn=9903.01(gu=6549.59 dn=3353.42) pct: ffn=72.1% conv=15.2% proj=7.7% gqa=1.1% head=0.2% other=3.7%
+[summary P=168 tag=M4_dn B=8 M=4] n=4 p50=13432.85 ms (12.51 tok/s) p95=13520.09 ms min=13395.77 max=13532.78 top1_diff=0 | p50_ffn=9594.28(gu=6550.10 dn=3046.71) pct: ffn=71.5% conv=15.6% proj=7.8% gqa=1.1% head=0.2% other=3.8%
+[delta P=168 M4_dn vs M2] total=-2.23% (13739.28 -> 13432.85 ms, 12.23 -> 12.51 tok/s) ffn=-3.12% gu=+0.01% dn=-9.15%
+[sys end] freq_khz=2016000 temp=cpuss0-thermal=69200 rss=1139716 kB mem_avail=3345248 kB swap_free=1747420 kB majflt=0 minflt=32150

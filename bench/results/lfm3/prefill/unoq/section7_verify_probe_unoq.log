@@ -1,0 +1,1 @@
+threads=4 pinned=4 P=128 kv=fp16 head=q6_8

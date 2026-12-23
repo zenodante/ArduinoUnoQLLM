@@ -1,6 +1,10 @@
 # LFM3-1.7B 专用 CPU 推理引擎实施与优化计划
 
-目标平台为 Arduino UNO Q 4 GB，四核 Cortex-A53，64 位 Linux。使用独立的 C++17 / Armv8-A NEON 实现，直接读取 Liquid AI 官方 GGUF。板上只使用 CPU。Python、NumPy 和官方模型代码仅用于主机参考与测试。
+目标平台为 Arduino UNO Q 4 GB，四核 Cortex-A53，64 位 Linux。使用独立的 C++17 / Armv8-A NEON 实现，直接读取 Liquid AI 官方 GGUF。主线保持纯 CPU。Python、NumPy 和官方模型代码仅用于主机参考与测试。
+
+**Prefill 优化（P0–P6 已完成）**　已按 [Prefill 优化实施计划](docs/lfm3-prefill-plan.md) 在 `main` 分支完成 P0–P6 全阶段实板实施与验收。通过 160B `BlockA8x4`、零溢出 32 寄存器 **Signed-W `M=8` A53 汇编**（[lfm3_prefill_a53.hpp](src/kernels/neon/lfm3_prefill_a53.hpp)）、全投影推广、`B=16` + 逻辑 `K_sub=768` + Gate/Up L1D 分组与 4 核并行 Norm/Quant，UNO Q 四线程无缓存预填充（10-trial 墙钟 ABBA=5，`q6_8`, 不绑核）由 `12.25 / 12.23 tok/s` 提升至 **`15.84 tok/s` (`P=128`, `-22.63%`) / `15.71 tok/s` (`P=168`, `-22.14%`)**（Profiled 达 **`16.02 / 15.99 tok/s`**，`P=39` 达 `14.93 tok/s`，全部 128k logits `diff=0`），超越 15 tok/s 目标并跑至 Cortex-A53 ARMv8.0 屋顶线（`3.03 MACs/cycle/core`）。P4 双查询全局 GQA 将 `P=2048` 整段预填充由 `149.32 s` 降至 **`142.65 s`（`14.36 tok/s`，`-4.47%`，相对 P0 `-23.78%`）**；P5 `PrefixSnapshotCache` 在多边界续写实测 **`6.6× / 17.9× / 113.6×`** TTFT 加速与 **`2.11 ms`** 全命中（`cont_diff=0`）。双模型主机、UNO Q `state-check`、`verify-probe` 与 CLI 端到端零回归通过（单步解码维持 `7.00–7.26 tok/s`）。详测见 [docs/lfm3-benchmark-report.md](docs/lfm3-benchmark-report.md#8-prefill-优化实板验收p0p6a53-零溢出-m8-signed-w-汇编b16--k_sub768p4-双查询-gqa-与-p5-多边界前缀缓存)。
+
+**GPU 实验**　[Adreno 702 验证](docs/lfm3-gpu-validation-plan.md)已完成 G0–G3，现有 FFN 和词表头实现均未达到接入门槛。保留独立实验，主引擎继续使用 CPU。
 
 **先做 QAD-Q4_0 单会话文本引擎。** 以普通短对话热态贪心 **6 token/s** 为第一阶段目标，争取 **7 token/s**。8 token/s 是单步探索目标。10 token/s 需要用多位置验证、实际接受长度和整轮耗时证明。长上下文另测首字延迟、解码速度和峰值内存。
 
